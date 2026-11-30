@@ -4,6 +4,11 @@ use crate::native_bridge::{
     cb_open_file_dialog, cb_open_window, cb_post_window_message, cb_save_file_dialog,
     cb_set_native_menu,
 };
+use crate::native_escape::{
+    cb_escape_alloc_shared, cb_escape_deflate_async, cb_escape_inflate_async, cb_escape_pool_stats,
+    cb_escape_read_file_shared, cb_escape_sha256_async, cb_escape_sha256_sync,
+    cb_escape_transform_in_place, cb_escape_write_file_shared,
+};
 use crate::{
     DOM_PRELUDE_JS, cb_compare_document_position, cb_contains, cb_create_comment,
     cb_create_element, cb_create_element_ns, cb_create_text, cb_get_active_element,
@@ -152,6 +157,17 @@ pub fn external_references() -> &'static [ExternalReference] {
             push_slow_ref!(v, cb_close_window);
             push_slow_ref!(v, cb_focus_window);
             push_slow_ref!(v, cb_post_window_message);
+
+            // Rust-Native Escape Hatch callbacks (zero-copy SharedArrayBuffer + OS worker pool)
+            push_slow_ref!(v, cb_escape_alloc_shared);
+            push_slow_ref!(v, cb_escape_sha256_sync);
+            push_slow_ref!(v, cb_escape_sha256_async);
+            push_slow_ref!(v, cb_escape_deflate_async);
+            push_slow_ref!(v, cb_escape_inflate_async);
+            push_slow_ref!(v, cb_escape_read_file_shared);
+            push_slow_ref!(v, cb_escape_write_file_shared);
+            push_slow_ref!(v, cb_escape_transform_in_place);
+            push_slow_ref!(v, cb_escape_pool_stats);
 
             // Null terminator so CreateParams::external_references can borrow zero-copy.
             v.push(ExternalReference {

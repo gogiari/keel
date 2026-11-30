@@ -2068,6 +2068,7 @@ dependencies = [
 name = "keel-js"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "keel-dom",
  "keel-layout",
  "keel-style",

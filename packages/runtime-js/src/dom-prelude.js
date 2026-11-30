@@ -3896,4 +3896,93 @@
     _flushResizeObservers();
     _flushIntersectionObservers();
   };
+
+  // ---- Rust-Native Escape Hatch (Zero-Copy SharedArrayBuffer + OS Worker Pool) ----
+  const _escapePending = new Map();
+
+  function _unwrapEscapeBuf(buf) {
+    if (buf instanceof SharedArrayBuffer || buf instanceof ArrayBuffer) {
+      return [buf, 0, buf.byteLength];
+    }
+    if (ArrayBuffer.isView(buf)) {
+      return [buf.buffer, buf.byteOffset, buf.byteLength];
+    }
+    throw new TypeError('keelNative expects a SharedArrayBuffer, ArrayBuffer, or TypedArray/DataView');
+  }
+
+  function _wrapEscapePromise(jobId) {
+    return new Promise((resolve, reject) => {
+      _escapePending.set(jobId, { resolve, reject });
+    });
+  }
+
+  g.__keelEscapeResolve = (jobId, ok, value) => {
+    const entry = _escapePending.get(jobId);
+    if (!entry) return;
+    _escapePending.delete(jobId);
+    if (ok) entry.resolve(value);
+    else entry.reject(new Error(String(value)));
+  };
+
+  g.keelNative = {
+    allocShared(byteLength) {
+      return g.__keelEscape.allocShared(byteLength);
+    },
+    sha256Sync(buf) {
+      const [raw, off, len] = _unwrapEscapeBuf(buf);
+      return g.__keelEscape.sha256Sync(raw, off, len);
+    },
+    sha256(buf) {
+      try {
+        const [raw, off, len] = _unwrapEscapeBuf(buf);
+        return _wrapEscapePromise(g.__keelEscape.sha256(raw, off, len));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    deflate(buf, level = 6) {
+      try {
+        const [raw, off, len] = _unwrapEscapeBuf(buf);
+        return _wrapEscapePromise(g.__keelEscape.deflate(raw, off, len, level));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    inflate(buf) {
+      try {
+        const [raw, off, len] = _unwrapEscapeBuf(buf);
+        return _wrapEscapePromise(g.__keelEscape.inflate(raw, off, len));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    readFileShared(path) {
+      try {
+        return _wrapEscapePromise(g.__keelEscape.readFileShared(String(path)));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    writeFileShared(path, buf) {
+      try {
+        const [raw, off, len] = _unwrapEscapeBuf(buf);
+        return _wrapEscapePromise(g.__keelEscape.writeFileShared(String(path), raw, off, len));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    transformInPlace(buf, op, param = 0) {
+      try {
+        const [raw, off, len] = _unwrapEscapeBuf(buf);
+        return _wrapEscapePromise(
+          g.__keelEscape.transformInPlace(raw, off, len, String(op ?? ''), Number(param ?? 0)),
+        );
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    },
+    poolStats() {
+      return g.__keelEscape.poolStats();
+    },
+  };
 })(globalThis);

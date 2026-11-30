@@ -1,6 +1,7 @@
 pub mod fast_api;
 pub mod ime_events;
 pub mod native_bridge;
+pub mod native_escape;
 pub mod snapshot;
 
 use crate::fast_api::*;
@@ -23,6 +24,7 @@ pub use native_bridge::{
     DragEventKind, FileDialogOptions, MemoryNativeHostBridge, MenuItemSpec, NativeHostBridge,
     OpenWindowRequest,
 };
+pub use native_escape::{NativePoolStats, sha256_bytes, sha256_hex};
 pub use snapshot::{
     create_base_snapshot, create_snapshot_with_optional_vendor, extend_snapshot,
 };
@@ -117,6 +119,7 @@ pub(crate) struct HostSlot {
     pub(crate) start: Instant,
     pub(crate) logs: std::cell::RefCell<Vec<(i32, String)>>,
     pub(crate) native_host: std::cell::RefCell<Arc<dyn NativeHostBridge>>,
+    pub(crate) native_pool: crate::native_escape::NativeWorkerPool,
 }
 
 impl HostSlot {
@@ -131,6 +134,7 @@ impl HostSlot {
             start: Instant::now(),
             logs: std::cell::RefCell::new(Vec::new()),
             native_host: std::cell::RefCell::new(Arc::new(MemoryNativeHostBridge::new())),
+            native_pool: crate::native_escape::NativeWorkerPool::new(),
         }
     }
 
@@ -208,6 +212,16 @@ pub struct V8Runtime {
     context: v8::Global<v8::Context>,
     isolate: v8::OwnedIsolate,
     _process_guard: IsolateProcessGuard,
+}
+
+impl Drop for V8Runtime {
+    fn drop(&mut self) {
+        // Join all Rust worker pool threads before `self.isolate` (and its ArrayBuffer::Allocator)
+        // is disposed so every `SharedRef<BackingStore>` held by workers is released safely.
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.native_pool.shutdown();
+        }
+    }
 }
 
 impl V8Runtime {
@@ -454,6 +468,38 @@ impl V8Runtime {
         native_bridge::notify_window_closed(self, dom, window_id)
     }
 
+    /// Returns `true` if any async Rust-native escape hatch jobs are still in flight or awaiting
+    /// Promise settlement on the V8 thread.
+    pub fn has_pending_native_jobs(&self) -> bool {
+        native_escape::has_pending_native_jobs(self)
+    }
+
+    /// Returns current worker threadpool telemetry for `keelNative`.
+    pub fn native_pool_stats(&self) -> Option<NativePoolStats> {
+        native_escape::native_pool_stats(self)
+    }
+
+    /// Returns `(used_v8_heap_bytes, v8_external_memory_bytes)` from V8's heap statistics.
+    pub fn memory_stats_bytes(&mut self) -> (usize, usize) {
+        let stats = self.isolate.get_heap_statistics();
+        (stats.used_heap_size(), stats.external_memory())
+    }
+
+    /// Drains all completed Rust worker threadpool jobs and settles their JS Promises on the V8 thread.
+    pub fn poll_native_jobs(&mut self, dom: &mut Dom) -> Result<usize, String> {
+        native_escape::poll_native_jobs(self, dom)
+    }
+
+    /// Blocks up to `timeout` waiting for all pending Rust-native escape hatch jobs (including
+    /// follow-up jobs chained via `async`/`await`) to complete and settle their JS Promises.
+    pub fn wait_for_native_jobs(
+        &mut self,
+        dom: &mut Dom,
+        timeout: std::time::Duration,
+    ) -> Result<usize, String> {
+        native_escape::wait_for_native_jobs(self, dom, timeout)
+    }
+
     pub(crate) fn with_bound_dom<R>(
         &mut self,
         dom: &mut Dom,
@@ -695,6 +741,7 @@ impl JsRuntime for V8Runtime {
     }
 
     fn tick(&mut self, dom: &mut Dom) -> Result<(), String> {
+        self.poll_native_jobs(dom)?;
         self.with_bound_dom(dom, |scope| {
             let global = scope.get_current_context().global(scope);
             let key = v8::String::new(scope, "__keelTick").unwrap();
@@ -918,6 +965,8 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "__keel").unwrap();
     global.set(scope, key.into(), host.into());
+
+    crate::native_escape::install_escape_bindings(scope);
 }
 
 // ============================================================================
