@@ -15,6 +15,7 @@ use crate::scroll_physics::{
     LINE_SCROLL_PX, ScrollController, ScrollDelta, ScrollPhase, TransitionController,
 };
 use keel_dom::{NodeId, Rect};
+use keel_js::{DragEventKind, FileDialogOptions, MenuItemSpec, OpenWindowRequest};
 use keel_layout::ImeVisualMetrics;
 use keel_render::{AtlasUpdate, CompositorLayer, DisplayList, pack_gpu_layers};
 use std::collections::HashSet;
@@ -30,9 +31,16 @@ pub enum ShellEvent {
     #[allow(dead_code)]
     OffscreenFrame,
     AccessKit(accesskit_winit::Event),
-    SceneReady(SceneFrame),
-    A11yTreeReady(accesskit::TreeUpdate),
+    SceneReady {
+        window_id: u64,
+        frame: SceneFrame,
+    },
+    A11yTreeReady {
+        window_id: u64,
+        tree: accesskit::TreeUpdate,
+    },
     CaptureScreenshot {
+        window_id: u64,
         display_list: Arc<DisplayList>,
         atlas_update: Option<AtlasUpdate>,
         width: u32,
@@ -41,7 +49,52 @@ pub enum ShellEvent {
         path: String,
         reply: mpsc::Sender<serde_json::Value>,
     },
-    EngineError(String),
+    /// Native OS file open dialog dispatched to the Main Thread (`NSOpenPanel` requires main thread on macOS).
+    OpenFileDialog {
+        #[allow(dead_code)]
+        window_id: u64,
+        opts: FileDialogOptions,
+        reply: mpsc::SyncSender<Vec<String>>,
+    },
+    /// Native OS file save dialog dispatched to the Main Thread (`NSSavePanel` requires main thread on macOS).
+    SaveFileDialog {
+        #[allow(dead_code)]
+        window_id: u64,
+        opts: FileDialogOptions,
+        reply: mpsc::SyncSender<Option<String>>,
+    },
+    /// Native OS application menu bar update dispatched to the Main Thread (`muda` requires main thread on macOS).
+    SetNativeMenu {
+        #[allow(dead_code)]
+        window_id: u64,
+        items: Vec<MenuItemSpec>,
+    },
+    /// Native OS menu bar item activation forwarded from `muda::MenuEvent`.
+    MenuEvent(String),
+    /// Request from JS (`window.open` / `__keelNative.openWindow`) to spawn a secondary/popover window.
+    OpenWindow {
+        opener_window_id: u64,
+        req: OpenWindowRequest,
+        reply: mpsc::SyncSender<Result<u64, String>>,
+    },
+    /// Request from JS (`win.close()`) to close a window by logical `KeelWindowId`.
+    CloseWindow {
+        window_id: u64,
+    },
+    /// Request from JS (`win.focus()`) to focus a window by logical `KeelWindowId`.
+    FocusWindow {
+        window_id: u64,
+    },
+    /// Cross-window `postMessage` routed via Main Thread / multi-window router.
+    PostWindowMessage {
+        source_window_id: u64,
+        target_window_id: u64,
+        payload: String,
+    },
+    EngineError {
+        window_id: u64,
+        error: String,
+    },
     #[allow(dead_code)]
     Shutdown,
 }
@@ -92,6 +145,9 @@ pub enum EngineMsg {
         height: f32,
         dpr: f32,
     },
+    ThemeChanged {
+        dark: bool,
+    },
     PointerDown {
         x: f32,
         y: f32,
@@ -111,6 +167,22 @@ pub enum EngineMsg {
         alt: bool,
         meta: bool,
         repeat: bool,
+    },
+    #[allow(dead_code)]
+    ClipboardShortcut(String),
+    FileDrag {
+        kind: DragEventKind,
+        paths: Vec<String>,
+        x: f32,
+        y: f32,
+    },
+    MenuAction(String),
+    WindowMessage {
+        source_window_id: u64,
+        payload: String,
+    },
+    WindowClosed {
+        window_id: u64,
     },
     Ime(ImeAction),
     ScrollSync(Vec<(NodeId, [f32; 2])>),

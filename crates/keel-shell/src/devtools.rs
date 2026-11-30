@@ -22,6 +22,7 @@ pub enum DevtoolsSink {
     #[allow(dead_code)]
     EventLoop(EventLoopProxy<ShellEvent>),
     Channel(mpsc::Sender<ShellEvent>),
+    #[allow(dead_code)]
     Engine(mpsc::Sender<EngineMsg>),
 }
 
