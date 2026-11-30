@@ -1,0 +1,20 @@
+[package]
+name = "keel-style"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+keel-dom.workspace = true
+style.workspace = true
+style_atoms.workspace = true
+style_dom.workspace = true
+style_traits.workspace = true
+selectors.workspace = true
+servo_arc.workspace = true
+stylo_taffy.workspace = true
+taffy.workspace = true
+app_units.workspace = true
+euclid.workspace = true
+url.workspace = true
+parking_lot.workspace = true

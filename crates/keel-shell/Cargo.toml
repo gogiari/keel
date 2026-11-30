@@ -1,0 +1,17 @@
+[package]
+name = "keel-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+keel-dom.workspace = true
+keel-style.workspace = true
+keel-layout.workspace = true
+keel-js.workspace = true
+keel-render.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true

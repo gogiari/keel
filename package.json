@@ -1,0 +1,11 @@
+{
+  "name": "keel-workspace",
+  "private": true,
+  "packageManager": "pnpm@10.32.1",
+  "scripts": {
+    "build:js": "node packages/cli/bin/keel.mjs bundle examples/react-tailwind",
+    "dev": "node packages/cli/bin/keel.mjs dev examples/react-tailwind",
+    "test:rust": "cargo test --workspace",
+    "bench:v0": "node packages/cli/bin/keel.mjs bench examples/react-tailwind"
+  }
+}

@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/keel-dom",
+    "crates/keel-style",
+    "crates/keel-layout",
+    "crates/keel-js",
+    "crates/keel-render",
+    "crates/keel-shell",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+keel-dom = { path = "crates/keel-dom" }
+keel-style = { path = "crates/keel-style" }
+keel-layout = { path = "crates/keel-layout" }
+keel-js = { path = "crates/keel-js" }
+keel-render = { path = "crates/keel-render" }
+
+# Web-standard Rust engine components
+style = { package = "stylo", version = "0.24.0" }
+style_atoms = { package = "stylo_atoms", version = "0.24.0" }
+style_dom = { package = "stylo_dom", version = "0.24.0" }
+style_traits = { package = "stylo_traits", version = "0.24.0" }
+selectors = "0.43.0"
+servo_arc = "0.6.0"
+atomic_refcell = "0.1"
+app_units = "0.7.8"
+euclid = "0.22"
+web_atoms = "0.3.0"
+stylo_taffy = { version = "0.3.0-beta.6", features = ["floats"] }
+taffy = { version = "0.16.0", default-features = false, features = ["std", "flexbox", "flexbox_balance", "grid", "block_layout", "float_layout", "content_size", "calc", "detailed_layout_info"] }
+parley = "0.13.0"
+swash = "0.2"
+
+# JS Engine (behind JsRuntime trait)
+v8 = "152.2.0"
+
+# GPU / Windowing / OS
+wgpu = "30"
+winit = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slab = "0.4"
+bitflags = "2"
+parking_lot = "0.12"
+url = "2"
+cssparser = "0.38"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

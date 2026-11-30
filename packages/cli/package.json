@@ -1,0 +1,12 @@
+{
+  "name": "@keel/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "keel": "bin/keel.mjs"
+  },
+  "dependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

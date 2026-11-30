@@ -1,0 +1,17 @@
+[package]
+name = "keel-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+keel-dom.workspace = true
+keel-layout.workspace = true
+style.workspace = true
+taffy.workspace = true
+parley.workspace = true
+swash.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+png.workspace = true

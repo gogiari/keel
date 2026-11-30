@@ -1,0 +1,24 @@
+[package]
+name = "keel-dom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+style.workspace = true
+style_atoms.workspace = true
+style_dom.workspace = true
+style_traits.workspace = true
+selectors.workspace = true
+servo_arc.workspace = true
+atomic_refcell.workspace = true
+euclid.workspace = true
+app_units.workspace = true
+web_atoms.workspace = true
+slab.workspace = true
+bitflags.workspace = true
+cssparser.workspace = true
+url.workspace = true
+taffy.workspace = true
+stylo_taffy.workspace = true
+serde.workspace = true
