@@ -2258,6 +2258,13 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
         println!("  Offscreen PNG : {:.2} ms", render_ms);
     }
     println!("  Total (no GPU): {:.2} ms", m.total_ms);
+    if engine.style.precompiled_style_count() > 0 || engine.style.aot_cache_hits() > 0 {
+        println!(
+            "  AOT styles    : {} precompiled, {} cache hits",
+            engine.style.precompiled_style_count(),
+            engine.style.aot_cache_hits()
+        );
+    }
 
     if let Some(counter) = engine.dom.get_element_by_id("counter-value") {
         println!("  #counter-value: {:?}", engine.dom.collect_text(counter));
@@ -2287,6 +2294,13 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
             "  p50: {:.3} ms | p95: {:.3} ms | min: {:.3} ms",
             p50, p95, samples[0]
         );
+        if engine.style.precompiled_style_count() > 0 || engine.style.aot_cache_hits() > 0 {
+            println!(
+                "  AOT style hits: {} precompiled, {} total cache hits",
+                engine.style.precompiled_style_count(),
+                engine.style.aot_cache_hits()
+            );
+        }
         if let Some(counter) = engine.dom.get_element_by_id("counter-value") {
             println!(
                 "  #counter-value after bench: {:?}",

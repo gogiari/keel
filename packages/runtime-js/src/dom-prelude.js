@@ -58,6 +58,7 @@
     host.markWrapped(id);
     return node;
   }
+  g.__keelWrapNode = wrapNode;
 
   function _updateListenerPin(node) {
     if (!_listenerPins || !node || node._id < 0 || node === doc) return;

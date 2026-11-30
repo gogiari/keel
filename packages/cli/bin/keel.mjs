@@ -2,43 +2,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import esbuild from 'esbuild';
-import { findEntry, repoRoot, resolveAppDir } from '../src/paths.mjs';
+import { repoRoot } from '../src/paths.mjs';
+import { bundleApp, parseBundleArgs } from '../src/bundle.mjs';
 import { dev } from '../src/dev.mjs';
 import { devtoolsCommand } from '../src/devtools-client.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
 
-async function bundleApp(appArg = 'examples/react-tailwind') {
-  const appDir = resolveAppDir(appArg);
-  const outDir = path.join(appDir, '.keel');
-  fs.mkdirSync(outDir, { recursive: true });
-  const entry = findEntry(appDir);
-  const t0 = performance.now();
-  await esbuild.build({
-    entryPoints: [entry],
-    bundle: true,
-    format: 'iife',
-    platform: 'browser',
-    target: ['es2022'],
-    outfile: path.join(outDir, 'bundle.js'),
-    define: {
-      'process.env.NODE_ENV': '"production"',
-    },
-    loader: {
-      '.css': 'css',
-    },
-    minify: false,
-    sourcemap: false,
-  });
-  const ms = (performance.now() - t0).toFixed(1);
-  console.log(`[keel] bundled ${path.relative(repoRoot, appDir)} in ${ms}ms -> ${path.relative(repoRoot, outDir)}`);
-  return { appDir, outDir };
-}
-
 function usage() {
   console.log(`Usage:
-  keel bundle [app-dir]                           production bundle to <app-dir>/.keel
+  keel bundle [app-dir] [--aot] [--entry <file>] [--out <dir>]
+                                                  production bundle to <app-dir>/.keel
   keel dev [app-dir] [--port 7878] [--no-build] [--release] [--offscreen <png>]
                                                   run native shell with Fast Refresh HMR
   keel dt <command> [key=value ...] [--port 7878] query running app devtools API
@@ -49,8 +23,8 @@ function usage() {
 try {
   switch (cmd) {
     case 'bundle': {
-      const [appArg = 'examples/react-tailwind'] = rest;
-      await bundleApp(appArg);
+      const parsed = parseBundleArgs(rest);
+      await bundleApp(parsed.appArg, parsed);
       break;
     }
     case 'bench': {

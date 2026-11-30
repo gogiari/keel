@@ -1,7 +1,13 @@
+pub mod aot;
+
+pub use aot::PrecompiledStyleEntry;
+
+use aot::{AotStyleCache, try_apply_aot_fast_path};
 use euclid::{Scale, Size2D};
 use keel_dom::stylo_impl::{DomElement, DomNode};
 use keel_dom::{Dom, NodeId, NodeKind};
 use servo_arc::Arc as ServoArc;
+use std::sync::atomic::AtomicU64;
 use style::animation::{AnimationState, DocumentAnimationSet, KeyframesIterationState};
 use style::context::{
     QuirksMode, RegisteredSpeculativePainters, SharedStyleContext, StyleContext,
@@ -201,7 +207,7 @@ impl FontMetricsProvider for KeelFontMetricsProvider {
     }
 }
 
-struct DummyPainters;
+pub(crate) struct DummyPainters;
 impl RegisteredSpeculativePainters for DummyPainters {
     fn get(
         &self,
@@ -223,6 +229,8 @@ pub struct StyleEngine {
     pub dpr: f32,
     dark_mode: bool,
     bundle_sheet: Option<DocumentStyleSheet>,
+    pub(crate) stylesheet_generation: u64,
+    pub(crate) aot_cache: AotStyleCache,
 }
 
 impl StyleEngine {
@@ -261,6 +269,8 @@ impl StyleEngine {
             dpr,
             dark_mode: false,
             bundle_sheet: None,
+            stylesheet_generation: 1,
+            aot_cache: AotStyleCache::default(),
         };
         engine.add_stylesheet(UA_CSS, Origin::UserAgent);
         engine
@@ -295,6 +305,7 @@ impl StyleEngine {
         }
         self.stylist
             .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::from(Origin::Author));
+        self.stylesheet_generation = self.stylesheet_generation.wrapping_add(1);
     }
 
     pub fn add_stylesheet(&mut self, css: &str, origin: Origin) {
@@ -313,6 +324,7 @@ impl StyleEngine {
         let guard = self.shared_lock.read();
         self.stylist
             .append_stylesheet(DocumentStyleSheet(ServoArc::new(sheet)), &guard);
+        self.stylesheet_generation = self.stylesheet_generation.wrapping_add(1);
     }
 
     pub fn set_viewport(&mut self, width: f32, height: f32, dpr: f32) -> bool {
@@ -333,6 +345,7 @@ impl StyleEngine {
         self.stylist
             .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
         self.stylist.flush(&StylesheetGuards::same(&guard));
+        self.stylesheet_generation = self.stylesheet_generation.wrapping_add(1);
         true
     }
 
@@ -358,6 +371,7 @@ impl StyleEngine {
         self.stylist
             .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
         self.stylist.flush(&StylesheetGuards::same(&guard));
+        self.stylesheet_generation = self.stylesheet_generation.wrapping_add(1);
         dom.mark_all_dirty();
         true
     }
@@ -455,7 +469,7 @@ impl StyleEngine {
         true
     }
 
-    pub fn resolve(&mut self, dom: &mut Dom) {
+    pub(crate) fn flush_pending_stylesheets(&mut self, dom: &mut Dom) {
         if !dom.pending_stylesheets.is_empty() {
             let pending = std::mem::take(&mut dom.pending_stylesheets);
             for css in pending {
@@ -463,6 +477,11 @@ impl StyleEngine {
             }
             dom.mark_all_dirty();
         }
+    }
+
+    pub fn resolve(&mut self, dom: &mut Dom) {
+        self.flush_pending_stylesheets(dom);
+        self.ensure_aot_styles_compiled(dom);
 
         let guard = self.shared_lock.read();
         let guards = StylesheetGuards::same(&guard);
@@ -484,6 +503,9 @@ impl StyleEngine {
         let root_el = DomElement(DomNode::from_id(dom, dom.html_id));
         let traversal = KeelTraversal {
             shared: shared_context,
+            aot_entries: &self.aot_cache.entries,
+            stylesheet_generation: self.stylesheet_generation,
+            aot_hits: &self.aot_cache.hits,
         };
         style::thread_state::enter(style::thread_state::ThreadState::LAYOUT);
         let token = KeelTraversal::pre_traverse(root_el, traversal.shared_context());
@@ -492,11 +514,16 @@ impl StyleEngine {
         }
         style::thread_state::exit(style::thread_state::ThreadState::LAYOUT);
 
-        sync_taffy_styles(dom, dom.html_id, false);
+        sync_taffy_styles(dom, dom.html_id, false, &self.aot_cache.entries);
     }
 }
 
-fn sync_taffy_styles(dom: &mut Dom, id: NodeId, parent_is_flex_or_grid: bool) {
+fn sync_taffy_styles(
+    dom: &mut Dom,
+    id: NodeId,
+    parent_is_flex_or_grid: bool,
+    aot_entries: &[Option<PrecompiledStyleEntry>],
+) {
     let children: Vec<NodeId> = match dom.nodes.get(id) {
         Some(n) => n.children.clone(),
         None => return,
@@ -505,33 +532,50 @@ fn sync_taffy_styles(dom: &mut Dom, id: NodeId, parent_is_flex_or_grid: bool) {
     if let Some(node) = dom.nodes.get_mut(id) {
         if matches!(node.kind, NodeKind::Element(_)) {
             if let Some(cv) = node.computed_values() {
-                let mut taffy_style = stylo_taffy::to_taffy_style(&cv);
-                let display = cv.get_box().display;
-                is_flex_or_grid = matches!(
-                    display.inside(),
-                    DisplayInside::Flex | DisplayInside::Grid
-                );
-                // Inline-level elements (`inline`, `inline-block`, `inline-flex`, `inline-grid`)
-                // inside a block container shrink-wrap to their content when `width: auto`
-                // instead of stretching to 100% block width.
-                if !parent_is_flex_or_grid
-                    && !taffy_style.position.is_out_of_flow()
-                    && display.outside() == DisplayOutside::Inline
-                    && taffy_style.size.width.is_auto()
+                if let Some(entry) = node
+                    .aot_style_id
+                    .and_then(|sid| aot_entries.get(sid as usize))
+                    .and_then(|e| e.as_ref())
+                    .filter(|e| ServoArc::ptr_eq(&cv, &e.computed))
                 {
-                    taffy_style.size.width = taffy::Dimension::fit_content();
+                    is_flex_or_grid = entry.is_flex_or_grid;
+                    node.taffy_style = if parent_is_flex_or_grid {
+                        entry.taffy_style_flex_item.clone()
+                    } else {
+                        entry.taffy_style_block.clone()
+                    };
+                } else {
+                    let mut taffy_style = stylo_taffy::to_taffy_style(&cv);
+                    let display = cv.get_box().display;
+                    is_flex_or_grid = matches!(
+                        display.inside(),
+                        DisplayInside::Flex | DisplayInside::Grid
+                    );
+                    // Inline-level elements (`inline`, `inline-block`, `inline-flex`, `inline-grid`)
+                    // inside a block container shrink-wrap to their content when `width: auto`
+                    // instead of stretching to 100% block width.
+                    if !parent_is_flex_or_grid
+                        && !taffy_style.position.is_out_of_flow()
+                        && display.outside() == DisplayOutside::Inline
+                        && taffy_style.size.width.is_auto()
+                    {
+                        taffy_style.size.width = taffy::Dimension::fit_content();
+                    }
+                    node.taffy_style = taffy_style;
                 }
-                node.taffy_style = taffy_style;
             }
         }
     }
     for c in children {
-        sync_taffy_styles(dom, c, is_flex_or_grid);
+        sync_taffy_styles(dom, c, is_flex_or_grid, aot_entries);
     }
 }
 
 struct KeelTraversal<'a> {
     shared: SharedStyleContext<'a>,
+    aot_entries: &'a [Option<PrecompiledStyleEntry>],
+    stylesheet_generation: u64,
+    aot_hits: &'a AtomicU64,
 }
 
 impl<'a, 'dom> DomTraversal<DomElement<'dom>> for KeelTraversal<'a> {
@@ -539,12 +583,22 @@ impl<'a, 'dom> DomTraversal<DomElement<'dom>> for KeelTraversal<'a> {
         &self,
         context: &mut StyleContext<DomElement<'dom>>,
         node: DomNode<'dom>,
-        note_child: F,
+        mut note_child: F,
     ) where
         F: FnMut(DomNode<'dom>),
     {
         if let Some(el) = node.as_element() {
             let mut data = unsafe { el.ensure_data() };
+            if try_apply_aot_fast_path(
+                el,
+                &mut data,
+                self.aot_entries,
+                self.stylesheet_generation,
+                self.aot_hits,
+                &mut note_child,
+            ) {
+                return;
+            }
             recalc_style_at(self, context, el, &mut data, note_child);
         }
     }

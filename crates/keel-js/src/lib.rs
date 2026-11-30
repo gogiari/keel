@@ -1,3 +1,4 @@
+pub mod aot_bindings;
 pub mod fast_api;
 pub mod ime_events;
 pub mod native_bridge;
@@ -19,6 +20,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Once, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+pub use aot_bindings::aot_fast_api_call_count;
 pub use fast_api::fast_api_call_count;
 pub use native_bridge::{
     DragEventKind, FileDialogOptions, MemoryNativeHostBridge, MenuItemSpec, NativeHostBridge,
@@ -30,6 +32,7 @@ pub use snapshot::{
 };
 
 pub const DOM_PRELUDE_JS: &str = include_str!("../../../packages/runtime-js/src/dom-prelude.js");
+pub const AOT_RUNTIME_JS: &str = include_str!("../../../packages/runtime-js/src/aot-runtime.js");
 
 static V8_INIT: Once = Once::new();
 
@@ -245,6 +248,7 @@ impl V8Runtime {
             _process_guard: process_guard,
         };
         rt.eval(dom, DOM_PRELUDE_JS, "keel://dom-prelude.js")?;
+        rt.eval(dom, AOT_RUNTIME_JS, "keel://aot-runtime.js")?;
         rt.boot_document(dom, width, height, dpr)?;
         Ok(rt)
     }
@@ -965,8 +969,8 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "__keel").unwrap();
     global.set(scope, key.into(), host.into());
-
     crate::native_escape::install_escape_bindings(scope);
+    crate::aot_bindings::install_aot_bindings(scope);
 }
 
 // ============================================================================
