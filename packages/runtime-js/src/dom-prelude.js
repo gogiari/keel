@@ -3484,7 +3484,12 @@
       const n = Math.max(0, Math.trunc(Number(v) || 0));
       this.setAttribute('height', String(n));
     }
-    getContext() { return null; }
+    getContext(type, options) {
+      if (type === 'webgpu' && typeof g.__keelGetWebGpuContext === 'function') {
+        return g.__keelGetWebGpuContext(this, options);
+      }
+      return null;
+    }
     toDataURL() { return 'data:,'; }
   }
   class HTMLStyleElement extends HTMLElement {}
@@ -6830,4 +6835,710 @@
       return g.__keelEscape.poolStats();
     },
   };
+
+  // ---- WebGPU (navigator.gpu -> wgpu 30 Direct Bridge) ----
+  const GPUBufferUsage = Object.freeze({
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  });
+
+  const GPUTextureUsage = Object.freeze({
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  });
+
+  const GPUShaderStage = Object.freeze({
+    VERTEX: 0x1,
+    FRAGMENT: 0x2,
+    COMPUTE: 0x4,
+  });
+
+  const GPUMapMode = Object.freeze({
+    READ: 0x0001,
+    WRITE: 0x0002,
+  });
+
+  const GPUColorWrite = Object.freeze({
+    RED: 0x1,
+    GREEN: 0x2,
+    BLUE: 0x4,
+    ALPHA: 0x8,
+    ALL: 0xf,
+  });
+
+  class GPUError {
+    constructor(message) {
+      this.message = String(message ?? '');
+    }
+  }
+  class GPUValidationError extends GPUError {}
+  class GPUOutOfMemoryError extends GPUError {}
+  class GPUInternalError extends GPUError {}
+
+  class GPUAdapterInfo {
+    constructor(raw) {
+      this.vendor = raw?.vendor ?? '';
+      this.architecture = raw?.architecture ?? '';
+      this.device = raw?.device ?? '';
+      this.description = raw?.description ?? '';
+    }
+  }
+
+  class GPUBuffer {
+    constructor(id, desc) {
+      this._id = id;
+      this._kind = 'buffer';
+      this.label = desc?.label ?? '';
+      this.size = Number(desc?.size ?? 0);
+      this.usage = Number(desc?.usage ?? 0);
+      this.mapState = desc?.mappedAtCreation ? 'mapped' : 'unmapped';
+    }
+    getMappedRange(offset = 0, size) {
+      return g.__keelGpu.bufferGetMappedRange(this._id, offset, size);
+    }
+    mapAsync(mode, offset = 0, size) {
+      this.mapState = 'pending';
+      try {
+        g.__keelGpu.bufferMapAsync(this._id, mode, offset, size);
+        this.mapState = 'mapped';
+        return Promise.resolve();
+      } catch (err) {
+        this.mapState = 'unmapped';
+        return Promise.reject(err);
+      }
+    }
+    unmap() {
+      g.__keelGpu.bufferUnmap(this._id);
+      this.mapState = 'unmapped';
+    }
+    destroy() {
+      this.mapState = 'unmapped';
+      g.__keelGpu.bufferDestroy(this._id);
+    }
+  }
+
+  class GPUTextureView {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'textureView';
+      this.label = label;
+    }
+  }
+
+  class GPUTexture {
+    constructor(id, desc) {
+      this._id = id;
+      this._kind = 'texture';
+      this.label = desc?.label ?? '';
+      const sz = desc?.size;
+      if (Array.isArray(sz)) {
+        this.width = Number(sz[0] ?? 1);
+        this.height = Number(sz[1] ?? 1);
+        this.depthOrArrayLayers = Number(sz[2] ?? 1);
+      } else if (sz && typeof sz === 'object') {
+        this.width = Number(sz.width ?? 1);
+        this.height = Number(sz.height ?? 1);
+        this.depthOrArrayLayers = Number(sz.depthOrArrayLayers ?? 1);
+      } else {
+        this.width = Number(desc?.width ?? 1);
+        this.height = Number(desc?.height ?? 1);
+        this.depthOrArrayLayers = Number(desc?.depthOrArrayLayers ?? 1);
+      }
+      this.mipLevelCount = Number(desc?.mipLevelCount ?? 1);
+      this.sampleCount = Number(desc?.sampleCount ?? 1);
+      this.dimension = desc?.dimension ?? '2d';
+      this.format = desc?.format ?? 'rgba8unorm';
+      this.usage = Number(desc?.usage ?? 0);
+    }
+    createView(desc) {
+      const viewId = g.__keelGpu.textureCreateView(this._id, desc);
+      return new GPUTextureView(viewId, desc?.label ?? '');
+    }
+    destroy() {
+      g.__keelGpu.textureDestroy(this._id);
+    }
+  }
+
+  class GPUSampler {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'sampler';
+      this.label = label;
+    }
+  }
+
+  class GPUShaderModule {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'shaderModule';
+      this.label = label;
+    }
+    getCompilationInfo() {
+      return Promise.resolve({ messages: [] });
+    }
+  }
+
+  class GPUBindGroupLayout {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'bindGroupLayout';
+      this.label = label;
+    }
+  }
+
+  class GPUBindGroup {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'bindGroup';
+      this.label = label;
+    }
+  }
+
+  class GPUPipelineLayout {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'pipelineLayout';
+      this.label = label;
+    }
+  }
+
+  class GPURenderPipeline {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'renderPipeline';
+      this.label = label;
+    }
+    getBindGroupLayout(index) {
+      const bglId = g.__keelGpu.renderPipelineGetBindGroupLayout(this._id, index);
+      return new GPUBindGroupLayout(bglId);
+    }
+  }
+
+  class GPUComputePipeline {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'computePipeline';
+      this.label = label;
+    }
+    getBindGroupLayout(index) {
+      const bglId = g.__keelGpu.computePipelineGetBindGroupLayout(this._id, index);
+      return new GPUBindGroupLayout(bglId);
+    }
+  }
+
+  class GPUQuerySet {
+    constructor(id, desc) {
+      this._id = id;
+      this._kind = 'querySet';
+      this.label = desc?.label ?? '';
+      this.type = desc?.type ?? 'occlusion';
+      this.count = Number(desc?.count ?? 1);
+    }
+    destroy() {
+      g.__keelGpu.querySetDestroy(this._id);
+    }
+  }
+
+  class GPURenderBundle {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'renderBundle';
+      this.label = label;
+    }
+  }
+
+  class GPURenderBundleEncoder {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'renderBundleEncoder';
+      this.label = label;
+    }
+    setPipeline(pipeline) {
+      g.__keelGpu.renderBundleEncoderCmd(this._id, 'setPipeline', pipeline);
+    }
+    setBindGroup(index, bindGroup, dynamicOffsets, dynamicOffsetsDataStart, dynamicOffsetsDataLength) {
+      g.__keelGpu.renderBundleEncoderCmd(
+        this._id,
+        'setBindGroup',
+        index,
+        bindGroup,
+        dynamicOffsets,
+        dynamicOffsetsDataStart,
+        dynamicOffsetsDataLength,
+      );
+    }
+    setVertexBuffer(slot, buffer, offset = 0, size) {
+      g.__keelGpu.renderBundleEncoderCmd(this._id, 'setVertexBuffer', slot, buffer, offset, size);
+    }
+    setIndexBuffer(buffer, indexFormat, offset = 0, size) {
+      g.__keelGpu.renderBundleEncoderCmd(this._id, 'setIndexBuffer', buffer, indexFormat, offset, size);
+    }
+    draw(vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0) {
+      g.__keelGpu.renderBundleEncoderCmd(this._id, 'draw', vertexCount, instanceCount, firstVertex, firstInstance);
+    }
+    drawIndexed(indexCount, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0) {
+      g.__keelGpu.renderBundleEncoderCmd(
+        this._id,
+        'drawIndexed',
+        indexCount,
+        instanceCount,
+        firstIndex,
+        baseVertex,
+        firstInstance,
+      );
+    }
+    drawIndirect(indirectBuffer, indirectOffset = 0) {
+      g.__keelGpu.renderBundleEncoderCmd(this._id, 'drawIndirect', indirectBuffer, indirectOffset);
+    }
+    drawIndexedIndirect(indirectBuffer, indirectOffset = 0) {
+      g.__keelGpu.renderBundleEncoderCmd(this._id, 'drawIndexedIndirect', indirectBuffer, indirectOffset);
+    }
+    pushDebugGroup() {}
+    popDebugGroup() {}
+    insertDebugMarker() {}
+    finish(desc) {
+      const id = g.__keelGpu.renderBundleEncoderFinish(this._id, desc);
+      return new GPURenderBundle(id, desc?.label ?? '');
+    }
+  }
+
+  class GPUCommandBuffer {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'commandBuffer';
+      this.label = label;
+    }
+  }
+
+  class GPURenderPassEncoder {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'renderPassEncoder';
+      this.label = label;
+    }
+    setPipeline(pipeline) {
+      g.__keelGpu.renderPassCmd(this._id, 'setPipeline', pipeline);
+    }
+    setBindGroup(index, bindGroup, dynamicOffsets, dynamicOffsetsDataStart, dynamicOffsetsDataLength) {
+      g.__keelGpu.renderPassCmd(
+        this._id,
+        'setBindGroup',
+        index,
+        bindGroup,
+        dynamicOffsets,
+        dynamicOffsetsDataStart,
+        dynamicOffsetsDataLength,
+      );
+    }
+    setVertexBuffer(slot, buffer, offset = 0, size) {
+      g.__keelGpu.renderPassCmd(this._id, 'setVertexBuffer', slot, buffer, offset, size);
+    }
+    setIndexBuffer(buffer, indexFormat, offset = 0, size) {
+      g.__keelGpu.renderPassCmd(this._id, 'setIndexBuffer', buffer, indexFormat, offset, size);
+    }
+    setViewport(x, y, width, height, minDepth = 0, maxDepth = 1) {
+      g.__keelGpu.renderPassCmd(this._id, 'setViewport', x, y, width, height, minDepth, maxDepth);
+    }
+    setScissorRect(x, y, width, height) {
+      g.__keelGpu.renderPassCmd(this._id, 'setScissorRect', x, y, width, height);
+    }
+    setBlendConstant(color) {
+      g.__keelGpu.renderPassCmd(this._id, 'setBlendConstant', color);
+    }
+    setStencilReference(reference) {
+      g.__keelGpu.renderPassCmd(this._id, 'setStencilReference', reference);
+    }
+    draw(vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0) {
+      g.__keelGpu.renderPassCmd(this._id, 'draw', vertexCount, instanceCount, firstVertex, firstInstance);
+    }
+    drawIndexed(indexCount, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0) {
+      g.__keelGpu.renderPassCmd(
+        this._id,
+        'drawIndexed',
+        indexCount,
+        instanceCount,
+        firstIndex,
+        baseVertex,
+        firstInstance,
+      );
+    }
+    drawIndirect(indirectBuffer, indirectOffset = 0) {
+      g.__keelGpu.renderPassCmd(this._id, 'drawIndirect', indirectBuffer, indirectOffset);
+    }
+    drawIndexedIndirect(indirectBuffer, indirectOffset = 0) {
+      g.__keelGpu.renderPassCmd(this._id, 'drawIndexedIndirect', indirectBuffer, indirectOffset);
+    }
+    executeBundles(bundles) {
+      g.__keelGpu.renderPassCmd(this._id, 'executeBundles', bundles);
+    }
+    beginOcclusionQuery(queryIndex) {
+      g.__keelGpu.renderPassCmd(this._id, 'beginOcclusionQuery', queryIndex);
+    }
+    endOcclusionQuery() {
+      g.__keelGpu.renderPassCmd(this._id, 'endOcclusionQuery');
+    }
+    pushDebugGroup() {}
+    popDebugGroup() {}
+    insertDebugMarker() {}
+    end() {
+      g.__keelGpu.renderPassCmd(this._id, 'end');
+    }
+  }
+
+  class GPUComputePassEncoder {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'computePassEncoder';
+      this.label = label;
+    }
+    setPipeline(pipeline) {
+      g.__keelGpu.computePassCmd(this._id, 'setPipeline', pipeline);
+    }
+    setBindGroup(index, bindGroup, dynamicOffsets, dynamicOffsetsDataStart, dynamicOffsetsDataLength) {
+      g.__keelGpu.computePassCmd(
+        this._id,
+        'setBindGroup',
+        index,
+        bindGroup,
+        dynamicOffsets,
+        dynamicOffsetsDataStart,
+        dynamicOffsetsDataLength,
+      );
+    }
+    dispatchWorkgroups(x, y = 1, z = 1) {
+      g.__keelGpu.computePassCmd(this._id, 'dispatchWorkgroups', x, y, z);
+    }
+    dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset = 0) {
+      g.__keelGpu.computePassCmd(this._id, 'dispatchWorkgroupsIndirect', indirectBuffer, indirectOffset);
+    }
+    pushDebugGroup() {}
+    popDebugGroup() {}
+    insertDebugMarker() {}
+    end() {
+      g.__keelGpu.computePassCmd(this._id, 'end');
+    }
+  }
+
+  class GPUCommandEncoder {
+    constructor(id, label = '') {
+      this._id = id;
+      this._kind = 'commandEncoder';
+      this.label = label;
+    }
+    beginRenderPass(desc) {
+      const passId = g.__keelGpu.commandEncoderBeginRenderPass(this._id, desc);
+      return new GPURenderPassEncoder(passId, desc?.label ?? '');
+    }
+    beginComputePass(desc) {
+      const passId = g.__keelGpu.commandEncoderBeginComputePass(this._id, desc);
+      return new GPUComputePassEncoder(passId, desc?.label ?? '');
+    }
+    copyBufferToBuffer(source, sourceOffset, destination, destinationOffset, size) {
+      g.__keelGpu.commandEncoderCopyBufferToBuffer(
+        this._id,
+        source,
+        sourceOffset,
+        destination,
+        destinationOffset,
+        size,
+      );
+    }
+    copyBufferToTexture(source, destination, copySize) {
+      g.__keelGpu.commandEncoderCopyBufferToTexture(this._id, source, destination, copySize);
+    }
+    copyTextureToBuffer(source, destination, copySize) {
+      g.__keelGpu.commandEncoderCopyTextureToBuffer(this._id, source, destination, copySize);
+    }
+    copyTextureToTexture(source, destination, copySize) {
+      g.__keelGpu.commandEncoderCopyTextureToTexture(this._id, source, destination, copySize);
+    }
+    clearBuffer(buffer, offset = 0, size) {
+      g.__keelGpu.commandEncoderClearBuffer(this._id, buffer, offset, size);
+    }
+    resolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset) {
+      g.__keelGpu.commandEncoderResolveQuerySet(
+        this._id,
+        querySet,
+        firstQuery,
+        queryCount,
+        destination,
+        destinationOffset,
+      );
+    }
+    pushDebugGroup() {}
+    popDebugGroup() {}
+    insertDebugMarker() {}
+    finish(desc) {
+      const cbId = g.__keelGpu.commandEncoderFinish(this._id);
+      return new GPUCommandBuffer(cbId, desc?.label ?? '');
+    }
+  }
+
+  class GPUQueue {
+    constructor() {
+      this.label = '';
+    }
+    writeBuffer(buffer, bufferOffset, data, dataOffset, size) {
+      g.__keelGpu.queueWriteBuffer(buffer, bufferOffset, data, dataOffset, size);
+    }
+    writeTexture(destination, data, dataLayout, size) {
+      g.__keelGpu.queueWriteTexture(destination, data, dataLayout, size);
+    }
+    copyExternalImageToTexture(source, destination, copySize) {
+      const src = source?.source;
+      if (src && src.data && (ArrayBuffer.isView(src.data) || src.data instanceof ArrayBuffer)) {
+        const w = Array.isArray(copySize) ? copySize[0] : (copySize?.width ?? src.width ?? 1);
+        const h = Array.isArray(copySize) ? (copySize[1] ?? 1) : (copySize?.height ?? src.height ?? 1);
+        g.__keelGpu.queueWriteTexture(
+          destination,
+          src.data,
+          { offset: 0, bytesPerRow: w * 4, rowsPerImage: h },
+          { width: w, height: h, depthOrArrayLayers: 1 },
+        );
+      }
+    }
+    submit(commandBuffers) {
+      g.__keelGpu.queueSubmit(commandBuffers || []);
+    }
+    onSubmittedWorkDone() {
+      g.__keelGpu.queueOnSubmittedWorkDone();
+      return Promise.resolve();
+    }
+  }
+
+  class GPUDevice extends EventTarget {
+    constructor(raw) {
+      super();
+      this.label = '';
+      this.features = new Set(raw?.features || []);
+      this.limits = raw?.limits || {};
+      this.queue = new GPUQueue();
+      this.onuncapturederror = null;
+      this._lostResolve = null;
+      this.lost = new Promise((resolve) => {
+        this._lostResolve = resolve;
+      });
+    }
+    destroy() {
+      g.__keelGpu.deviceDestroy();
+      if (this._lostResolve) {
+        const r = this._lostResolve;
+        this._lostResolve = null;
+        r({ reason: 'destroyed', message: 'Device destroyed' });
+      }
+    }
+    pushErrorScope(filter) {
+      g.__keelGpu.devicePushErrorScope(String(filter ?? 'validation'));
+    }
+    popErrorScope() {
+      const err = g.__keelGpu.devicePopErrorScope();
+      if (!err) return Promise.resolve(null);
+      if (err.type === 'out-of-memory') return Promise.resolve(new GPUOutOfMemoryError(err.message));
+      if (err.type === 'internal') return Promise.resolve(new GPUInternalError(err.message));
+      return Promise.resolve(new GPUValidationError(err.message));
+    }
+    createBuffer(desc) {
+      const id = g.__keelGpu.createBuffer(desc);
+      return new GPUBuffer(id, desc);
+    }
+    createTexture(desc) {
+      const id = g.__keelGpu.createTexture(desc);
+      return new GPUTexture(id, desc);
+    }
+    createSampler(desc) {
+      const id = g.__keelGpu.createSampler(desc);
+      return new GPUSampler(id, desc?.label ?? '');
+    }
+    createShaderModule(desc) {
+      const id = g.__keelGpu.createShaderModule(desc);
+      return new GPUShaderModule(id, desc?.label ?? '');
+    }
+    createBindGroupLayout(desc) {
+      const id = g.__keelGpu.createBindGroupLayout(desc);
+      return new GPUBindGroupLayout(id, desc?.label ?? '');
+    }
+    createBindGroup(desc) {
+      const id = g.__keelGpu.createBindGroup(desc);
+      return new GPUBindGroup(id, desc?.label ?? '');
+    }
+    createPipelineLayout(desc) {
+      const id = g.__keelGpu.createPipelineLayout(desc);
+      return new GPUPipelineLayout(id, desc?.label ?? '');
+    }
+    createRenderPipeline(desc) {
+      const id = g.__keelGpu.createRenderPipeline(desc);
+      return new GPURenderPipeline(id, desc?.label ?? '');
+    }
+    createRenderPipelineAsync(desc) {
+      try {
+        return Promise.resolve(this.createRenderPipeline(desc));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    createComputePipeline(desc) {
+      const id = g.__keelGpu.createComputePipeline(desc);
+      return new GPUComputePipeline(id, desc?.label ?? '');
+    }
+    createComputePipelineAsync(desc) {
+      try {
+        return Promise.resolve(this.createComputePipeline(desc));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    createCommandEncoder(desc) {
+      const id = g.__keelGpu.createCommandEncoder(desc);
+      return new GPUCommandEncoder(id, desc?.label ?? '');
+    }
+    createRenderBundleEncoder(desc) {
+      const id = g.__keelGpu.createRenderBundleEncoder(desc);
+      return new GPURenderBundleEncoder(id, desc?.label ?? '');
+    }
+    createQuerySet(desc) {
+      const id = g.__keelGpu.createQuerySet(desc);
+      return new GPUQuerySet(id, desc);
+    }
+    importExternalTexture() {
+      throw new Error('GPUDevice.importExternalTexture is not supported');
+    }
+  }
+
+  class GPUAdapter {
+    constructor(raw) {
+      this.features = new Set(raw?.features || []);
+      this.limits = raw?.limits || {};
+      this.info = new GPUAdapterInfo(raw?.info);
+      this.isFallbackAdapter = Boolean(raw?.isFallbackAdapter);
+    }
+    requestAdapterInfo() {
+      return Promise.resolve(this.info);
+    }
+    requestDevice(desc) {
+      try {
+        const raw = g.__keelGpu.requestDevice(desc);
+        return Promise.resolve(new GPUDevice(raw));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+  }
+
+  class GPUCanvasContext {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this._config = null;
+    }
+    configure(config) {
+      this._config = Object.assign(
+        {
+          format: g.__keelGpu.getPreferredCanvasFormat(),
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          alphaMode: 'opaque',
+        },
+        config || {},
+      );
+      const w = Math.max(1, Number(this.canvas.width) || 300);
+      const h = Math.max(1, Number(this.canvas.height) || 150);
+      g.__keelGpu.canvasConfigure(this.canvas._id, w, h, this._config);
+    }
+    unconfigure() {
+      this._config = null;
+      g.__keelGpu.canvasUnconfigure(this.canvas._id);
+    }
+    getConfiguration() {
+      return this._config ? Object.assign({}, this._config) : null;
+    }
+    getCurrentTexture() {
+      const w = Math.max(1, Number(this.canvas.width) || 300);
+      const h = Math.max(1, Number(this.canvas.height) || 150);
+      const info = g.__keelGpu.canvasGetCurrentTexture(this.canvas._id, w, h);
+      return new GPUTexture(info.textureId, {
+        width: info.width,
+        height: info.height,
+        depthOrArrayLayers: 1,
+        mipLevelCount: 1,
+        sampleCount: 1,
+        dimension: '2d',
+        format: info.format,
+        usage: info.usage,
+      });
+    }
+  }
+
+  class GPU {
+    constructor() {
+      this.wgslLanguageFeatures = new Set();
+    }
+    getPreferredCanvasFormat() {
+      return g.__keelGpu.getPreferredCanvasFormat();
+    }
+    requestAdapter(options) {
+      try {
+        const raw = g.__keelGpu.requestAdapter(options);
+        if (!raw) return Promise.resolve(null);
+        return Promise.resolve(new GPUAdapter(raw));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+  }
+
+  const _webgpuCanvasContexts = new WeakMap();
+  g.__keelGetWebGpuContext = (canvas) => {
+    let ctx = _webgpuCanvasContexts.get(canvas);
+    if (!ctx) {
+      ctx = new GPUCanvasContext(canvas);
+      _webgpuCanvasContexts.set(canvas, ctx);
+    }
+    return ctx;
+  };
+
+  g.GPUBufferUsage = GPUBufferUsage;
+  g.GPUTextureUsage = GPUTextureUsage;
+  g.GPUShaderStage = GPUShaderStage;
+  g.GPUMapMode = GPUMapMode;
+  g.GPUColorWrite = GPUColorWrite;
+  g.GPUError = GPUError;
+  g.GPUValidationError = GPUValidationError;
+  g.GPUOutOfMemoryError = GPUOutOfMemoryError;
+  g.GPUInternalError = GPUInternalError;
+  g.GPU = GPU;
+  g.GPUAdapter = GPUAdapter;
+  g.GPUAdapterInfo = GPUAdapterInfo;
+  g.GPUDevice = GPUDevice;
+  g.GPUQueue = GPUQueue;
+  g.GPUBuffer = GPUBuffer;
+  g.GPUTexture = GPUTexture;
+  g.GPUTextureView = GPUTextureView;
+  g.GPUSampler = GPUSampler;
+  g.GPUShaderModule = GPUShaderModule;
+  g.GPUBindGroupLayout = GPUBindGroupLayout;
+  g.GPUBindGroup = GPUBindGroup;
+  g.GPUPipelineLayout = GPUPipelineLayout;
+  g.GPURenderPipeline = GPURenderPipeline;
+  g.GPUComputePipeline = GPUComputePipeline;
+  g.GPUQuerySet = GPUQuerySet;
+  g.GPURenderBundle = GPURenderBundle;
+  g.GPURenderBundleEncoder = GPURenderBundleEncoder;
+  g.GPUCommandEncoder = GPUCommandEncoder;
+  g.GPURenderPassEncoder = GPURenderPassEncoder;
+  g.GPUComputePassEncoder = GPUComputePassEncoder;
+  g.GPUCommandBuffer = GPUCommandBuffer;
+  g.GPUCanvasContext = GPUCanvasContext;
+
+  if (g.navigator && typeof g.navigator === 'object') {
+    g.navigator.gpu = new GPU();
+  }
 })(globalThis);

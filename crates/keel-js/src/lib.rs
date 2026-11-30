@@ -6,6 +6,7 @@ pub mod native_bridge;
 pub mod native_escape;
 pub mod snapshot;
 pub mod web_apis;
+pub mod webgpu;
 
 use crate::fast_api::*;
 use crate::native_bridge::{
@@ -33,6 +34,7 @@ pub use snapshot::{
     SNAPSHOT_HEADER_LEN, SNAPSHOT_HEADER_MAGIC, create_base_snapshot,
     create_snapshot_with_optional_vendor, extend_snapshot, snapshot_abi_hash,
 };
+pub use webgpu::WebGpuBackend;
 
 pub const DOM_PRELUDE_JS: &str = include_str!("../../../packages/runtime-js/src/dom-prelude.js");
 pub const AOT_RUNTIME_JS: &str = include_str!("../../../packages/runtime-js/src/aot-runtime.js");
@@ -126,6 +128,7 @@ pub(crate) struct HostSlot {
     pub(crate) logs: std::cell::RefCell<Vec<(i32, String)>>,
     pub(crate) native_host: std::cell::RefCell<Arc<dyn NativeHostBridge>>,
     pub(crate) native_pool: crate::native_escape::NativeWorkerPool,
+    pub(crate) webgpu: std::cell::RefCell<crate::webgpu::WebGpuState>,
 }
 
 impl HostSlot {
@@ -141,6 +144,7 @@ impl HostSlot {
             logs: std::cell::RefCell::new(Vec::new()),
             native_host: std::cell::RefCell::new(Arc::new(MemoryNativeHostBridge::new())),
             native_pool: crate::native_escape::NativeWorkerPool::new(),
+            webgpu: std::cell::RefCell::new(crate::webgpu::WebGpuState::new()),
         }
     }
 
@@ -222,10 +226,11 @@ pub struct V8Runtime {
 
 impl Drop for V8Runtime {
     fn drop(&mut self) {
-        // Join all Rust worker pool threads before `self.isolate` (and its ArrayBuffer::Allocator)
-        // is disposed so every `SharedRef<BackingStore>` held by workers is released safely.
+        // Join all Rust worker pool threads and release WebGPU V8 globals before `self.isolate`
+        // (and its ArrayBuffer::Allocator) is disposed.
         if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
             slot.native_pool.shutdown();
+            slot.webgpu.borrow_mut().clear_v8_globals();
         }
     }
 }
@@ -423,6 +428,21 @@ impl V8Runtime {
         if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
             *slot.native_host.borrow_mut() = host;
         }
+    }
+
+    /// Injects a shared `wgpu 30` backend so `navigator.gpu` and `keel-render`'s `GpuRenderer`
+    /// share the exact same `wgpu::Device` & `wgpu::Queue` for zero-copy GPU-to-GPU compositing.
+    pub fn set_webgpu_backend(&mut self, backend: WebGpuBackend) {
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.webgpu.borrow_mut().set_backend(backend);
+        }
+    }
+
+    /// Returns the active `WebGpuBackend` if initialized or injected.
+    pub fn webgpu_backend(&self) -> Option<WebGpuBackend> {
+        self.isolate
+            .get_slot::<HostSlot>()
+            .and_then(|slot| slot.webgpu.borrow().backend())
     }
 
     /// Triggers a standard clipboard/selection action (`"copy" | "cut" | "paste" | "selectAll"`)
@@ -977,6 +997,7 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     crate::native_escape::install_escape_bindings(scope);
     crate::aot_bindings::install_aot_bindings(scope);
     crate::web_apis::install_web_api_bindings(scope);
+    crate::webgpu::install_webgpu_bindings(scope);
 }
 
 // ============================================================================

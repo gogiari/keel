@@ -190,6 +190,7 @@ pub enum EngineMsg {
     RequestA11yTree,
     Devtools(DevRequest),
     SetGpuInfo(String),
+    SetWebGpuBackend(keel_js::WebGpuBackend),
     MarkPresented {
         frame_ms: f64,
     },

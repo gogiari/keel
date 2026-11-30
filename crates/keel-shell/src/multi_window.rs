@@ -4,7 +4,7 @@
 
 use crate::compositor_loop::{CompositorState, EngineMsg};
 use crate::ime::ImeState;
-use keel_js::OpenWindowRequest;
+use keel_js::{OpenWindowRequest, WebGpuBackend};
 use keel_render::GpuRenderer;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -25,6 +25,7 @@ pub struct SharedGpuContext {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pub webgpu: WebGpuBackend,
     pub adapter_info: String,
 }
 
@@ -51,13 +52,25 @@ impl SharedGpuContext {
         .expect("request wgpu adapter");
         let info = adapter.get_info();
         let adapter_info = format!("{} ({:?})", info.name, info.backend);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("request wgpu device");
+        let required_features = WebGpuBackend::recommended_features(&adapter);
+        let required_limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("keel-shared-gpu"),
+            required_features,
+            required_limits,
+            ..Default::default()
+        }))
+        .expect("request wgpu device");
 
         let config = configure_surface(&surface, &adapter, &device, phys.width, phys.height)
             .expect("configure primary wgpu surface");
         let renderer = GpuRenderer::new(&device, config.format);
+        let webgpu = WebGpuBackend::new_from_shared(
+            Arc::new(adapter.clone()),
+            Arc::new(device.clone()),
+            Arc::new(queue.clone()),
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
 
         (
             Self {
@@ -65,6 +78,7 @@ impl SharedGpuContext {
                 adapter,
                 device,
                 queue,
+                webgpu,
                 adapter_info,
             },
             surface,
@@ -174,6 +188,7 @@ pub struct WindowSlot {
     pub surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
     pub renderer: GpuRenderer,
+    pub last_ext_tex_gen: u64,
     pub compositor: CompositorState,
     pub ime: ImeState,
     pub a11y_active: Arc<AtomicBool>,
@@ -187,6 +202,17 @@ pub struct WindowSlot {
 }
 
 impl WindowSlot {
+    pub fn sync_external_textures(&mut self, webgpu: &WebGpuBackend) {
+        if webgpu.external_textures_generation() == self.last_ext_tex_gen {
+            return;
+        }
+        let (gen_id, views) = webgpu.external_textures_snapshot();
+        for (handle_id, view) in views {
+            self.renderer.register_external_texture(handle_id, view);
+        }
+        self.last_ext_tex_gen = gen_id;
+    }
+
     pub fn shutdown_engine(&mut self) {
         let _ = self.engine_tx.send(EngineMsg::Shutdown);
         if let Some(handle) = self.engine_handle.take() {
