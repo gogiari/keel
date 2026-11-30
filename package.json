@@ -11,7 +11,8 @@
     "compat": "node scripts/compat.mjs",
     "validate:hmr": "node scripts/validate-hmr.mjs",
     "test:rust": "cargo test --workspace",
-    "bench:v0": "node packages/cli/bin/keel.mjs bench examples/react-tailwind"
+    "bench:v0": "node packages/cli/bin/keel.mjs bench examples/react-tailwind",
+    "bench:compare": "node scripts/bench-compare.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
