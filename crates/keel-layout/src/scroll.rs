@@ -45,7 +45,9 @@ pub fn update_scroll_sizes(dom: &mut Dom, id: NodeId) {
     let mut child_max_h = 0.0f32;
     for &c in &children {
         if let Some(cn) = dom.nodes.get(c) {
-            if cn.taffy_style.display == Display::None {
+            if cn.taffy_style.display == Display::None
+                || cn.taffy_style.position.is_out_of_flow()
+            {
                 continue;
             }
             let cl = cn.final_layout;
