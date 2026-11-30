@@ -42,31 +42,25 @@ pub fn build_ime_overlay_quads(
     {
         let thickness = style.underline_thickness.max(1.0);
         let underline_y = preedit.y + (preedit.height - thickness).max(0.0);
-        out.push(QuadInstance {
-            bounds: [preedit.x, underline_y, preedit.width, thickness],
-            bg_color: style.underline_color,
-            border_color: [0.0; 4],
-            radii: [0.0; 4],
-            border_width: [0.0; 4],
+        out.push(QuadInstance::solid(
+            [preedit.x, underline_y, preedit.width, thickness],
+            style.underline_color,
             layer_id,
-        });
+        ));
     }
 
     if metrics.caret_rect.height > 0.0 {
         let caret_w = style.caret_width.max(metrics.caret_rect.width).max(1.0);
-        out.push(QuadInstance {
-            bounds: [
+        out.push(QuadInstance::solid(
+            [
                 metrics.caret_rect.x,
                 metrics.caret_rect.y,
                 caret_w,
                 metrics.caret_rect.height,
             ],
-            bg_color: style.caret_color,
-            border_color: [0.0; 4],
-            radii: [0.0; 4],
-            border_width: [0.0; 4],
+            style.caret_color,
             layer_id,
-        });
+        ));
     }
 
     out

@@ -15,3 +15,6 @@ wgpu.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
 png.workspace = true
+
+[dev-dependencies]
+keel-style.workspace = true

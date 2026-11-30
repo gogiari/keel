@@ -13,12 +13,38 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use style::color::ColorSpace;
+use style::values::computed::image::{Image as ComputedImage, LineDirection};
+use style::values::generics::image::{
+    GenericGradient, GenericGradientItem, GradientFlags,
+};
+use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use wgpu::util::DeviceExt;
 
 const ATLAS_SIZE: u32 = 2048;
+
+/// Maximum number of color stops supported per GPU linear gradient.
+pub const MAX_GRADIENT_STOPS: usize = 8;
+/// Initial GPU gradient storage buffer capacity (grows dynamically if exceeded).
+const INITIAL_GRADIENT_CAPACITY: usize = 64;
+/// Sentinel `gradient_id` indicating a solid-fill quad with no CSS gradient.
+pub const NO_GRADIENT: u32 = u32::MAX;
+/// Normal box quad (`quad_kind == 0`).
+pub const QUAD_KIND_NORMAL: u32 = 0;
+/// Analytic Gaussian-blurred rounded-rect `box-shadow` quad (`quad_kind == 1`).
+pub const QUAD_KIND_SHADOW: u32 = 1;
+
+/// Packs a normalized RGBA color (`0.0..=1.0`) into a `u32` compatible with WGSL `unpack4x8unorm`.
+#[inline]
+pub fn pack_rgba8(c: [f32; 4]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -27,15 +53,83 @@ struct Uniforms {
     _pad: [f32; 2],
 }
 
+/// 176-byte GPU linear-gradient descriptor matching `struct GpuGradient` in `quad.wgsl`.
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
+pub struct GpuGradient {
+    /// `[angle_rad, stop_count_f32, repeating (0.0 or 1.0), opacity]`
+    pub params: [f32; 4],
+    /// Up to 8 RGBA color stops (`0.0..=1.0`).
+    pub stop_colors: [[f32; 4]; MAX_GRADIENT_STOPS],
+    /// Stop positions (`0.0..=1.0`), packed into two `vec4<f32>` for 16-byte WGSL alignment.
+    pub stop_positions: [[f32; 4]; 2],
+}
+
+impl GpuGradient {
+    pub const ZERO: Self = Self {
+        params: [0.0; 4],
+        stop_colors: [[0.0; 4]; MAX_GRADIENT_STOPS],
+        stop_positions: [[0.0; 4]; 2],
+    };
+
+    #[inline]
+    pub fn stop_position(&self, idx: usize) -> f32 {
+        self.stop_positions[idx / 4][idx % 4]
+    }
+
+    #[inline]
+    pub fn set_stop_position(&mut self, idx: usize, pos: f32) {
+        self.stop_positions[idx / 4][idx % 4] = pos;
+    }
+}
+
+/// 96-byte instanced SDF quad matching `struct QuadInstance` in `quad.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
 pub struct QuadInstance {
+    /// `[x, y, w, h]` in CSS px.
     pub bounds: [f32; 4],
+    /// Fill RGBA (`0.0..=1.0`), or shadow RGBA when `meta[2] == QUAD_KIND_SHADOW`.
     pub bg_color: [f32; 4],
-    pub border_color: [f32; 4],
+    /// Per-side border colors `[top, right, bottom, left]` packed as RGBA8 (`pack_rgba8`).
+    pub border_colors: [u32; 4],
+    /// Corner radii `[tl, tr, br, bl]` in CSS px.
     pub radii: [f32; 4],
+    /// Per-side border widths `[top, right, bottom, left]` in CSS px,
+    /// or `[shadow_half_w, shadow_half_h, blur_radius, 0.0]` for shadow quads.
     pub border_width: [f32; 4],
-    pub layer_id: u32,
+    /// `[layer_id, gradient_id, quad_kind, flags]`
+    pub meta: [u32; 4],
+}
+
+impl QuadInstance {
+    /// Constructs a plain unbordered, unrounded solid-color quad.
+    #[inline]
+    pub fn solid(bounds: [f32; 4], bg_color: [f32; 4], layer_id: u32) -> Self {
+        Self {
+            bounds,
+            bg_color,
+            border_colors: [0; 4],
+            radii: [0.0; 4],
+            border_width: [0.0; 4],
+            meta: [layer_id, NO_GRADIENT, QUAD_KIND_NORMAL, 0],
+        }
+    }
+
+    #[inline]
+    pub fn layer_id(&self) -> u32 {
+        self.meta[0]
+    }
+
+    #[inline]
+    pub fn gradient_id(&self) -> u32 {
+        self.meta[1]
+    }
+
+    #[inline]
+    pub fn quad_kind(&self) -> u32 {
+        self.meta[2]
+    }
 }
 
 #[repr(C)]
@@ -247,6 +341,7 @@ pub struct DrawBatch {
 pub struct DisplayList {
     pub quads: Vec<QuadInstance>,
     pub glyphs: Vec<GlyphInstance>,
+    pub gradients: Vec<GpuGradient>,
     pub batches: Vec<DrawBatch>,
     pub layers: Vec<CompositorLayer>,
     pub clear_color: [f64; 4],
@@ -264,6 +359,342 @@ impl DisplayList {
 
 /// Backward-compatible alias for `DisplayList`.
 pub type SceneList = DisplayList;
+
+#[inline]
+fn resolve_style_color(
+    color: &style::values::computed::Color,
+    cur_color: &style::color::AbsoluteColor,
+    opacity: f32,
+) -> [f32; 4] {
+    let abs = color
+        .resolve_to_absolute(cur_color)
+        .to_color_space(ColorSpace::Srgb);
+    [
+        abs.components.0.clamp(0.0, 1.0),
+        abs.components.1.clamp(0.0, 1.0),
+        abs.components.2.clamp(0.0, 1.0),
+        abs.alpha.clamp(0.0, 1.0) * opacity,
+    ]
+}
+
+fn extract_border_widths(border: &style::properties::style_structs::Border) -> [f32; 4] {
+    [
+        if border.border_top_style.none_or_hidden() {
+            0.0
+        } else {
+            border.border_top_width.0.to_f32_px()
+        },
+        if border.border_right_style.none_or_hidden() {
+            0.0
+        } else {
+            border.border_right_width.0.to_f32_px()
+        },
+        if border.border_bottom_style.none_or_hidden() {
+            0.0
+        } else {
+            border.border_bottom_width.0.to_f32_px()
+        },
+        if border.border_left_style.none_or_hidden() {
+            0.0
+        } else {
+            border.border_left_width.0.to_f32_px()
+        },
+    ]
+}
+
+fn extract_border_radii(border: &style::properties::style_structs::Border, r: Rect) -> [f32; 4] {
+    let rad = |lp: &style::values::computed::BorderCornerRadius| -> f32 {
+        let rx = lp
+            .0
+            .width
+            .0
+            .resolve(style::values::computed::Length::new(r.width))
+            .px();
+        let ry = lp
+            .0
+            .height
+            .0
+            .resolve(style::values::computed::Length::new(r.height))
+            .px();
+        rx.min(ry).max(0.0)
+    };
+    [
+        rad(&border.border_top_left_radius),
+        rad(&border.border_top_right_radius),
+        rad(&border.border_bottom_right_radius),
+        rad(&border.border_bottom_left_radius),
+    ]
+}
+
+/// Resolves Stylo's `LineDirection` into a CSS gradient angle in radians
+/// (`0` = `to top`, `PI/2` = `to right`, `PI` = `to bottom`, `3*PI/2` = `to left`).
+fn line_direction_to_radians(dir: &LineDirection, width: f32, height: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    match dir {
+        LineDirection::Angle(angle) => angle.radians(),
+        LineDirection::Horizontal(HorizontalPositionKeyword::Right) => FRAC_PI_2,
+        LineDirection::Horizontal(HorizontalPositionKeyword::Left) => 3.0 * FRAC_PI_2,
+        LineDirection::Vertical(VerticalPositionKeyword::Top) => 0.0,
+        LineDirection::Vertical(VerticalPositionKeyword::Bottom) => PI,
+        LineDirection::Corner(h, v) => {
+            // CSS Images 3 §3.2.1 magic corner: gradient line is perpendicular to the diagonal
+            // connecting the two adjacent corners.
+            let dx = match h {
+                HorizontalPositionKeyword::Right => height.max(1e-4),
+                HorizontalPositionKeyword::Left => -height.max(1e-4),
+            };
+            let dy = match v {
+                VerticalPositionKeyword::Bottom => width.max(1e-4),
+                VerticalPositionKeyword::Top => -width.max(1e-4),
+            };
+            // Direction unit vector is (sin(a), -cos(a)) = (dx, dy) / len => a = atan2(dx, -dy).
+            dx.atan2(-dy)
+        }
+    }
+}
+
+/// Extracts the topmost CSS `linear-gradient(...)` from `cv.get_background().background_image`
+/// into a GPU-ready `GpuGradient` descriptor (up to `MAX_GRADIENT_STOPS` stops).
+pub fn extract_linear_gradient(
+    cv: &style::properties::ComputedValues,
+    r: Rect,
+    opacity: f32,
+) -> Option<GpuGradient> {
+    let cur_color = cv.slow_clone_color();
+    let images = &cv.get_background().background_image.0;
+
+    for image in images.iter() {
+        let ComputedImage::Gradient(grad) = image else {
+            continue;
+        };
+        let GenericGradient::Linear {
+            direction,
+            items,
+            flags,
+            ..
+        } = grad.as_ref()
+        else {
+            continue;
+        };
+
+        let angle_rad = line_direction_to_radians(direction, r.width, r.height);
+        let grad_len = (r.width * angle_rad.sin()).abs() + (r.height * angle_rad.cos()).abs();
+        let safe_len = grad_len.max(1e-4);
+
+        let mut stops: Vec<([f32; 4], Option<f32>)> = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            match item {
+                GenericGradientItem::SimpleColorStop(color) => {
+                    stops.push((resolve_style_color(color, &cur_color, 1.0), None));
+                }
+                GenericGradientItem::ComplexColorStop { color, position } => {
+                    let pos_px = position
+                        .resolve(style::values::computed::Length::new(safe_len))
+                        .px();
+                    stops.push((
+                        resolve_style_color(color, &cur_color, 1.0),
+                        Some(pos_px / safe_len),
+                    ));
+                }
+                GenericGradientItem::InterpolationHint(_) => {}
+            }
+        }
+        if stops.is_empty() {
+            continue;
+        }
+
+        // CSS Images 3 §3.4.3 color stop fixup:
+        // 1. Default first stop to 0.0 and last stop to 1.0 if omitted.
+        if stops[0].1.is_none() {
+            stops[0].1 = Some(0.0);
+        }
+        let last_idx = stops.len() - 1;
+        if stops[last_idx].1.is_none() {
+            stops[last_idx].1 = Some(1.0);
+        }
+
+        // 2. Enforce monotonically non-decreasing explicit positions.
+        let mut max_so_far = stops[0].1.unwrap_or(0.0);
+        for stop in stops.iter_mut().skip(1) {
+            if let Some(p) = stop.1 {
+                let clamped = p.max(max_so_far);
+                stop.1 = Some(clamped);
+                max_so_far = clamped;
+            }
+        }
+
+        // 3. Linearly distribute any runs of omitted stop positions between neighbors.
+        let mut i = 0;
+        while i < stops.len() {
+            if stops[i].1.is_none() {
+                let start = i - 1;
+                let mut end = i + 1;
+                while end < stops.len() && stops[end].1.is_none() {
+                    end += 1;
+                }
+                let p0 = stops[start].1.unwrap_or(0.0);
+                let p1 = stops[end].1.unwrap_or(1.0);
+                let steps = (end - start) as f32;
+                for k in (start + 1)..end {
+                    let frac = (k - start) as f32 / steps;
+                    stops[k].1 = Some(p0 + (p1 - p0) * frac);
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+
+        let count = stops.len().min(MAX_GRADIENT_STOPS);
+        let mut gpu = GpuGradient::ZERO;
+        let repeating = if flags.contains(GradientFlags::REPEATING) {
+            1.0
+        } else {
+            0.0
+        };
+        gpu.params = [angle_rad, count as f32, repeating, opacity.clamp(0.0, 1.0)];
+        for (idx, (col, pos)) in stops.into_iter().take(count).enumerate() {
+            gpu.stop_colors[idx] = col;
+            gpu.set_stop_position(idx, pos.unwrap_or(0.0));
+        }
+        return Some(gpu);
+    }
+
+    None
+}
+
+/// Emits analytic rounded-rect Gaussian `box-shadow` quads for all non-inset shadows
+/// in CSS reverse paint order (so earlier shadows paint on top of later ones, all behind the box).
+fn emit_box_shadows(
+    r: Rect,
+    radii: [f32; 4],
+    cv: &style::properties::ComputedValues,
+    cur_color: &style::color::AbsoluteColor,
+    opacity: f32,
+    layer_id: u32,
+    quads: &mut Vec<QuadInstance>,
+) {
+    let shadows = &cv.get_effects().box_shadow.0;
+    if shadows.is_empty() {
+        return;
+    }
+    for shadow in shadows.iter().rev() {
+        if shadow.inset {
+            continue;
+        }
+        let color = resolve_style_color(&shadow.base.color, cur_color, opacity);
+        if color[3] <= 0.001 {
+            continue;
+        }
+        let ox = shadow.base.horizontal.px();
+        let oy = shadow.base.vertical.px();
+        let blur = shadow.base.blur.0.px().max(0.0);
+        let spread = shadow.spread.px();
+
+        let sw = (r.width + 2.0 * spread).max(0.0);
+        let sh = (r.height + 2.0 * spread).max(0.0);
+        if sw <= 0.0 || sh <= 0.0 {
+            continue;
+        }
+        let sx = r.x + ox - spread;
+        let sy = r.y + oy - spread;
+
+        // CSS Backgrounds §7.1: positive spread expands non-zero radii; sharp corners stay sharp.
+        let adjust_radius = |rad: f32| -> f32 {
+            if spread >= 0.0 {
+                if rad > 0.0 { rad + spread } else { 0.0 }
+            } else {
+                (rad + spread).max(0.0)
+            }
+        };
+        let shadow_radii = [
+            adjust_radius(radii[0]),
+            adjust_radius(radii[1]),
+            adjust_radius(radii[2]),
+            adjust_radius(radii[3]),
+        ];
+
+        // CSS blur_radius corresponds to Gaussian sigma = blur_radius * 0.5;
+        // 3 * sigma = 1.5 * blur_radius, so 2.5 * blur_radius + 2px covers the full tail cleanly.
+        let expand = if blur > 0.5 {
+            (blur * 2.5).ceil() + 2.0
+        } else {
+            2.0
+        };
+
+        quads.push(QuadInstance {
+            bounds: [
+                sx - expand,
+                sy - expand,
+                sw + 2.0 * expand,
+                sh + 2.0 * expand,
+            ],
+            bg_color: color,
+            border_colors: [0; 4],
+            radii: shadow_radii,
+            border_width: [sw * 0.5, sh * 0.5, blur, 0.0],
+            meta: [layer_id, NO_GRADIENT, QUAD_KIND_SHADOW, 0],
+        });
+    }
+}
+
+/// Emits box-shadow quads + the main background/gradient/per-side-border quad for an element.
+fn emit_element_box_quads(
+    r: Rect,
+    cv: &style::properties::ComputedValues,
+    opacity: f32,
+    layer_id: u32,
+    quads: &mut Vec<QuadInstance>,
+    gradients: &mut Vec<GpuGradient>,
+) {
+    let border = cv.get_border();
+    let radii = extract_border_radii(border, r);
+    let cur_color = cv.slow_clone_color();
+
+    emit_box_shadows(r, radii, cv, &cur_color, opacity, layer_id, quads);
+
+    let bg_u8 = rgba_from_background(cv);
+    let bg = [
+        bg_u8[0] as f32 / 255.0,
+        bg_u8[1] as f32 / 255.0,
+        bg_u8[2] as f32 / 255.0,
+        (bg_u8[3] as f32 / 255.0) * opacity,
+    ];
+    let grad = extract_linear_gradient(cv, r, opacity);
+
+    let bw = extract_border_widths(border);
+    let bc_sides = [
+        resolve_style_color(&border.border_top_color, &cur_color, opacity),
+        resolve_style_color(&border.border_right_color, &cur_color, opacity),
+        resolve_style_color(&border.border_bottom_color, &cur_color, opacity),
+        resolve_style_color(&border.border_left_color, &cur_color, opacity),
+    ];
+    let has_border = (0..4).any(|i| bw[i] > 0.0 && bc_sides[i][3] > 0.001);
+
+    if bg[3] > 0.001 || grad.is_some() || has_border {
+        let gradient_id = if let Some(g) = grad {
+            let idx = gradients.len() as u32;
+            gradients.push(g);
+            idx
+        } else {
+            NO_GRADIENT
+        };
+        let border_colors = [
+            pack_rgba8(bc_sides[0]),
+            pack_rgba8(bc_sides[1]),
+            pack_rgba8(bc_sides[2]),
+            pack_rgba8(bc_sides[3]),
+        ];
+        quads.push(QuadInstance {
+            bounds: [r.x, r.y, r.width, r.height],
+            bg_color: bg,
+            border_colors,
+            radii,
+            border_width: bw,
+            meta: [layer_id, gradient_id, QUAD_KIND_NORMAL, 0],
+        });
+    }
+}
 
 /// CPU-only scene builder & glyph rasterizer that can run on the Engine thread independently
 /// of `wgpu::Device`/`Queue`/`Surface` on the Main/Compositor thread.
@@ -293,6 +724,7 @@ impl SceneBuilder {
     pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> DisplayList {
         let mut quads = Vec::with_capacity(128);
         let mut glyphs = Vec::with_capacity(512);
+        let mut gradients = Vec::new();
         let mut batches = vec![DrawBatch {
             quad_start: 0,
             quad_end: 0,
@@ -329,6 +761,7 @@ impl SceneBuilder {
             0,
             &mut quads,
             &mut glyphs,
+            &mut gradients,
             &mut batches,
             &mut layers,
             &mut node_layers,
@@ -341,6 +774,7 @@ impl SceneBuilder {
         let mut scene = DisplayList {
             quads,
             glyphs,
+            gradients,
             batches,
             layers,
             clear_color: clear,
@@ -355,6 +789,55 @@ impl SceneBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn walk_paint_inline_boxes(
+        &self,
+        dom: &Dom,
+        text: &TextContext,
+        id: NodeId,
+        parent_opacity: f32,
+        layer_id: u32,
+        quads: &mut Vec<QuadInstance>,
+        gradients: &mut Vec<GpuGradient>,
+    ) {
+        let Some(node) = dom.nodes.get(id) else {
+            return;
+        };
+        if node.taffy_style.display == taffy::Display::None {
+            return;
+        }
+        let NodeKind::Element(_) = &node.kind else {
+            return;
+        };
+        // Skip descendants that own their own text layout.
+        if text.layouts.contains_key(&id) {
+            return;
+        }
+
+        let r = node.abs_rect;
+        let cv = node.computed_values();
+        let mut opacity = parent_opacity;
+        let mut self_visible = true;
+        if let Some(ref cv) = cv {
+            opacity *= cv.get_effects().opacity.clamp(0.0, 1.0);
+            if opacity <= 0.001 {
+                return;
+            }
+            self_visible = cv.get_inherited_box().visibility
+                == style::values::specified::box_::Visibility::Visible;
+        }
+
+        if self_visible && r.width > 0.0 && r.height > 0.0 {
+            if let Some(ref cv) = cv {
+                emit_element_box_quads(r, cv, opacity, layer_id, quads, gradients);
+            }
+        }
+
+        for c in dom.paint_sorted_children(id) {
+            self.walk_paint_inline_boxes(dom, text, c, opacity, layer_id, quads, gradients);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk_paint(
         &mut self,
         dom: &Dom,
@@ -365,6 +848,7 @@ impl SceneBuilder {
         parent_layer_id: u32,
         quads: &mut Vec<QuadInstance>,
         glyphs: &mut Vec<GlyphInstance>,
+        gradients: &mut Vec<GpuGradient>,
         batches: &mut Vec<DrawBatch>,
         layers: &mut Vec<CompositorLayer>,
         node_layers: &mut HashMap<NodeId, u32>,
@@ -426,51 +910,7 @@ impl SceneBuilder {
 
                 if self_visible && r.width > 0.0 && r.height > 0.0 {
                     if let Some(ref cv) = cv {
-                        let bg_u8 = rgba_from_background(cv);
-                        let bg = [
-                            bg_u8[0] as f32 / 255.0,
-                            bg_u8[1] as f32 / 255.0,
-                            bg_u8[2] as f32 / 255.0,
-                            (bg_u8[3] as f32 / 255.0) * opacity,
-                        ];
-                        let border = cv.get_border();
-                        let bw = [
-                            if border.border_top_style.none_or_hidden() { 0.0 } else { border.border_top_width.0.to_f32_px() },
-                            if border.border_right_style.none_or_hidden() { 0.0 } else { border.border_right_width.0.to_f32_px() },
-                            if border.border_bottom_style.none_or_hidden() { 0.0 } else { border.border_bottom_width.0.to_f32_px() },
-                            if border.border_left_style.none_or_hidden() { 0.0 } else { border.border_left_width.0.to_f32_px() },
-                        ];
-                        let cur_color = cv.slow_clone_color();
-                        let bc_abs = border
-                            .border_top_color
-                            .resolve_to_absolute(&cur_color)
-                            .to_color_space(ColorSpace::Srgb);
-                        let bc = [
-                            bc_abs.components.0.clamp(0.0, 1.0),
-                            bc_abs.components.1.clamp(0.0, 1.0),
-                            bc_abs.components.2.clamp(0.0, 1.0),
-                            bc_abs.alpha.clamp(0.0, 1.0) * opacity,
-                        ];
-                        let rad = |lp: &style::values::computed::BorderCornerRadius| -> f32 {
-                            lp.0.width.0.resolve(style::values::computed::Length::new(r.width)).px()
-                        };
-                        let radii = [
-                            rad(&border.border_top_left_radius),
-                            rad(&border.border_top_right_radius),
-                            rad(&border.border_bottom_right_radius),
-                            rad(&border.border_bottom_left_radius),
-                        ];
-                        let has_border = bw.iter().any(|&w| w > 0.0) && bc[3] > 0.001;
-                        if bg[3] > 0.001 || has_border {
-                            quads.push(QuadInstance {
-                                bounds: [r.x, r.y, r.width, r.height],
-                                bg_color: bg,
-                                border_color: bc,
-                                radii,
-                                border_width: bw,
-                                layer_id: active_layer_id,
-                            });
-                        }
+                        emit_element_box_quads(r, cv, opacity, active_layer_id, quads, gradients);
                     }
                 }
 
@@ -485,11 +925,30 @@ impl SceneBuilder {
                 {
                     let layer_idx = layers.len() as u32;
                     let pad_box = node.padding_box_rect();
+                    // Compute padding-box clip corner radii inset by adjacent border widths.
+                    let clip_radii = if clips {
+                        if let Some(ref cv) = cv {
+                            let border = cv.get_border();
+                            let outer_r = extract_border_radii(border, r);
+                            let bw = extract_border_widths(border);
+                            [
+                                (outer_r[0] - bw[0].max(bw[3])).max(0.0),
+                                (outer_r[1] - bw[0].max(bw[1])).max(0.0),
+                                (outer_r[2] - bw[2].max(bw[1])).max(0.0),
+                                (outer_r[3] - bw[2].max(bw[3])).max(0.0),
+                            ]
+                        } else {
+                            [0.0; 4]
+                        }
+                    } else {
+                        [0.0; 4]
+                    };
                     layers.push(CompositorLayer {
                         node_id: id,
                         scroll_offset: node.scroll_offset,
                         max_scroll: dom.max_scroll_offset(id),
                         clip_rect: if clips { Some(pad_box) } else { None },
+                        clip_radii,
                         translate: [0.0, 0.0],
                         opacity: 1.0,
                         viewport_rect: pad_box,
@@ -504,6 +963,19 @@ impl SceneBuilder {
 
                 if let Some(layout) = text.layouts.get(&id) {
                     if self_visible {
+                        // Paint inline element children's boxes (e.g. <span>, <code>, <mark>
+                        // backgrounds/borders/shadows) BEFORE the ranged text glyphs.
+                        for c in dom.paint_sorted_children(id) {
+                            self.walk_paint_inline_boxes(
+                                dom,
+                                text,
+                                c,
+                                opacity,
+                                child_layer_id,
+                                quads,
+                                gradients,
+                            );
+                        }
                         let pad = node.final_layout.padding;
                         let bdr = node.final_layout.border;
                         let origin_x = r.x + pad.left + bdr.left - node.scroll_offset[0];
@@ -515,6 +987,7 @@ impl SceneBuilder {
                             dpr,
                             opacity,
                             child_layer_id,
+                            quads,
                             glyphs,
                         );
                     }
@@ -529,6 +1002,7 @@ impl SceneBuilder {
                             child_layer_id,
                             quads,
                             glyphs,
+                            gradients,
                             batches,
                             layers,
                             node_layers,
@@ -547,6 +1021,7 @@ impl SceneBuilder {
                         dpr,
                         parent_opacity,
                         parent_layer_id,
+                        quads,
                         glyphs,
                     );
                 }
@@ -562,6 +1037,7 @@ impl SceneBuilder {
                         parent_layer_id,
                         quads,
                         glyphs,
+                        gradients,
                         batches,
                         layers,
                         node_layers,
@@ -581,6 +1057,7 @@ impl SceneBuilder {
         dpr: f32,
         opacity: f32,
         layer_id: u32,
+        quads: &mut Vec<QuadInstance>,
         glyphs: &mut Vec<GlyphInstance>,
     ) {
         for line in layout.lines() {
@@ -589,6 +1066,8 @@ impl SceneBuilder {
                     let run = glyph_run.run();
                     let font = run.font();
                     let font_size = run.font_size();
+                    let font_metrics = run.font_metrics();
+                    let style = glyph_run.style();
                     let raw_coords = run.normalized_coords();
                     let mut stack_coords = [0i16; 8];
                     let heap_coords;
@@ -601,15 +1080,86 @@ impl SceneBuilder {
                         heap_coords = raw_coords.iter().map(|c| c.to_bits()).collect::<Vec<i16>>();
                         &heap_coords
                     };
-                    let color_u8 = glyph_run.style().brush;
+                    let color_u8 = style.brush;
                     let color = [
                         color_u8[0] as f32 / 255.0,
                         color_u8[1] as f32 / 255.0,
                         color_u8[2] as f32 / 255.0,
                         (color_u8[3] as f32 / 255.0) * opacity,
                     ];
-                    let mut run_x = glyph_run.offset();
-                    let run_y = glyph_run.baseline();
+
+                    let run_offset_x = glyph_run.offset();
+                    let run_baseline = glyph_run.baseline();
+                    let run_advance = glyph_run.advance();
+
+                    // Emit text-decoration quads (underline & line-through) into the current batch.
+                    if run_advance > 0.0 {
+                        let dec_x = origin_x + run_offset_x;
+                        let baseline_y = origin_y + run_baseline;
+                        if let Some(ref underline) = style.underline {
+                            let raw_size = underline.size.unwrap_or(font_metrics.underline_size);
+                            let thickness = if raw_size > 0.0 {
+                                raw_size
+                            } else {
+                                font_size / 18.0
+                            }
+                            .max(1.0);
+                            let default_offset = if font_metrics.underline_offset != 0.0
+                                || font_metrics.underline_size != 0.0
+                            {
+                                font_metrics.underline_offset
+                            } else {
+                                -(font_size / 10.0)
+                            };
+                            let offset = underline.offset.unwrap_or(default_offset);
+                            let dec_color = [
+                                underline.brush[0] as f32 / 255.0,
+                                underline.brush[1] as f32 / 255.0,
+                                underline.brush[2] as f32 / 255.0,
+                                (underline.brush[3] as f32 / 255.0) * opacity,
+                            ];
+                            if dec_color[3] > 0.001 {
+                                quads.push(QuadInstance::solid(
+                                    [dec_x, baseline_y - offset, run_advance, thickness],
+                                    dec_color,
+                                    layer_id,
+                                ));
+                            }
+                        }
+                        if let Some(ref strike) = style.strikethrough {
+                            let raw_size = strike.size.unwrap_or(font_metrics.strikethrough_size);
+                            let thickness = if raw_size > 0.0 {
+                                raw_size
+                            } else {
+                                font_size / 18.0
+                            }
+                            .max(1.0);
+                            let default_offset = if font_metrics.strikethrough_offset != 0.0
+                                || font_metrics.strikethrough_size != 0.0
+                            {
+                                font_metrics.strikethrough_offset
+                            } else {
+                                font_metrics.ascent * 0.4
+                            };
+                            let offset = strike.offset.unwrap_or(default_offset);
+                            let dec_color = [
+                                strike.brush[0] as f32 / 255.0,
+                                strike.brush[1] as f32 / 255.0,
+                                strike.brush[2] as f32 / 255.0,
+                                (strike.brush[3] as f32 / 255.0) * opacity,
+                            ];
+                            if dec_color[3] > 0.001 {
+                                quads.push(QuadInstance::solid(
+                                    [dec_x, baseline_y - offset, run_advance, thickness],
+                                    dec_color,
+                                    layer_id,
+                                ));
+                            }
+                        }
+                    }
+
+                    let mut run_x = run_offset_x;
+                    let run_y = run_baseline;
                     for glyph in glyph_run.glyphs() {
                         let gx = origin_x + run_x + glyph.x;
                         let gy = origin_y + run_y - glyph.y;
@@ -650,7 +1200,10 @@ pub struct GpuRenderer {
     glyph_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     layer_buf: wgpu::Buffer,
+    gradient_buf: wgpu::Buffer,
+    gradient_buf_cap: usize,
     layers_overridden: Cell<bool>,
+    quad_bgl: wgpu::BindGroupLayout,
     quad_bind_group: wgpu::BindGroup,
     glyph_bind_group: wgpu::BindGroup,
     atlas_tex: wgpu::Texture,
@@ -658,6 +1211,33 @@ pub struct GpuRenderer {
 }
 
 impl GpuRenderer {
+    fn create_quad_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        layer_buf: &wgpu::Buffer,
+        gradient_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("keel-quad-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: layer_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: gradient_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("keel-uniforms"),
@@ -672,6 +1252,13 @@ impl GpuRenderer {
         let layer_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("keel-compositor-layers"),
             contents: bytemuck::cast_slice(&initial_layers),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let initial_gradients = vec![GpuGradient::ZERO; INITIAL_GRADIENT_CAPACITY];
+        let gradient_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("keel-gradients"),
+            contents: bytemuck::cast_slice(&initial_gradients),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -698,23 +1285,26 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let quad_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("keel-quad-bg"),
-            layout: &quad_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: layer_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let quad_bind_group = Self::create_quad_bind_group(
+            device,
+            &quad_bgl,
+            &uniform_buf,
+            &layer_buf,
+            &gradient_buf,
+        );
 
         let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("keel-quad-wgsl"),
@@ -739,10 +1329,10 @@ impl GpuRenderer {
                     attributes: &wgpu::vertex_attr_array![
                         0 => Float32x4,
                         1 => Float32x4,
-                        2 => Float32x4,
+                        2 => Uint32x4,
                         3 => Float32x4,
                         4 => Float32x4,
-                        5 => Uint32,
+                        5 => Uint32x4,
                     ],
                 })],
                 compilation_options: Default::default(),
@@ -903,7 +1493,10 @@ impl GpuRenderer {
             glyph_pipeline,
             uniform_buf,
             layer_buf,
+            gradient_buf,
+            gradient_buf_cap: INITIAL_GRADIENT_CAPACITY,
             layers_overridden: Cell::new(false),
+            quad_bgl,
             quad_bind_group,
             glyph_bind_group,
             atlas_tex,
@@ -978,6 +1571,33 @@ impl GpuRenderer {
         if !self.layers_overridden.replace(false) {
             let packed = pack_gpu_layers(&scene.layers);
             queue.write_buffer(&self.layer_buf, 0, bytemuck::cast_slice(&packed));
+        }
+
+        if !scene.gradients.is_empty() {
+            if scene.gradients.len() > self.gradient_buf_cap {
+                let new_cap = scene.gradients.len().next_power_of_two();
+                let mut padded = vec![GpuGradient::ZERO; new_cap];
+                padded[..scene.gradients.len()].copy_from_slice(&scene.gradients);
+                self.gradient_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("keel-gradients"),
+                    contents: bytemuck::cast_slice(&padded),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+                self.gradient_buf_cap = new_cap;
+                self.quad_bind_group = Self::create_quad_bind_group(
+                    device,
+                    &self.quad_bgl,
+                    &self.uniform_buf,
+                    &self.layer_buf,
+                    &self.gradient_buf,
+                );
+            } else {
+                queue.write_buffer(
+                    &self.gradient_buf,
+                    0,
+                    bytemuck::cast_slice(&scene.gradients),
+                );
+            }
         }
 
         if let Some(update) = self.scene_builder.take_atlas_update() {
@@ -1237,6 +1857,7 @@ mod tests {
                 width: 80.0,
                 height: 50.0,
             }),
+            clip_radii: [0.0; 4],
             translate: [0.0, 0.0],
             opacity: 1.0,
             viewport_rect: Rect {
@@ -1251,15 +1872,13 @@ mod tests {
 
         // Red quad spans x=10..90, y=10..110 (bottom half y=60..110 MUST be discarded by clip_rect!)
         let mut scene = DisplayList {
-            quads: vec![QuadInstance {
-                bounds: [10.0, 10.0, 80.0, 100.0],
-                bg_color: [1.0, 0.0, 0.0, 1.0],
-                border_color: [0.0; 4],
-                radii: [0.0; 4],
-                border_width: [0.0; 4],
-                layer_id: 1,
-            }],
+            quads: vec![QuadInstance::solid(
+                [10.0, 10.0, 80.0, 100.0],
+                [1.0, 0.0, 0.0, 1.0],
+                1,
+            )],
             glyphs: Vec::new(),
+            gradients: Vec::new(),
             batches: vec![DrawBatch {
                 quad_start: 0,
                 quad_end: 1,
@@ -1405,5 +2024,426 @@ mod tests {
                 "variable font weights with distinct normalized_coords must not collide in GlyphAtlas"
             );
         }
+    }
+
+    fn style_and_layout(css: &str, build_dom: impl FnOnce(&mut Dom)) -> (Dom, TextContext) {
+        let mut dom = Dom::new();
+        build_dom(&mut dom);
+        let mut styles = keel_style::StyleEngine::new(dom.shared_lock.clone(), 400.0, 300.0, 1.0);
+        styles.add_author_stylesheet(css);
+        styles.resolve(&mut dom);
+        let mut text = TextContext::new();
+        keel_layout::layout_document(&mut dom, &mut text, 400.0, 300.0);
+        (dom, text)
+    }
+
+    #[test]
+    fn gpu_struct_alignments_match_wgsl_layouts() {
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 96);
+        assert_eq!(std::mem::size_of::<QuadInstance>() % 16, 0);
+        assert_eq!(std::mem::size_of::<GpuGradient>(), 176);
+        assert_eq!(std::mem::size_of::<GpuGradient>() % 16, 0);
+        assert_eq!(std::mem::size_of::<GpuLayer>(), 48);
+        assert_eq!(std::mem::size_of::<GpuLayer>() % 16, 0);
+    }
+
+    #[test]
+    fn per_side_border_widths_and_colors_extract_and_render_accurately() {
+        let css = r#"
+            * { box-sizing: border-box; }
+            body { margin: 0; background: #ffffff; }
+            .single-left {
+                width: 100px; height: 60px; background: #ffffff;
+                border-radius: 8px; border-left: 4px solid #22c55e;
+            }
+            .four-sides {
+                width: 80px; height: 80px; background: #ffffff;
+                border-top: 4px solid #ff0000;
+                border-right: 4px solid #00ff00;
+                border-bottom: 4px solid #0000ff;
+                border-left: 4px solid #ffff00;
+            }
+            .currentcolor {
+                width: 60px; height: 40px; color: #ff00ff;
+                border-bottom: 2px solid;
+            }
+        "#;
+        let (dom, text) = style_and_layout(css, |dom| {
+            let a = dom.create_element("div");
+            dom.set_attribute(a, "class", "single-left");
+            dom.append_child(dom.body_id, a);
+
+            let b = dom.create_element("div");
+            dom.set_attribute(b, "class", "four-sides");
+            dom.append_child(dom.body_id, b);
+
+            let c = dom.create_element("div");
+            dom.set_attribute(c, "class", "currentcolor");
+            dom.append_child(dom.body_id, c);
+        });
+
+        let mut builder = SceneBuilder::new();
+        let scene = builder.build_scene(&dom, &text, 1.0);
+
+        let single = scene
+            .quads
+            .iter()
+            .find(|q| (q.bounds[2] - 100.0).abs() < 1.0 && (q.bounds[3] - 60.0).abs() < 1.0)
+            .expect("single-left quad");
+        assert_eq!(single.border_width, [0.0, 0.0, 0.0, 4.0]);
+        assert_eq!(
+            single.border_colors[3],
+            pack_rgba8([0x22 as f32 / 255.0, 0xc5 as f32 / 255.0, 0x5e as f32 / 255.0, 1.0])
+        );
+
+        let four = scene
+            .quads
+            .iter()
+            .find(|q| (q.bounds[2] - 80.0).abs() < 1.0 && (q.bounds[3] - 80.0).abs() < 1.0)
+            .expect("four-sides quad");
+        assert_eq!(four.border_width, [4.0, 4.0, 4.0, 4.0]);
+        assert_eq!(four.border_colors[0], pack_rgba8([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(four.border_colors[1], pack_rgba8([0.0, 1.0, 0.0, 1.0]));
+        assert_eq!(four.border_colors[2], pack_rgba8([0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(four.border_colors[3], pack_rgba8([1.0, 1.0, 0.0, 1.0]));
+
+        let cc = scene
+            .quads
+            .iter()
+            .find(|q| (q.bounds[2] - 60.0).abs() < 1.0 && (q.bounds[3] - 40.0).abs() < 1.0)
+            .expect("currentcolor border quad");
+        assert_eq!(cc.border_width, [0.0, 0.0, 2.0, 0.0]);
+        assert_eq!(cc.border_colors[2], pack_rgba8([1.0, 0.0, 1.0, 1.0]));
+
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 400, 300, 1.0)
+            .expect("render per-side borders");
+
+        // .single-left at (0..100, 0..60): left edge green, right edge white (no phantom border!)
+        let left_px = pixel_at(&rgba, w, 2, 30);
+        assert!(left_px[1] > 180 && left_px[0] < 60, "expected green left border, got {left_px:?}");
+        let right_px = pixel_at(&rgba, w, 98, 30);
+        assert!(right_px[0] > 240 && right_px[1] > 240 && right_px[2] > 240, "expected white right edge, got {right_px:?}");
+
+        // .four-sides at (0..80, 60..140): top=red, right=green, bottom=blue, left=yellow, center=white
+        let fy = four.bounds[1].round() as u32;
+        let top_px = pixel_at(&rgba, w, 40, fy + 1);
+        assert!(top_px[0] > 240 && top_px[1] < 20 && top_px[2] < 20, "expected red top border, got {top_px:?}");
+        let right_px = pixel_at(&rgba, w, 78, fy + 40);
+        assert!(right_px[1] > 240 && right_px[0] < 20 && right_px[2] < 20, "expected green right border, got {right_px:?}");
+        let bottom_px = pixel_at(&rgba, w, 40, fy + 78);
+        assert!(bottom_px[2] > 240 && bottom_px[0] < 20 && bottom_px[1] < 20, "expected blue bottom border, got {bottom_px:?}");
+        let left_px = pixel_at(&rgba, w, 1, fy + 40);
+        assert!(left_px[0] > 240 && left_px[1] > 240 && left_px[2] < 20, "expected yellow left border, got {left_px:?}");
+        let center_px = pixel_at(&rgba, w, 40, fy + 40);
+        assert!(center_px[0] > 240 && center_px[1] > 240 && center_px[2] > 240, "expected white interior, got {center_px:?}");
+    }
+
+    #[test]
+    fn linear_gradient_extraction_and_gpu_rendering() {
+        let css = r#"
+            body { margin: 0; }
+            .hero {
+                width: 200px; height: 200px;
+                background: linear-gradient(135deg, #1e1b4b 0%, #4c1d95 50%, #be185d 100%);
+            }
+            .auto-stops {
+                width: 100px; height: 40px;
+                background: linear-gradient(to right, #ff0000, #00ff00, #0000ff);
+            }
+            .corner-dir {
+                width: 100px; height: 50px;
+                background: linear-gradient(to bottom right, #000000, #ffffff);
+            }
+        "#;
+        let (dom, text) = style_and_layout(css, |dom| {
+            for cls in ["hero", "auto-stops", "corner-dir"] {
+                let d = dom.create_element("div");
+                dom.set_attribute(d, "class", cls);
+                dom.append_child(dom.body_id, d);
+            }
+        });
+
+        let mut builder = SceneBuilder::new();
+        let scene = builder.build_scene(&dom, &text, 1.0);
+        assert_eq!(scene.gradients.len(), 3);
+
+        // 1. hero 135deg 3-stop gradient
+        let g_hero = scene.gradients[0];
+        assert!((g_hero.params[0] - 135.0_f32.to_radians()).abs() < 1e-4);
+        assert_eq!(g_hero.params[1] as u32, 3);
+        assert!((g_hero.stop_position(0) - 0.0).abs() < 1e-4);
+        assert!((g_hero.stop_position(1) - 0.5).abs() < 1e-4);
+        assert!((g_hero.stop_position(2) - 1.0).abs() < 1e-4);
+
+        // 2. to right auto-distributed stops (0.0, 0.5, 1.0)
+        let g_auto = scene.gradients[1];
+        assert!((g_auto.params[0] - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(g_auto.params[1] as u32, 3);
+        assert!((g_auto.stop_position(0) - 0.0).abs() < 1e-4);
+        assert!((g_auto.stop_position(1) - 0.5).abs() < 1e-4);
+        assert!((g_auto.stop_position(2) - 1.0).abs() < 1e-4);
+
+        // 3. to bottom right on 100x50 box: magic corner angle atan2(50, -100)
+        let g_corner = scene.gradients[2];
+        let expected_corner_rad = 50.0_f32.atan2(-100.0);
+        assert!((g_corner.params[0] - expected_corner_rad).abs() < 1e-4);
+
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 400, 300, 1.0)
+            .expect("render linear gradients");
+
+        // Hero (0..200, 0..200): top-left ~#1e1b4b (30,27,75), center ~#4c1d95 (76,29,149), bottom-right ~#be185d (190,24,93)
+        let tl = pixel_at(&rgba, w, 2, 2);
+        assert!(
+            (tl[0] as i32 - 30).abs() <= 10 && (tl[1] as i32 - 27).abs() <= 10 && (tl[2] as i32 - 75).abs() <= 10,
+            "expected top-left #1e1b4b, got {tl:?}"
+        );
+        let mid = pixel_at(&rgba, w, 100, 100);
+        assert!(
+            (mid[0] as i32 - 76).abs() <= 8 && (mid[1] as i32 - 29).abs() <= 8 && (mid[2] as i32 - 149).abs() <= 8,
+            "expected center #4c1d95, got {mid:?}"
+        );
+        let br = pixel_at(&rgba, w, 198, 198);
+        assert!(
+            (br[0] as i32 - 190).abs() <= 10 && (br[1] as i32 - 24).abs() <= 10 && (br[2] as i32 - 93).abs() <= 10,
+            "expected bottom-right #be185d, got {br:?}"
+        );
+    }
+
+    #[test]
+    fn box_shadow_quad_emission_and_gpu_gaussian_rendering() {
+        let css = r#"
+            * { box-sizing: border-box; }
+            body { margin: 0; background: #ffffff; }
+            .card {
+                position: absolute; left: 60px; top: 40px;
+                width: 120px; height: 80px;
+                background: #ffffff;
+                border-radius: 12px;
+                box-shadow: 0 0 0 2px #8b5cf6, 0 12px 24px rgba(0, 0, 0, 0.5), inset 0 2px 4px rgba(0, 0, 0, 0.4);
+            }
+        "#;
+        let (dom, text) = style_and_layout(css, |dom| {
+            let d = dom.create_element("div");
+            dom.set_attribute(d, "class", "card");
+            dom.append_child(dom.body_id, d);
+        });
+
+        let mut builder = SceneBuilder::new();
+        let scene = builder.build_scene(&dom, &text, 1.0);
+
+        let shadow_quads: Vec<&QuadInstance> = scene
+            .quads
+            .iter()
+            .filter(|q| q.quad_kind() == QUAD_KIND_SHADOW)
+            .collect();
+        // Inset shadow is skipped -> exactly 2 outer shadow quads in reverse CSS order!
+        assert_eq!(shadow_quads.len(), 2);
+        // First emitted (furthest back) is the blurred shadow (blur=24px), second is crisp ring (blur=0px).
+        assert!((shadow_quads[0].border_width[2] - 24.0).abs() < 0.01);
+        assert!((shadow_quads[1].border_width[2] - 0.0).abs() < 0.01);
+        // Both shadow quads must precede the card's own normal quad.
+        let card_idx = scene
+            .quads
+            .iter()
+            .position(|q| {
+                q.quad_kind() == QUAD_KIND_NORMAL
+                    && (q.bounds[0] - 60.0).abs() < 1.0
+                    && (q.bounds[2] - 120.0).abs() < 1.0
+            })
+            .expect("card normal quad");
+        let last_shadow_idx = scene
+            .quads
+            .iter()
+            .rposition(|q| q.quad_kind() == QUAD_KIND_SHADOW)
+            .unwrap();
+        assert!(last_shadow_idx < card_idx);
+
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 400, 300, 1.0)
+            .expect("render box shadows");
+
+        // Center of card (120, 80) is solid white (covers shadow interior).
+        let center = pixel_at(&rgba, w, 120, 80);
+        assert!(center[0] > 250 && center[1] > 250 && center[2] > 250, "expected white card center, got {center:?}");
+
+        // 1px outside top edge (120, 39): crisp #8b5cf6 purple spread ring!
+        let ring = pixel_at(&rgba, w, 120, 39);
+        assert!(ring[2] > 200 && ring[0] > 100 && ring[1] < 130, "expected purple crisp spread shadow at (120,39), got {ring:?}");
+
+        // Below card at (120, 132) (in the Gaussian blur zone): darker than white, lighter than pure black.
+        let near_blur = pixel_at(&rgba, w, 120, 132);
+        let far_blur = pixel_at(&rgba, w, 120, 148);
+        assert!(
+            near_blur[0] < 220 && near_blur[0] > 100,
+            "expected smooth Gaussian drop shadow at (120,132), got {near_blur:?}"
+        );
+        assert!(
+            far_blur[0] > near_blur[0],
+            "expected shadow to fade monotonically with distance: near={near_blur:?} far={far_blur:?}"
+        );
+    }
+
+    #[test]
+    fn rounded_overflow_hidden_sdf_clip_on_gpu() {
+        let css = r#"
+            * { box-sizing: border-box; }
+            body { margin: 0; background: #ffffff; }
+            .clip-box {
+                width: 100px; height: 100px;
+                border-radius: 24px;
+                border: 2px solid #000000;
+                overflow: hidden;
+                background: #ffffff;
+            }
+            .fill {
+                width: 100px; height: 100px;
+                background: #ff0000;
+            }
+        "#;
+        let (dom, text) = style_and_layout(css, |dom| {
+            let wrap = dom.create_element("div");
+            dom.set_attribute(wrap, "class", "clip-box");
+            let fill = dom.create_element("div");
+            dom.set_attribute(fill, "class", "fill");
+            let label = dom.create_text("CLIP");
+            dom.append_child(fill, label);
+            dom.append_child(wrap, fill);
+            dom.append_child(dom.body_id, wrap);
+        });
+
+        let mut builder = SceneBuilder::new();
+        let scene = builder.build_scene(&dom, &text, 1.0);
+        // Layer 1 is the clipped container; its clip_radii must be inset by 2px border -> 22px!
+        assert!(scene.layers.len() >= 2);
+        assert_eq!(scene.layers[1].clip_radii, [22.0, 22.0, 22.0, 22.0]);
+        assert!(!scene.glyphs.is_empty(), "expected glyphs inside rounded clip layer");
+        assert!(scene.glyphs.iter().all(|g| g.layer_id == 1));
+
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 400, 300, 1.0)
+            .expect("render rounded overflow clip");
+
+        // Center (50, 50) -> red child visible inside rounded clip
+        let inside = pixel_at(&rgba, w, 50, 50);
+        assert!(inside[0] > 240 && inside[1] < 20 && inside[2] < 20, "expected red inside clip, got {inside:?}");
+
+        // Outer top-left corner (2, 2) -> OUTSIDE the r=24 rounded corner, must be white (NOT red)!
+        let corner = pixel_at(&rgba, w, 2, 2);
+        assert!(corner[0] > 240 && corner[1] > 240 && corner[2] > 240, "expected white clipped corner at (2,2), got {corner:?}");
+    }
+
+    #[test]
+    fn text_decoration_underline_and_strikethrough_emission_and_inline_box_paint() {
+        let css = r#"
+            * { box-sizing: border-box; }
+            body { margin: 0; background: #ffffff; }
+            .para { width: 300px; height: 40px; }
+            .mark { background: #fde047; }
+        "#;
+        let mut dom = Dom::new();
+        let para = dom.create_element("p");
+        dom.set_attribute(para, "class", "para");
+        let mark = dom.create_element("span");
+        dom.set_attribute(mark, "class", "mark");
+        dom.append_child(para, mark);
+        dom.append_child(dom.body_id, para);
+
+        let mut styles = keel_style::StyleEngine::new(dom.shared_lock.clone(), 400.0, 300.0, 1.0);
+        styles.add_author_stylesheet(css);
+        styles.resolve(&mut dom);
+
+        let mut text = TextContext::new();
+        keel_layout::layout_document(&mut dom, &mut text, 400.0, 300.0);
+
+        // Simulate ranged Parley layout on `para` with both underline and strikethrough spans,
+        // and an inline `abs_rect` populated on `<span class="mark">`.
+        dom.node_mut(mark).unwrap().abs_rect = Rect {
+            x: 10.0,
+            y: 4.0,
+            width: 80.0,
+            height: 20.0,
+        };
+        let mut builder_p = text
+            .layout_cx
+            .ranged_builder(&mut text.font_cx, "Link Done", 1.0, true);
+        builder_p.push_default(parley::StyleProperty::FontSize(16.0));
+        builder_p.push_default(parley::StyleProperty::Brush([0, 0, 0, 255]));
+        builder_p.push(parley::StyleProperty::Underline(true), 0..4);
+        builder_p.push(
+            parley::StyleProperty::UnderlineBrush(Some([37, 99, 235, 255])),
+            0..4,
+        );
+        builder_p.push(parley::StyleProperty::Strikethrough(true), 5..9);
+        builder_p.push(
+            parley::StyleProperty::StrikethroughBrush(Some([156, 163, 175, 255])),
+            5..9,
+        );
+        let mut layout = builder_p.build("Link Done");
+        layout.break_all_lines(Some(300.0));
+        let baseline = layout
+            .lines()
+            .next()
+            .and_then(|l| {
+                l.items().find_map(|it| match it {
+                    PositionedLayoutItem::GlyphRun(gr) => Some(gr.baseline()),
+                    _ => None,
+                })
+            })
+            .expect("baseline from shaped layout");
+        text.layouts.insert(para, layout);
+
+        let mut sb = SceneBuilder::new();
+        let scene = sb.build_scene(&dom, &text, 1.0);
+
+        // Inline `<span class="mark">` yellow background quad must be emitted!
+        let mark_idx = scene
+            .quads
+            .iter()
+            .position(|q| (q.bounds[0] - 10.0).abs() < 0.1 && (q.bounds[2] - 80.0).abs() < 0.1)
+            .expect("inline mark background quad");
+        assert!(scene.quads[mark_idx].bg_color[0] > 0.95 && scene.quads[mark_idx].bg_color[1] > 0.8);
+
+        // Blue underline quad (y > baseline) and gray strikethrough quad (y < baseline) must be emitted AFTER mark!
+        let underline_idx = scene
+            .quads
+            .iter()
+            .position(|q| q.bg_color[2] > 0.9 && q.bg_color[0] < 0.2 && q.bounds[3] <= 3.0)
+            .expect("blue underline decoration quad");
+        let strike_idx = scene
+            .quads
+            .iter()
+            .position(|q| {
+                (q.bg_color[0] - 156.0 / 255.0).abs() < 0.02
+                    && (q.bg_color[1] - 163.0 / 255.0).abs() < 0.02
+                    && q.bounds[3] <= 3.0
+            })
+            .expect("gray strikethrough decoration quad");
+
+        assert!(mark_idx < underline_idx && mark_idx < strike_idx);
+        assert!(scene.quads[underline_idx].bounds[1] > baseline - 0.5);
+        assert!(scene.quads[strike_idx].bounds[1] < baseline);
+        assert!(scene.quads[underline_idx].bounds[2] > 10.0);
+        assert!(scene.quads[strike_idx].bounds[2] > 10.0);
+        assert!(!scene.glyphs.is_empty());
+        // Single DrawBatch — zero extra draw calls!
+        assert_eq!(scene.batches.len(), 1);
     }
 }

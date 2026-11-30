@@ -6,6 +6,7 @@ struct Uniforms {
 struct GpuLayer {
     transform_opacity: vec4<f32>, // dx, dy, opacity, clip_enabled
     clip_rect: vec4<f32>,         // min_x, min_y, max_x, max_y (CSS px)
+    clip_radii: vec4<f32>,        // tl, tr, br, bl (CSS px)
 }
 
 @group(0) @binding(0)
@@ -30,7 +31,8 @@ struct VsOut {
     @location(1) color: vec4<f32>,
     @location(2) world_pos: vec2<f32>,
     @location(3) @interpolate(flat) clip_rect: vec4<f32>,
-    @location(4) @interpolate(flat) clip_enabled: f32,
+    @location(4) @interpolate(flat) clip_radii: vec4<f32>,
+    @location(5) @interpolate(flat) clip_enabled: f32,
 }
 
 @vertex
@@ -58,15 +60,29 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: GlyphInstance) -> VsOut {
     out.color = vec4<f32>(inst.color.rgb, inst.color.a * layer.transform_opacity.z);
     out.world_pos = pos;
     out.clip_rect = layer.clip_rect;
+    out.clip_radii = layer.clip_radii;
     out.clip_enabled = layer.transform_opacity.w;
     return out;
 }
 
+fn sdf_rounded_rect(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
+    let r = select(
+        select(radii.x, radii.w, p.y > 0.0),
+        select(radii.y, radii.z, p.y > 0.0),
+        p.x > 0.0
+    );
+    let clamped_r = min(r, min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + vec2<f32>(clamped_r, clamped_r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - clamped_r;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Sample atlas in uniform control flow before non-uniform clip discard.
+    // Sample atlas & screen-space derivative in uniform control flow before non-uniform clip discard.
     let cov = textureSample(atlas_tex, atlas_sampler, in.uv).r;
+    let aa = max(max(fwidth(in.world_pos.x), fwidth(in.world_pos.y)), 0.5);
 
+    var clip_alpha = 1.0;
     if in.clip_enabled > 0.5 {
         if in.world_pos.x < in.clip_rect.x
             || in.world_pos.y < in.clip_rect.y
@@ -75,9 +91,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         {
             discard;
         }
+        let max_cr = max(max(in.clip_radii.x, in.clip_radii.y), max(in.clip_radii.z, in.clip_radii.w));
+        if max_cr > 0.001 {
+            let clip_half = (in.clip_rect.zw - in.clip_rect.xy) * 0.5;
+            let clip_center = (in.clip_rect.xy + in.clip_rect.zw) * 0.5;
+            let clip_dist = sdf_rounded_rect(in.world_pos - clip_center, clip_half, in.clip_radii);
+            clip_alpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, clip_dist);
+            if clip_alpha <= 0.001 {
+                discard;
+            }
+        }
     }
 
-    let alpha = cov * in.color.a;
+    let alpha = cov * in.color.a * clip_alpha;
     if alpha <= 0.002 {
         discard;
     }
