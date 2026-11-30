@@ -38,7 +38,6 @@ html, body {
     font-size: 16px;
     line-height: normal;
     color: #0f172a;
-    background-color: #ffffff;
 }
 head, style, script, meta, link, title, template {
     display: none;
@@ -127,6 +126,7 @@ button {
     background-color: #f8fafc;
     color: #0f172a;
     padding: 1px 6px;
+    font-family: sans-serif;
     font-size: 13.3333px;
 }
 input, textarea, select {
@@ -136,6 +136,7 @@ input, textarea, select {
     background-color: #ffffff;
     color: #0f172a;
     padding: 1px 2px;
+    font-family: sans-serif;
     font-size: 13.3333px;
 }
 input[type="checkbox"], input[type="radio"] {

@@ -24,6 +24,7 @@ pub fn curated_os_font_paths() -> &'static [&'static str] {
             "/System/Library/Fonts/AppleSDGothicNeo.ttc",
             "/System/Library/Fonts/Times.ttc",
             "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/SFNSItalic.ttf",
         ]
     }
     #[cfg(target_os = "windows")]
@@ -269,17 +270,16 @@ fn resolve_family_ids(collection: &mut Collection, names: &[&str]) -> Vec<Family
 fn register_curated_generics_and_fallbacks(collection: &mut Collection) {
     let first_any = collection.family_ids().next();
 
-    // Prefer static multi-weight collections (`Helvetica Neue`, `Helvetica`) ahead of variable
-    // fonts (`.SF NS`) so discrete `font.index` faces rasterize Regular/Medium/Bold accurately
-    // in renderers that do not apply variable-font `normalized_coords` yet.
+    // Match platform system UI fonts (`.SF NS` on macOS, `Segoe UI` on Windows) so `system-ui`
+    // metrics, weights (via variable-font `normalized_coords`), and line heights match native UI.
     let system_ui = resolve_family_ids(
         collection,
         &[
-            "Helvetica Neue",
-            "Helvetica",
             ".SF NS",
             "System Font",
             "Segoe UI",
+            "Helvetica Neue",
+            "Helvetica",
             "Arial",
             "DejaVu Sans",
             "Liberation Sans",

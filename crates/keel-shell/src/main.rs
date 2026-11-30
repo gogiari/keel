@@ -371,6 +371,23 @@ impl KeelEngine {
         }
     }
 
+    /// Waits for any in-flight lazy OS system font scan triggered by an uncurated CSS
+    /// `font-family` (e.g. `Georgia`) so static/offscreen captures reflect `document.fonts.ready`.
+    /// No-op when only curated fast-boot fonts were requested.
+    fn finish_pending_fonts_for_offscreen(&mut self) -> bool {
+        if !self.text.is_background_font_scan_running() {
+            return false;
+        }
+        if self.text.ensure_system_fonts_loaded() {
+            let t_layout = Instant::now();
+            layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+            self.last_layout_ms = t_layout.elapsed().as_secs_f64() * 1000.0;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Advances active CSS `@keyframes` animations / transitions to wall-clock elapsed time.
     fn tick_animations(&mut self) -> bool {
         if !self.style.has_active_animations() {
@@ -452,6 +469,13 @@ impl KeelEngine {
 
     fn sync_if_dirty(&mut self) -> bool {
         let mut changed = false;
+        // Re-layout when a background OS system font scan finishes and resolves new families.
+        if self.text.poll_system_fonts() {
+            let t_layout = Instant::now();
+            layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+            self.last_layout_ms = t_layout.elapsed().as_secs_f64() * 1000.0;
+            changed = true;
+        }
         // Run up to 3 stabilization passes so effects/RAFs/ResizeObservers triggered by layout settle cleanly.
         for _ in 0..3 {
             let w = self.width;
@@ -1865,6 +1889,9 @@ fn spawn_stdin_watcher(sink: DevtoolsSink) {
 fn run_headless(args: &CliArgs) -> Result<(), String> {
     let (mut engine, m) = KeelEngine::boot(args)?;
     engine.finish_finite_animations();
+    if args.offscreen.is_some() {
+        engine.finish_pending_fonts_for_offscreen();
+    }
 
     for action in &args.actions {
         match action {
@@ -2055,6 +2082,7 @@ fn run_offscreen_server(
         let t = Instant::now();
         engine.sync_if_dirty();
         engine.finish_finite_animations();
+        engine.finish_pending_fonts_for_offscreen();
         if let Some(g) = gpu.as_mut() {
             let scene = g.renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
             let w = engine.width.round().max(1.0) as u32;

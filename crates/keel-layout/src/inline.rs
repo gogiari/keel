@@ -1,10 +1,11 @@
 use crate::fonts::font_families_from_computed;
 use crate::{TextBrush, TextContext, f32_cache_bits, is_input_leaf, rgba_from_computed_color};
 use keel_dom::{Dom, NodeId, NodeKind, Rect};
+use parley::setting::Tag;
 use parley::{
-    Alignment, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, InlineBox,
-    InlineBoxKind, Layout as ParleyLayout, LineHeight, PositionedLayoutItem, StyleProperty,
-    VerticalAlign,
+    Alignment, FontFamily, FontFamilyName, FontStyle, FontVariation, FontVariations, FontWeight,
+    GenericFamily, InlineBox, InlineBoxKind, Layout as ParleyLayout, LineHeight,
+    PositionedLayoutItem, StyleProperty, VerticalAlign,
 };
 use std::ops::Range;
 use style::color::ColorSpace;
@@ -12,6 +13,7 @@ use style::properties::ComputedValues;
 use style::values::computed::Length;
 use style::values::computed::font::FontStyle as StyloFontStyle;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::values::specified::font::FontOpticalSizing as StyloFontOpticalSizing;
 use style::values::specified::text::{
     TextAlignKeyword, TextDecorationLine, TextTransformCase, WhiteSpaceCollapse,
 };
@@ -81,6 +83,7 @@ pub(crate) struct TextStyleSpec {
     pub deco_color: [u8; 4],
     pub collapse_whitespace: bool,
     pub families: Vec<FontFamilyName<'static>>,
+    pub font_variations: Vec<FontVariation>,
 }
 
 impl Default for TextStyleSpec {
@@ -98,6 +101,7 @@ impl Default for TextStyleSpec {
             deco_color: [15, 23, 42, 255],
             collapse_whitespace: true,
             families: vec![FontFamilyName::Generic(GenericFamily::SansSerif)],
+            font_variations: vec![FontVariation::new(Tag::from_bytes(*b"opsz"), 16.0)],
         }
     }
 }
@@ -168,6 +172,19 @@ pub(crate) fn text_style_from_cv(cv: &ComputedValues) -> TextStyleSpec {
         color
     };
     let families = font_families_from_computed(&font.font_family);
+    let mut font_variations = Vec::with_capacity(font.font_variation_settings.0.len() + 1);
+    let mut has_explicit_opsz = false;
+    for v in font.font_variation_settings.0.iter() {
+        let tag_bytes = v.tag.0.to_be_bytes();
+        if &tag_bytes == b"opsz" {
+            has_explicit_opsz = true;
+        }
+        font_variations.push(FontVariation::new(Tag::from_bytes(tag_bytes), v.value));
+    }
+    if font.font_optical_sizing == StyloFontOpticalSizing::Auto && !has_explicit_opsz {
+        // CSS Fonts Level 4 §4.6: `font-optical-sizing: auto` maps OpenType `opsz` to used font-size.
+        font_variations.push(FontVariation::new(Tag::from_bytes(*b"opsz"), font_size));
+    }
     TextStyleSpec {
         font_size,
         weight,
@@ -181,6 +198,7 @@ pub(crate) fn text_style_from_cv(cv: &ComputedValues) -> TextStyleSpec {
         deco_color,
         collapse_whitespace,
         families,
+        font_variations,
     }
 }
 
@@ -682,6 +700,11 @@ pub(crate) fn push_style_properties_default(
         builder.push_default(StyleProperty::Strikethrough(true));
         builder.push_default(StyleProperty::StrikethroughBrush(Some(spec.deco_color)));
     }
+    if !spec.font_variations.is_empty() {
+        builder.push_default(StyleProperty::FontVariations(FontVariations::from(
+            spec.font_variations.as_slice(),
+        )));
+    }
     if spec.families.is_empty() {
         builder.push_default(StyleProperty::FontFamily(FontFamily::from(
             GenericFamily::SansSerif,
@@ -732,6 +755,17 @@ pub(crate) fn push_style_properties_range(
         );
     } else {
         builder.push(StyleProperty::Strikethrough(false), range.clone());
+    }
+    if !spec.font_variations.is_empty() {
+        builder.push(
+            StyleProperty::FontVariations(FontVariations::from(spec.font_variations.as_slice())),
+            range.clone(),
+        );
+    } else {
+        builder.push(
+            StyleProperty::FontVariations(FontVariations::empty()),
+            range.clone(),
+        );
     }
     if spec.families.is_empty() {
         builder.push(
@@ -845,9 +879,22 @@ fn compute_span_rect_in_layout(layout: &ParleyLayout<TextBrush>, span: &InlineSp
     if span.byte_end > span.byte_start {
         for line in layout.lines() {
             let lm = line.metrics();
+            // CSS Text Level 3 §4.1.3: hanging/collapsible whitespace at the end of a line is
+            // trimmed and excluded from inline bounding geometry.
+            let line_non_hanging_end =
+                lm.inline_min_coord + lm.offset + (lm.advance - lm.hanging_advance).max(0.0);
+            let mut last_run_idx: Option<usize> = None;
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                     let run = glyph_run.run();
+                    let run_idx = run.index();
+                    // Parley splits one shaping `Run` into multiple `GlyphRun`s whenever brush or
+                    // decoration changes; `run.visual_clusters()` spans the whole `Run`, so walk
+                    // each `Run` once starting from its first `GlyphRun`'s offset.
+                    if last_run_idx == Some(run_idx) {
+                        continue;
+                    }
+                    last_run_idx = Some(run_idx);
                     let run_range = run.text_range();
                     if run_range.end <= span.byte_start || run_range.start >= span.byte_end {
                         continue;
@@ -861,10 +908,13 @@ fn compute_span_rect_in_layout(layout: &ParleyLayout<TextBrush>, span: &InlineSp
                         let cr = cluster.text_range();
                         let adv = cluster.advance();
                         if cr.end > span.byte_start && cr.start < span.byte_end {
-                            min_x = min_x.min(cluster_x);
-                            max_x = max_x.max(cluster_x + adv);
-                            min_y = min_y.min(top);
-                            max_y = max_y.max(bottom);
+                            if cluster_x < line_non_hanging_end - 1e-3 {
+                                let cluster_end = (cluster_x + adv).min(line_non_hanging_end);
+                                min_x = min_x.min(cluster_x);
+                                max_x = max_x.max(cluster_end);
+                                min_y = min_y.min(top);
+                                max_y = max_y.max(bottom);
+                            }
                         }
                         cluster_x += adv;
                     }
