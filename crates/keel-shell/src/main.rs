@@ -4,6 +4,8 @@ mod devtools;
 mod hmr;
 mod ime;
 mod inspect;
+mod multi_window;
+mod os_native;
 mod platform;
 mod scroll_physics;
 
@@ -12,9 +14,19 @@ use crate::compositor_loop::{CompositorState, EngineMsg, SceneFrame, ShellEvent,
 use crate::devtools::{DevRequest, DevtoolsSink};
 use crate::hmr::{HmrRecord, Manifest, now_ms, refresh_error_message};
 use crate::ime::{ImeAction, ImeState};
+use crate::multi_window::{
+    KeelWindowId, PRIMARY_WINDOW_ID, SharedGpuContext, WindowSlot, build_blank_secondary_js,
+    build_secondary_window_attributes, build_window_bootstrap_js,
+};
+use crate::os_native::{
+    ClipboardBackend, MENU_ID_APP_QUIT, MENU_ID_FILE_CLOSE_WINDOW, MENU_ID_FILE_NEW_WINDOW,
+    MENU_ID_WINDOW_MINIMIZE, ShellNativeHostBridge, SystemClipboard, build_muda_menu,
+    clipboard_action_for_menu_id, default_menu_specs, install_menu_event_handler,
+    install_native_menu, merge_custom_menu_specs, run_rfd_open_dialog, run_rfd_save_dialog,
+};
 use accesskit::{Action as AkAction, ActionData as AkActionData, ActionRequest as AkActionRequest, TreeId as AkTreeId};
 use keel_dom::{Dom, NodeId};
-use keel_js::{JsRuntime, KeyEventInit, V8Runtime};
+use keel_js::{DragEventKind, JsRuntime, KeyEventInit, NativeHostBridge, OpenWindowRequest, V8Runtime};
 use keel_layout::{
     ImeVisualMetrics, TextContext, hit_test, hit_test_nearest_scroll_container,
     hit_test_scroll_container, layout_document,
@@ -32,13 +44,15 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Modifiers, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Theme, Window, WindowId};
 
+#[derive(Clone)]
 enum HeadlessAction {
     ClickId(String),
     Key(String),
 }
 
+#[derive(Clone)]
 struct CliArgs {
     bundle_dir: Option<PathBuf>,
     bundle_js: Option<PathBuf>,
@@ -184,6 +198,16 @@ struct KeelEngine {
 
 impl KeelEngine {
     fn boot(args: &CliArgs) -> Result<(Self, BootMetrics), String> {
+        Self::boot_with_options(args, None, false, None, None)
+    }
+
+    fn boot_with_options(
+        args: &CliArgs,
+        native_host: Option<Arc<dyn NativeHostBridge>>,
+        initial_dark: bool,
+        bootstrap_js: Option<&str>,
+        inline_js: Option<&str>,
+    ) -> Result<(Self, BootMetrics), String> {
         let mut js_path = args.bundle_js.clone();
         let mut css_path = args.bundle_css.clone();
         let mut vendor_path = None;
@@ -216,15 +240,19 @@ impl KeelEngine {
             ),
             None => None,
         };
-        let (js_src, js_name) = match js_path {
-            Some(ref p) => (
-                Some(
-                    std::fs::read_to_string(p)
-                        .map_err(|e| format!("failed to read {}: {e}", p.display()))?,
+        let (js_src, js_name) = if let Some(code) = inline_js {
+            (Some(code.to_string()), "window.js".to_string())
+        } else {
+            match js_path {
+                Some(ref p) => (
+                    Some(
+                        std::fs::read_to_string(p)
+                            .map_err(|e| format!("failed to read {}: {e}", p.display()))?,
+                    ),
+                    p.to_string_lossy().into_owned(),
                 ),
-                p.to_string_lossy().into_owned(),
-            ),
-            None => (None, "bundle.js".to_string()),
+                None => (None, "bundle.js".to_string()),
+            }
         };
         let css_src = match css_path {
             Some(ref p) => Some(
@@ -252,7 +280,7 @@ impl KeelEngine {
                 })
         };
 
-        Self::boot_from_sources(
+        Self::boot_from_sources_with_options(
             vendor_src.as_deref(),
             js_src.as_deref(),
             &js_name,
@@ -261,6 +289,9 @@ impl KeelEngine {
             args.height as f32,
             args.dpr,
             resolved_snapshot.as_deref(),
+            native_host,
+            initial_dark,
+            bootstrap_js,
         )
     }
 
@@ -274,6 +305,35 @@ impl KeelEngine {
         height: f32,
         dpr: f32,
         snapshot_path: Option<&Path>,
+    ) -> Result<(Self, BootMetrics), String> {
+        Self::boot_from_sources_with_options(
+            vendor_js,
+            bundle_js,
+            js_filename,
+            css_src,
+            width,
+            height,
+            dpr,
+            snapshot_path,
+            None,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn boot_from_sources_with_options(
+        vendor_js: Option<&str>,
+        bundle_js: Option<&str>,
+        js_filename: &str,
+        css_src: Option<&str>,
+        width: f32,
+        height: f32,
+        dpr: f32,
+        snapshot_path: Option<&Path>,
+        native_host: Option<Arc<dyn NativeHostBridge>>,
+        initial_dark: bool,
+        bootstrap_js: Option<&str>,
     ) -> Result<(Self, BootMetrics), String> {
         let t_total = Instant::now();
         let mut dom = Dom::new();
@@ -294,6 +354,16 @@ impl KeelEngine {
         } else {
             V8Runtime::new(&mut dom, width, height, dpr)?
         };
+        if let Some(host) = native_host {
+            js.set_native_host(host);
+        }
+        if initial_dark {
+            style.set_color_scheme(&mut dom, true);
+            let _ = js.set_color_scheme(&mut dom, true);
+        }
+        if let Some(boot_js) = bootstrap_js {
+            let _ = js.eval(&mut dom, boot_js, "keel://window-bootstrap");
+        }
         let v8_boot_ms = t_v8.elapsed().as_secs_f64() * 1000.0;
 
         let t_eval = Instant::now();
@@ -636,6 +706,110 @@ impl KeelEngine {
         res.map(|()| dirty)
     }
 
+    /// Updates both Stylo `@media (prefers-color-scheme)` and JS `window.matchMedia`,
+    /// re-resolves styles & layout immediately so listeners see updated computed styles,
+    /// and runs `sync_if_dirty()`. Returns `true` if styles or DOM changed.
+    fn set_color_scheme(&mut self, dark: bool) -> bool {
+        let style_changed = self.style.set_color_scheme(&mut self.dom, dark);
+        if style_changed {
+            let t_style = Instant::now();
+            self.style.resolve(&mut self.dom);
+            self.last_restyle_ms = t_style.elapsed().as_secs_f64() * 1000.0;
+            let t_layout = Instant::now();
+            layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+            self.last_layout_ms = t_layout.elapsed().as_secs_f64() * 1000.0;
+            self.dom.bump();
+            self.last_gen = self.dom.generation;
+            self.js.mark_layout_generation(self.dom.generation);
+        }
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let _ = self
+            .js
+            .with_layout_context(style, text, w, h, |rt| rt.set_color_scheme(dom, dark));
+        let synced = self.sync_if_dirty();
+        style_changed || synced
+    }
+
+    fn dispatch_clipboard_shortcut(&mut self, action: &str) -> Result<bool, String> {
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let res = self.js.with_layout_context(style, text, w, h, |rt| {
+            rt.dispatch_clipboard_shortcut(dom, action)
+        });
+        let dirty = self.sync_if_dirty();
+        res.map(|()| dirty)
+    }
+
+    fn dispatch_file_drag(
+        &mut self,
+        kind: DragEventKind,
+        paths: &[String],
+        x: f32,
+        y: f32,
+    ) -> Result<bool, String> {
+        let target_id = hit_test(&self.dom, x, y).unwrap_or(self.dom.body_id);
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let res = self.js.with_layout_context(style, text, w, h, |rt| {
+            rt.dispatch_file_drag(dom, kind, target_id, paths, x, y)
+        });
+        let dirty = self.sync_if_dirty();
+        res.map(|()| dirty)
+    }
+
+    fn dispatch_menu_action(&mut self, action_id: &str) -> Result<bool, String> {
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let res = self.js.with_layout_context(style, text, w, h, |rt| {
+            rt.dispatch_menu_action(dom, action_id)
+        });
+        let dirty = self.sync_if_dirty();
+        res.map(|()| dirty)
+    }
+
+    fn dispatch_window_message(
+        &mut self,
+        source_window_id: u64,
+        payload: &str,
+    ) -> Result<bool, String> {
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let res = self.js.with_layout_context(style, text, w, h, |rt| {
+            rt.dispatch_window_message(dom, source_window_id, payload)
+        });
+        let dirty = self.sync_if_dirty();
+        res.map(|()| dirty)
+    }
+
+    fn notify_window_closed(&mut self, window_id: u64) -> Result<bool, String> {
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let res = self.js.with_layout_context(style, text, w, h, |rt| {
+            rt.notify_window_closed(dom, window_id)
+        });
+        let dirty = self.sync_if_dirty();
+        res.map(|()| dirty)
+    }
+
     /// Applies clamped scroll offset `(left, top)` to `target_id`, refreshes layout rects,
     /// and optionally dispatches a DOM `scroll` event.
     /// Returns `(clamped_offset, scroll_changed, js_mutated_dom)`.
@@ -818,6 +992,10 @@ fn percentile(values: &VecDeque<f64>, p: f64) -> f64 {
 struct ShellCore {
     args: CliArgs,
     engine: Option<KeelEngine>,
+    native_host: Option<Arc<dyn NativeHostBridge>>,
+    dark_mode: bool,
+    bootstrap_js: Option<String>,
+    inline_js: Option<String>,
     scene_builder: SceneBuilder,
     last_synced_scroll: HashMap<NodeId, [f32; 2]>,
     pending_scroll_overrides: Vec<(NodeId, [f32; 2])>,
@@ -841,6 +1019,10 @@ impl ShellCore {
         Self {
             args,
             engine: None,
+            native_host: None,
+            dark_mode: false,
+            bootstrap_js: None,
+            inline_js: None,
             scene_builder: SceneBuilder::new(),
             last_synced_scroll: HashMap::new(),
             pending_scroll_overrides: Vec::new(),
@@ -927,10 +1109,16 @@ impl ShellCore {
     }
 
     fn boot_initial(&mut self) -> Result<bool, String> {
-        if self.args.bundle_dir.is_some() {
+        if self.inline_js.is_none() && self.args.bundle_dir.is_some() {
             Ok(self.load_manifest())
         } else {
-            let (engine, m) = KeelEngine::boot(&self.args)?;
+            let (engine, m) = KeelEngine::boot_with_options(
+                &self.args,
+                self.native_host.clone(),
+                self.dark_mode,
+                self.bootstrap_js.as_deref(),
+                self.inline_js.as_deref(),
+            )?;
             println!(
                 "[keel] booted in {:.1} ms (v8={:.1}ms react={:.1}ms stylo={:.1}ms layout={:.1}ms)",
                 m.total_ms, m.v8_boot_ms, m.js_eval_ms, m.style_ms, m.layout_ms
@@ -1081,7 +1269,7 @@ impl ShellCore {
         let can_refresh = self.engine.is_some() && !vendor_changed && manifest.vendor.is_some();
         if !can_refresh {
             let css_to_use = new_css.as_deref().or(self.last_css.as_deref());
-            match KeelEngine::boot_from_sources(
+            match KeelEngine::boot_from_sources_with_options(
                 vendor.as_deref(),
                 Some(&bundle),
                 &js_file,
@@ -1090,6 +1278,9 @@ impl ShellCore {
                 height,
                 dpr,
                 None,
+                self.native_host.clone(),
+                self.dark_mode,
+                self.bootstrap_js.as_deref(),
             ) {
                 Ok((engine, _)) => {
                     record.js_strategy = Some(if first { "boot" } else { "reload" }.into());
@@ -1180,7 +1371,7 @@ impl ShellCore {
                     }
                     Err(restore_err) => {
                         let css_to_use = new_css.as_deref().or(self.last_css.as_deref());
-                        match KeelEngine::boot_from_sources(
+                        match KeelEngine::boot_from_sources_with_options(
                             vendor.as_deref(),
                             Some(&bundle),
                             &js_file,
@@ -1189,6 +1380,9 @@ impl ShellCore {
                             height,
                             dpr,
                             None,
+                            self.native_host.clone(),
+                            self.dark_mode,
+                            self.bootstrap_js.as_deref(),
                         ) {
                             Ok((new_engine, _)) => {
                                 record.js_strategy = Some("reload".into());
@@ -1820,6 +2014,85 @@ impl ShellCore {
                 summary["ok"] = json!(true);
                 (summary, dirty)
             }
+            "theme" => {
+                let Some(engine) = self.engine.as_mut() else {
+                    return (json!({ "ok": false, "error": "no app loaded" }), false);
+                };
+                if let Some(dark) = args.get("dark").and_then(|v| v.as_bool()) {
+                    let changed = engine.set_color_scheme(dark);
+                    let is_dark = engine.style.is_dark_mode();
+                    self.dark_mode = dark;
+                    self.drain_engine_logs();
+                    (
+                        json!({
+                            "ok": true,
+                            "dark": is_dark,
+                            "changed": changed,
+                        }),
+                        true,
+                    )
+                } else {
+                    (
+                        json!({
+                            "ok": true,
+                            "dark": engine.style.is_dark_mode(),
+                        }),
+                        false,
+                    )
+                }
+            }
+            "drop" => {
+                let Some(engine) = self.engine.as_mut() else {
+                    return (json!({ "ok": false, "error": "no app loaded" }), false);
+                };
+                engine.sync_if_dirty();
+                let paths: Vec<String> = args
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let target = hit_test(&engine.dom, x, y).unwrap_or(engine.dom.body_id);
+                let kind_arg = args.get("kind").and_then(|v| v.as_str());
+                let res = match kind_arg {
+                    Some("enter") => engine.dispatch_file_drag(DragEventKind::Enter, &paths, x, y),
+                    Some("over") => engine.dispatch_file_drag(DragEventKind::Over, &paths, x, y),
+                    Some("leave") => engine.dispatch_file_drag(DragEventKind::Leave, &paths, x, y),
+                    Some("drop") => engine.dispatch_file_drag(DragEventKind::Drop, &paths, x, y),
+                    _ => {
+                        let mut r = engine.dispatch_file_drag(DragEventKind::Enter, &paths, x, y);
+                        if r.is_ok() {
+                            r = engine.dispatch_file_drag(DragEventKind::Over, &paths, x, y);
+                        }
+                        if r.is_ok() {
+                            r = engine.dispatch_file_drag(DragEventKind::Drop, &paths, x, y);
+                        }
+                        r
+                    }
+                };
+                self.drain_engine_logs();
+                match res {
+                    Ok(_) => (
+                        json!({
+                            "ok": true,
+                            "target": target,
+                            "paths": paths,
+                            "x": x,
+                            "y": y,
+                        }),
+                        true,
+                    ),
+                    Err(e) => {
+                        self.diagnostics.push_js_error("devtools.drop", &e);
+                        (json!({ "ok": false, "error": e }), true)
+                    }
+                }
+            }
             other => (
                 json!({ "ok": false, "error": format!("unknown command `{other}`") }),
                 false,
@@ -2149,25 +2422,40 @@ fn run_offscreen_server(
     Ok(())
 }
 
-/// Spawns the independent Engine Thread (`keel-engine`) owning `KeelEngine` (V8 + Dom + Stylo +
-/// Taffy + Parley) and `SceneBuilder`. Produces immutable `Arc<DisplayList>` frames and wakes
-/// the Main/Compositor Thread via `ShellSink` without ever blocking GPU presentation.
-fn spawn_engine_thread(
+struct EngineThreadConfig {
+    window_id: KeelWindowId,
     args: CliArgs,
     devtools_port: Option<u16>,
     offscreen: bool,
+    native_host: Option<Arc<dyn NativeHostBridge>>,
+    bootstrap_js: Option<String>,
+    inline_js: Option<String>,
+    initial_dark: bool,
+}
+
+/// Spawns an independent Engine Thread (`keel-engine-<id>`) owning `KeelEngine` (V8 + Dom +
+/// Stylo + Taffy + Parley) and `SceneBuilder`. Produces immutable `Arc<DisplayList>` frames and
+/// wakes the Main/Compositor Thread via `ShellSink` without ever blocking GPU presentation.
+fn spawn_engine_thread_with_config(
+    cfg: EngineThreadConfig,
     rx: mpsc::Receiver<EngineMsg>,
     sink: ShellSink,
     a11y_active: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
+    let window_id = cfg.window_id;
     std::thread::Builder::new()
-        .name("keel-engine".into())
+        .name(format!("keel-engine-{window_id}"))
         .spawn(move || {
-            let mut core = ShellCore::new(args, devtools_port, offscreen);
+            let mut core = ShellCore::new(cfg.args, cfg.devtools_port, cfg.offscreen);
+            core.native_host = cfg.native_host;
+            core.bootstrap_js = cfg.bootstrap_js;
+            core.inline_js = cfg.inline_js;
+            core.dark_mode = cfg.initial_dark;
+
             let publish_scene = |core: &mut ShellCore| {
                 let include_a11y = a11y_active.load(Ordering::Acquire);
                 if let Some(frame) = core.build_scene_frame(include_a11y) {
-                    let _ = sink.send(ShellEvent::SceneReady(frame));
+                    let _ = sink.send(ShellEvent::SceneReady { window_id, frame });
                 }
             };
 
@@ -2189,8 +2477,11 @@ fn spawn_engine_thread(
                             }
                         }
                         Err(e) => {
-                            eprintln!("[keel] initial boot error: {e}");
-                            let _ = sink.send(ShellEvent::EngineError(e));
+                            eprintln!("[keel][win {window_id}] initial boot error: {e}");
+                            let _ = sink.send(ShellEvent::EngineError {
+                                window_id,
+                                error: e,
+                            });
                         }
                     },
                     Ok(EngineMsg::ManifestChanged) => {
@@ -2206,6 +2497,16 @@ fn spawn_engine_thread(
                             engine.resize(width, height, dpr);
                             core.drain_engine_logs();
                             publish_scene(&mut core);
+                        }
+                    }
+                    Ok(EngineMsg::ThemeChanged { dark }) => {
+                        core.dark_mode = dark;
+                        if let Some(engine) = core.engine.as_mut() {
+                            let changed = engine.set_color_scheme(dark);
+                            core.drain_engine_logs();
+                            if changed {
+                                publish_scene(&mut core);
+                            }
                         }
                     }
                     Ok(EngineMsg::PointerDown { x, y, button }) => {
@@ -2260,8 +2561,98 @@ fn spawn_engine_thread(
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!("[keel] key handler error: {e}");
+                                    eprintln!("[keel][win {window_id}] key handler error: {e}");
                                     core.diagnostics.push_js_error("key", &e);
+                                    core.drain_engine_logs();
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::ClipboardShortcut(action)) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            match engine.dispatch_clipboard_shortcut(&action) {
+                                Ok(dirty) => {
+                                    core.drain_engine_logs();
+                                    if dirty {
+                                        publish_scene(&mut core);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[keel][win {window_id}] clipboard error: {e}");
+                                    core.diagnostics.push_js_error("clipboard", &e);
+                                    core.drain_engine_logs();
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::FileDrag { kind, paths, x, y }) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            match engine.dispatch_file_drag(kind, &paths, x, y) {
+                                Ok(dirty) => {
+                                    core.drain_engine_logs();
+                                    if dirty {
+                                        publish_scene(&mut core);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[keel][win {window_id}] file drag error: {e}");
+                                    core.diagnostics.push_js_error("drag", &e);
+                                    core.drain_engine_logs();
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::MenuAction(action_id)) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            match engine.dispatch_menu_action(&action_id) {
+                                Ok(dirty) => {
+                                    core.drain_engine_logs();
+                                    if dirty {
+                                        publish_scene(&mut core);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[keel][win {window_id}] menu action error: {e}");
+                                    core.diagnostics.push_js_error("menu", &e);
+                                    core.drain_engine_logs();
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::WindowMessage {
+                        source_window_id,
+                        payload,
+                    }) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            match engine.dispatch_window_message(source_window_id, &payload) {
+                                Ok(dirty) => {
+                                    core.drain_engine_logs();
+                                    if dirty {
+                                        publish_scene(&mut core);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[keel][win {window_id}] postMessage error: {e}");
+                                    core.diagnostics.push_js_error("window.message", &e);
+                                    core.drain_engine_logs();
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::WindowClosed {
+                        window_id: closed_id,
+                    }) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            match engine.notify_window_closed(closed_id) {
+                                Ok(dirty) => {
+                                    core.drain_engine_logs();
+                                    if dirty {
+                                        publish_scene(&mut core);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[keel][win {window_id}] window closed error: {e}");
+                                    core.diagnostics.push_js_error("window.closed", &e);
                                     core.drain_engine_logs();
                                 }
                             }
@@ -2275,7 +2666,7 @@ fn spawn_engine_thread(
                                     publish_scene(&mut core);
                                 }
                                 Err(e) => {
-                                    eprintln!("[keel] ime error: {e}");
+                                    eprintln!("[keel][win {window_id}] ime error: {e}");
                                     core.diagnostics.push_js_error("ime", &e);
                                     core.drain_engine_logs();
                                 }
@@ -2304,7 +2695,7 @@ fn spawn_engine_thread(
                                         &title,
                                         engine.dpr as f64,
                                     );
-                                    let _ = sink.send(ShellEvent::A11yTreeReady(tree));
+                                    let _ = sink.send(ShellEvent::A11yTreeReady { window_id, tree });
                                 }
                             }
                         }
@@ -2332,7 +2723,7 @@ fn spawn_engine_thread(
                                 &title,
                                 engine.dpr as f64,
                             );
-                            let _ = sink.send(ShellEvent::A11yTreeReady(tree));
+                            let _ = sink.send(ShellEvent::A11yTreeReady { window_id, tree });
                         }
                     }
                     Ok(EngineMsg::Devtools(req)) => {
@@ -2345,6 +2736,7 @@ fn spawn_engine_thread(
                                 .to_string();
                             if let Some(frame) = core.build_scene_frame(false) {
                                 let _ = sink.send(ShellEvent::CaptureScreenshot {
+                                    window_id,
                                     display_list: frame.display_list,
                                     atlas_update: frame.atlas_update,
                                     width: frame.width.round().max(1.0) as u32,
@@ -2391,6 +2783,32 @@ fn spawn_engine_thread(
         .expect("spawn keel-engine thread")
 }
 
+#[cfg(test)]
+fn spawn_engine_thread(
+    args: CliArgs,
+    devtools_port: Option<u16>,
+    offscreen: bool,
+    rx: mpsc::Receiver<EngineMsg>,
+    sink: ShellSink,
+    a11y_active: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    spawn_engine_thread_with_config(
+        EngineThreadConfig {
+            window_id: PRIMARY_WINDOW_ID,
+            args,
+            devtools_port,
+            offscreen,
+            native_host: None,
+            bootstrap_js: None,
+            inline_js: None,
+            initial_dark: false,
+        },
+        rx,
+        sink,
+        a11y_active,
+    )
+}
+
 fn map_winit_key(logical: &Key, physical: &PhysicalKey) -> (String, String) {
     let key = match logical {
         Key::Named(NamedKey::Enter) => "Enter".to_string(),
@@ -2417,52 +2835,297 @@ fn map_winit_key(logical: &Key, physical: &PhysicalKey) -> (String, String) {
     (key, code)
 }
 
-/// Main/Compositor Thread `winit` application.
-/// Owns ONLY `Window`, `wgpu::Surface`/`Device`/`Queue`, `GpuRenderer`, `CompositorState`,
-/// `ImeState`, and `accesskit_winit::Adapter`. Never blocks on V8/Stylo/Taffy/Parley!
-struct WindowedApp {
-    title: String,
-    init_width: u32,
-    init_height: u32,
-    init_dpr: f32,
-    dpr_set: bool,
-    proxy: EventLoopProxy<ShellEvent>,
+fn is_clipboard_shortcut_key(key: &str, ctrl: bool, alt: bool, meta: bool) -> bool {
+    if alt {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let primary_mod = {
+        let _ = ctrl;
+        meta
+    };
+    #[cfg(not(target_os = "macos"))]
+    let primary_mod = {
+        let _ = meta;
+        ctrl
+    };
+    if !primary_mod {
+        return false;
+    }
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "a" | "c" | "v" | "x"
+    )
+}
+
+struct PrimaryEngineSeed {
     engine_tx: mpsc::Sender<EngineMsg>,
     a11y_active: Arc<AtomicBool>,
-    a11y_adapter: Option<accesskit_winit::Adapter>,
-    latest_a11y_tree: Option<accesskit::TreeUpdate>,
-    compositor: CompositorState,
-    ime: ImeState,
-    window: Option<Arc<Window>>,
-    surface: Option<wgpu::Surface<'static>>,
-    device: Option<wgpu::Device>,
-    queue: Option<wgpu::Queue>,
-    config: Option<wgpu::SurfaceConfiguration>,
-    renderer: Option<GpuRenderer>,
-    cursor: (f32, f32),
-    modifiers: Modifiers,
+    engine_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Multi-window Main/Compositor Thread `winit` application.
+/// Shares a single `SharedGpuContext` (`Instance`/`Adapter`/`Device`/`Queue`) across all windows.
+/// Each `WindowSlot` owns its `Window`, `wgpu::Surface`, `GpuRenderer`, `CompositorState`,
+/// `ImeState`, `accesskit_winit::Adapter`, drag state, and decoupled Engine Thread.
+struct WindowedApp {
+    base_args: CliArgs,
+    devtools_port: Option<u16>,
+    proxy: EventLoopProxy<ShellEvent>,
+    clipboard: Arc<dyn ClipboardBackend>,
+    native_menu: Option<muda::Menu>,
+    gpu: Option<SharedGpuContext>,
+    slots: HashMap<WindowId, WindowSlot>,
+    keel_to_winit: HashMap<KeelWindowId, WindowId>,
+    focused_window: Option<KeelWindowId>,
+    next_window_id: KeelWindowId,
+    primary_seed: Option<PrimaryEngineSeed>,
+    last_menu_clipboard_at: Option<Instant>,
 }
 
 impl WindowedApp {
-    fn request_redraw(&self) {
-        if let Some(win) = &self.window {
-            win.request_redraw();
+    fn default_title(&self) -> String {
+        self.base_args
+            .title
+            .clone()
+            .unwrap_or_else(|| "Keel Native Web Engine".to_string())
+    }
+
+    fn resolved_dpr(&self, window: &Window) -> f32 {
+        if self.base_args.dpr_set {
+            self.base_args.dpr
+        } else {
+            window.scale_factor() as f32
+        }
+    }
+
+    fn focused_keel_id(&self) -> Option<KeelWindowId> {
+        if let Some(id) = self.focused_window
+            && self.keel_to_winit.contains_key(&id)
+        {
+            return Some(id);
+        }
+        if self.keel_to_winit.contains_key(&PRIMARY_WINDOW_ID) {
+            return Some(PRIMARY_WINDOW_ID);
+        }
+        self.keel_to_winit.keys().copied().min()
+    }
+
+    fn slot_by_keel_id(&self, keel_id: KeelWindowId) -> Option<&WindowSlot> {
+        let wid = self.keel_to_winit.get(&keel_id)?;
+        self.slots.get(wid)
+    }
+
+    fn slot_by_keel_id_mut(&mut self, keel_id: KeelWindowId) -> Option<&mut WindowSlot> {
+        let wid = *self.keel_to_winit.get(&keel_id)?;
+        self.slots.get_mut(&wid)
+    }
+
+    fn install_menu_specs(&mut self, specs: &[keel_js::MenuItemSpec]) {
+        match build_muda_menu(specs) {
+            Ok(menu) => {
+                install_native_menu(&menu);
+                self.native_menu = Some(menu);
+            }
+            Err(e) => {
+                eprintln!("[keel] failed to build native menu bar: {e}");
+            }
+        }
+    }
+
+    fn spawn_secondary_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        opener_id: Option<KeelWindowId>,
+        req: OpenWindowRequest,
+    ) -> Result<KeelWindowId, String> {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Err("shared GPU context not initialized".to_string());
+        };
+        let default_title = self.default_title();
+        let attrs = build_secondary_window_attributes(&req, &default_title);
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("create secondary window failed: {e}"))?,
+        );
+        let a11y_adapter =
+            accesskit_winit::Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
+        window.set_visible(true);
+
+        let (surface, config, renderer) = gpu.create_surface_for_window(Arc::clone(&window))?;
+        let dpr = self.resolved_dpr(&window);
+        let phys = window.inner_size();
+        let logical_w = (phys.width as f32 / dpr).max(1.0);
+        let logical_h = (phys.height as f32 / dpr).max(1.0);
+        let initial_dark = matches!(window.theme(), Some(Theme::Dark));
+
+        let keel_id = self.next_window_id;
+        self.next_window_id = self.next_window_id.saturating_add(1);
+
+        let mut child_args = self.base_args.clone();
+        child_args.width = logical_w.round().max(1.0) as u32;
+        child_args.height = logical_h.round().max(1.0) as u32;
+        child_args.dpr = dpr;
+        let title = if req.title.trim().is_empty() {
+            if req.name.trim().is_empty() {
+                default_title.clone()
+            } else {
+                req.name.clone()
+            }
+        } else {
+            req.title.clone()
+        };
+        child_args.title = Some(title.clone());
+
+        let mut inline_js = None;
+        let trimmed_url = req.url.trim();
+        let url_path = PathBuf::from(trimmed_url);
+        if !trimmed_url.is_empty() && url_path.is_file() && trimmed_url.ends_with(".js") {
+            child_args.bundle_dir = None;
+            child_args.bundle_js = Some(url_path.clone());
+            let sibling_css = url_path.with_extension("css");
+            child_args.bundle_css = sibling_css.is_file().then_some(sibling_css);
+        } else if trimmed_url.eq_ignore_ascii_case("about:blank")
+            || (child_args.bundle_dir.is_none() && child_args.bundle_js.is_none())
+        {
+            child_args.bundle_dir = None;
+            child_args.bundle_js = None;
+            inline_js = Some(build_blank_secondary_js(&title, trimmed_url));
+        }
+
+        let bootstrap_js = Some(build_window_bootstrap_js(keel_id, opener_id, Some(&req)));
+        let native_host: Arc<dyn NativeHostBridge> = Arc::new(ShellNativeHostBridge::new(
+            keel_id,
+            Arc::clone(&self.clipboard),
+            ShellSink::EventLoop(self.proxy.clone()),
+        ));
+
+        let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+        let a11y_active = Arc::new(AtomicBool::new(false));
+        let engine_handle = spawn_engine_thread_with_config(
+            EngineThreadConfig {
+                window_id: keel_id,
+                args: child_args,
+                devtools_port: self.devtools_port,
+                offscreen: false,
+                native_host: Some(native_host),
+                bootstrap_js,
+                inline_js,
+                initial_dark,
+            },
+            engine_rx,
+            ShellSink::EventLoop(self.proxy.clone()),
+            Arc::clone(&a11y_active),
+        );
+
+        let _ = engine_tx.send(EngineMsg::SetGpuInfo(gpu.adapter_info.clone()));
+        let _ = engine_tx.send(EngineMsg::Resize {
+            width: logical_w,
+            height: logical_h,
+            dpr,
+        });
+        let _ = engine_tx.send(EngineMsg::ThemeChanged { dark: initial_dark });
+        let _ = engine_tx.send(EngineMsg::BootInitial);
+
+        let winit_id = window.id();
+        let slot = WindowSlot {
+            keel_id,
+            opener_id,
+            is_primary: false,
+            is_popover: req.is_popover,
+            window,
+            surface,
+            config,
+            renderer,
+            compositor: CompositorState::new(logical_w, logical_h, dpr),
+            ime: ImeState::new(),
+            a11y_active,
+            a11y_adapter,
+            latest_a11y_tree: None,
+            cursor: (0.0, 0.0),
+            modifiers: Modifiers::default(),
+            hovered_files: Vec::new(),
+            engine_tx,
+            engine_handle: Some(engine_handle),
+        };
+        self.slots.insert(winit_id, slot);
+        self.keel_to_winit.insert(keel_id, winit_id);
+        self.focused_window = Some(keel_id);
+        Ok(keel_id)
+    }
+
+    fn close_window_by_keel_id(&mut self, event_loop: &ActiveEventLoop, keel_id: KeelWindowId) {
+        let Some(winit_id) = self.keel_to_winit.remove(&keel_id) else {
+            return;
+        };
+        let Some(mut slot) = self.slots.remove(&winit_id) else {
+            return;
+        };
+        let opener_id = slot.opener_id;
+        slot.shutdown_engine();
+        drop(slot);
+
+        if let Some(oid) = opener_id
+            && let Some(opener) = self.slot_by_keel_id(oid)
+        {
+            let _ = opener
+                .engine_tx
+                .send(EngineMsg::WindowClosed { window_id: keel_id });
+        }
+
+        if self.focused_window == Some(keel_id) {
+            self.focused_window = opener_id
+                .filter(|oid| self.keel_to_winit.contains_key(oid))
+                .or_else(|| {
+                    if self.keel_to_winit.contains_key(&PRIMARY_WINDOW_ID) {
+                        Some(PRIMARY_WINDOW_ID)
+                    } else {
+                        self.keel_to_winit.keys().copied().min()
+                    }
+                });
+        }
+
+        if self.slots.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn shutdown_all_windows(&mut self) {
+        let ids: Vec<KeelWindowId> = self.keel_to_winit.keys().copied().collect();
+        for keel_id in ids {
+            if let Some(wid) = self.keel_to_winit.remove(&keel_id)
+                && let Some(mut slot) = self.slots.remove(&wid)
+            {
+                slot.shutdown_engine();
+            }
+        }
+        if let Some(mut seed) = self.primary_seed.take() {
+            let _ = seed.engine_tx.send(EngineMsg::Shutdown);
+            if let Some(h) = seed.engine_handle.take() {
+                let _ = h.join();
+            }
         }
     }
 }
 
 impl ApplicationHandler<ShellEvent> for WindowedApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if !self.slots.is_empty() {
             return;
         }
+        let Some(seed) = self.primary_seed.take() else {
+            return;
+        };
+
         // Mandatory AccessKit + winit 0.30 init order:
         // 1. Create window with `.with_visible(false)`
         // 2. Attach `accesskit_winit::Adapter::with_event_loop_proxy`
         // 3. Call `window.set_visible(true)`
+        let title = self.default_title();
         let attrs = Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(self.init_width, self.init_height))
+            .with_title(title.clone())
+            .with_inner_size(LogicalSize::new(self.base_args.width, self.base_args.height))
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         let a11y_adapter = accesskit_winit::Adapter::with_event_loop_proxy(
@@ -2472,119 +3135,128 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
         );
         window.set_visible(true);
 
-        let dpr = if self.dpr_set {
-            self.init_dpr
-        } else {
-            window.scale_factor() as f32
-        };
+        // Install standard macOS/desktop native menu bar (Main Thread, windowed mode only).
+        let default_specs = default_menu_specs(&title);
+        self.install_menu_specs(&default_specs);
+
+        let dpr = self.resolved_dpr(&window);
         let phys = window.inner_size();
         let logical_w = (phys.width as f32 / dpr).max(1.0);
         let logical_h = (phys.height as f32 / dpr).max(1.0);
-        self.compositor.viewport_w = logical_w;
-        self.compositor.viewport_h = logical_h;
-        self.compositor.dpr = dpr;
+        let initial_dark = matches!(window.theme(), Some(Theme::Dark));
 
-        let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(Arc::clone(&window))
-            .expect("create surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .expect("adapter");
-        let info = adapter.get_info();
-        let _ = self
+        let (gpu, surface, config, renderer) =
+            SharedGpuContext::init_with_window(Arc::clone(&window));
+        let _ = seed
             .engine_tx
-            .send(EngineMsg::SetGpuInfo(format!("{} ({:?})", info.name, info.backend)));
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("device");
-        let mut config = surface
-            .get_default_config(&adapter, phys.width.max(1), phys.height.max(1))
-            .expect("surface default config");
-        let caps = surface.get_capabilities(&adapter);
-        if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
-            config.format = f;
-        }
-        config.desired_maximum_frame_latency = 1;
-        let format = config.format;
-        surface.configure(&device, &config);
-
-        let renderer = GpuRenderer::new(&device, format);
-        self.window = Some(window);
-        self.a11y_adapter = Some(a11y_adapter);
-        self.surface = Some(surface);
-        self.device = Some(device);
-        self.queue = Some(queue);
-        self.config = Some(config);
-        self.renderer = Some(renderer);
-
-        // Kick off non-blocking initial boot on the Engine Thread with the monitor's real DPR.
-        let _ = self.engine_tx.send(EngineMsg::Resize {
+            .send(EngineMsg::SetGpuInfo(gpu.adapter_info.clone()));
+        let _ = seed.engine_tx.send(EngineMsg::Resize {
             width: logical_w,
             height: logical_h,
             dpr,
         });
-        let _ = self.engine_tx.send(EngineMsg::BootInitial);
+        let _ = seed
+            .engine_tx
+            .send(EngineMsg::ThemeChanged { dark: initial_dark });
+        let _ = seed.engine_tx.send(EngineMsg::BootInitial);
+
+        let winit_id = window.id();
+        let slot = WindowSlot {
+            keel_id: PRIMARY_WINDOW_ID,
+            opener_id: None,
+            is_primary: true,
+            is_popover: false,
+            window,
+            surface,
+            config,
+            renderer,
+            compositor: CompositorState::new(logical_w, logical_h, dpr),
+            ime: ImeState::new(),
+            a11y_active: seed.a11y_active,
+            a11y_adapter,
+            latest_a11y_tree: None,
+            cursor: (0.0, 0.0),
+            modifiers: Modifiers::default(),
+            hovered_files: Vec::new(),
+            engine_tx: seed.engine_tx,
+            engine_handle: seed.engine_handle,
+        };
+        self.gpu = Some(gpu);
+        self.slots.insert(winit_id, slot);
+        self.keel_to_winit.insert(PRIMARY_WINDOW_ID, winit_id);
+        self.focused_window = Some(PRIMARY_WINDOW_ID);
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ShellEvent) {
         match event {
             ShellEvent::ManifestChanged => {
-                let _ = self.engine_tx.send(EngineMsg::ManifestChanged);
+                for slot in self.slots.values() {
+                    let _ = slot.engine_tx.send(EngineMsg::ManifestChanged);
+                }
             }
             ShellEvent::Devtools(req) => {
-                let _ = self.engine_tx.send(EngineMsg::Devtools(req));
+                let target_id = req
+                    .args
+                    .get("windowId")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| self.focused_keel_id())
+                    .unwrap_or(PRIMARY_WINDOW_ID);
+                if let Some(slot) = self.slot_by_keel_id(target_id) {
+                    let _ = slot.engine_tx.send(EngineMsg::Devtools(req));
+                } else {
+                    let _ = req
+                        .reply
+                        .send(json!({ "ok": false, "error": "target window not found" }));
+                }
             }
-            ShellEvent::AccessKit(ev) => match ev.window_event {
-                accesskit_winit::WindowEvent::InitialTreeRequested => {
-                    self.a11y_active.store(true, Ordering::Release);
-                    if let (Some(adapter), Some(tree)) =
-                        (self.a11y_adapter.as_mut(), self.latest_a11y_tree.clone())
-                    {
-                        adapter.update_if_active(|| tree);
-                    }
-                    let _ = self.engine_tx.send(EngineMsg::RequestA11yTree);
-                }
-                accesskit_winit::WindowEvent::ActionRequested(req) => {
-                    if let Some(action) = a11y::translate_action_request(&req) {
-                        let _ = self.engine_tx.send(EngineMsg::A11yAction(action));
-                    }
-                }
-                accesskit_winit::WindowEvent::AccessibilityDeactivated => {
-                    self.a11y_active.store(false, Ordering::Release);
-                }
-            },
-            ShellEvent::SceneReady(frame) => {
-                if let (Some(queue), Some(renderer), Some(upd)) =
-                    (&self.queue, &mut self.renderer, &frame.atlas_update)
-                {
-                    renderer.apply_atlas_update(queue, upd);
-                }
-                self.compositor.apply_scene_frame(&frame);
-                if let Some(win) = &self.window {
-                    self.ime
-                        .sync_window(win, frame.ime_allowed, frame.ime_metrics);
-                }
-                if let Some(tree) = frame.a11y_tree {
-                    self.latest_a11y_tree = Some(tree.clone());
-                    if let Some(adapter) = &mut self.a11y_adapter {
-                        adapter.update_if_active(|| tree);
+            ShellEvent::AccessKit(ev) => {
+                if let Some(slot) = self.slots.get_mut(&ev.window_id) {
+                    match ev.window_event {
+                        accesskit_winit::WindowEvent::InitialTreeRequested => {
+                            slot.a11y_active.store(true, Ordering::Release);
+                            if let Some(tree) = slot.latest_a11y_tree.clone() {
+                                slot.a11y_adapter.update_if_active(|| tree);
+                            }
+                            let _ = slot.engine_tx.send(EngineMsg::RequestA11yTree);
+                        }
+                        accesskit_winit::WindowEvent::ActionRequested(req) => {
+                            if let Some(action) = a11y::translate_action_request(&req) {
+                                let _ = slot.engine_tx.send(EngineMsg::A11yAction(action));
+                            }
+                        }
+                        accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                            slot.a11y_active.store(false, Ordering::Release);
+                        }
                     }
                 }
-                self.request_redraw();
             }
-            ShellEvent::A11yTreeReady(tree) => {
-                self.latest_a11y_tree = Some(tree.clone());
-                if let Some(adapter) = &mut self.a11y_adapter {
-                    adapter.update_if_active(|| tree);
+            ShellEvent::SceneReady { window_id, frame } => {
+                let Some(winit_id) = self.keel_to_winit.get(&window_id).copied() else {
+                    return;
+                };
+                if let Some(slot) = self.slots.get_mut(&winit_id) {
+                    if let (Some(gpu), Some(upd)) = (&self.gpu, &frame.atlas_update) {
+                        slot.renderer.apply_atlas_update(&gpu.queue, upd);
+                    }
+                    slot.compositor.apply_scene_frame(&frame);
+                    slot.ime
+                        .sync_window(&slot.window, frame.ime_allowed, frame.ime_metrics);
+                    if let Some(tree) = frame.a11y_tree {
+                        slot.latest_a11y_tree = Some(tree.clone());
+                        slot.a11y_adapter.update_if_active(|| tree);
+                    }
+                    slot.window.request_redraw();
+                }
+            }
+            ShellEvent::A11yTreeReady { window_id, tree } => {
+                if let Some(slot) = self.slot_by_keel_id_mut(window_id) {
+                    slot.latest_a11y_tree = Some(tree.clone());
+                    slot.a11y_adapter.update_if_active(|| tree);
                 }
             }
             ShellEvent::CaptureScreenshot {
+                window_id,
                 display_list,
                 atlas_update,
                 width,
@@ -2593,19 +3265,22 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
                 path,
                 reply,
             } => {
-                let resp = if let (Some(device), Some(queue), Some(renderer)) =
-                    (&self.device, &self.queue, &mut self.renderer)
+                let resp = if let (Some(gpu), Some(wid)) =
+                    (&self.gpu, self.keel_to_winit.get(&window_id).copied())
+                    && let Some(slot) = self.slots.get_mut(&wid)
                 {
                     if let Some(ref upd) = atlas_update {
-                        renderer.apply_atlas_update(queue, upd);
+                        slot.renderer.apply_atlas_update(&gpu.queue, upd);
                     }
-                    if !self.compositor.active_layers.is_empty()
-                        && self.compositor.active_layers.len() == display_list.layers.len()
+                    if !slot.compositor.active_layers.is_empty()
+                        && slot.compositor.active_layers.len() == display_list.layers.len()
                     {
-                        renderer.update_layers(queue, &self.compositor.active_layers);
+                        slot.renderer
+                            .update_layers(&gpu.queue, &slot.compositor.active_layers);
                     }
-                    match renderer
-                        .capture_rgba(device, queue, &display_list, width, height, dpr)
+                    match slot
+                        .renderer
+                        .capture_rgba(&gpu.device, &gpu.queue, &display_list, width, height, dpr)
                         .and_then(|(pw, ph, rgba)| {
                             write_png(Path::new(&path), pw, ph, &rgba).map(|()| (pw, ph))
                         }) {
@@ -2623,172 +3298,334 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
                 };
                 let _ = reply.send(resp);
             }
-            ShellEvent::EngineError(err) => {
-                eprintln!("[keel] engine error: {err}");
+            ShellEvent::OpenFileDialog { opts, reply, .. } => {
+                let paths = run_rfd_open_dialog(&opts);
+                let _ = reply.send(paths);
+            }
+            ShellEvent::SaveFileDialog { opts, reply, .. } => {
+                let path = run_rfd_save_dialog(&opts);
+                let _ = reply.send(path);
+            }
+            ShellEvent::SetNativeMenu { items, .. } => {
+                let merged = merge_custom_menu_specs(&self.default_title(), items);
+                self.install_menu_specs(&merged);
+            }
+            ShellEvent::MenuEvent(id) => match id.as_str() {
+                MENU_ID_APP_QUIT => {
+                    self.shutdown_all_windows();
+                    event_loop.exit();
+                }
+                MENU_ID_FILE_NEW_WINDOW => {
+                    let req = OpenWindowRequest {
+                        title: self.default_title(),
+                        width: self.base_args.width as f32,
+                        height: self.base_args.height as f32,
+                        ..Default::default()
+                    };
+                    let opener = self.focused_keel_id();
+                    if let Err(e) = self.spawn_secondary_window(event_loop, opener, req) {
+                        eprintln!("[keel] new window failed: {e}");
+                    }
+                }
+                MENU_ID_FILE_CLOSE_WINDOW => {
+                    if let Some(focused) = self.focused_keel_id() {
+                        self.close_window_by_keel_id(event_loop, focused);
+                    }
+                }
+                MENU_ID_WINDOW_MINIMIZE => {
+                    if let Some(focused) = self.focused_keel_id()
+                        && let Some(slot) = self.slot_by_keel_id(focused)
+                    {
+                        slot.window.set_minimized(true);
+                    }
+                }
+                _ => {
+                    if clipboard_action_for_menu_id(&id).is_some() {
+                        self.last_menu_clipboard_at = Some(Instant::now());
+                    }
+                    if let Some(focused) = self.focused_keel_id()
+                        && let Some(slot) = self.slot_by_keel_id(focused)
+                    {
+                        let _ = slot.engine_tx.send(EngineMsg::MenuAction(id));
+                    }
+                }
+            },
+            ShellEvent::OpenWindow {
+                opener_window_id,
+                req,
+                reply,
+            } => {
+                let res = self.spawn_secondary_window(event_loop, Some(opener_window_id), req);
+                let _ = reply.send(res);
+            }
+            ShellEvent::CloseWindow { window_id } => {
+                self.close_window_by_keel_id(event_loop, window_id);
+            }
+            ShellEvent::FocusWindow { window_id } => {
+                if let Some(slot) = self.slot_by_keel_id(window_id) {
+                    slot.window.focus_window();
+                    self.focused_window = Some(window_id);
+                }
+            }
+            ShellEvent::PostWindowMessage {
+                source_window_id,
+                target_window_id,
+                payload,
+            } => {
+                if let Some(slot) = self.slot_by_keel_id(target_window_id) {
+                    let _ = slot.engine_tx.send(EngineMsg::WindowMessage {
+                        source_window_id,
+                        payload,
+                    });
+                }
+            }
+            ShellEvent::EngineError { window_id, error } => {
+                eprintln!("[keel][win {window_id}] engine error: {error}");
             }
             ShellEvent::OffscreenFrame | ShellEvent::Shutdown => {}
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(keel_id) = self.slots.get(&id).map(|s| s.keel_id) else {
+            return;
+        };
+
         // Mandatory AccessKit hook before handling any window event.
-        if let (Some(adapter), Some(win)) = (self.a11y_adapter.as_mut(), self.window.as_ref()) {
-            adapter.process_event(win, &event);
+        if let Some(slot) = self.slots.get_mut(&id) {
+            slot.a11y_adapter.process_event(&slot.window, &event);
         }
 
         match event {
             WindowEvent::CloseRequested => {
-                let _ = self.engine_tx.send(EngineMsg::Shutdown);
-                event_loop.exit();
+                self.close_window_by_keel_id(event_loop, keel_id);
+            }
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    self.focused_window = Some(keel_id);
+                }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                let dark = matches!(theme, Theme::Dark);
+                if let Some(slot) = self.slots.get(&id) {
+                    let _ = slot.engine_tx.send(EngineMsg::ThemeChanged { dark });
+                }
+            }
+            WindowEvent::HoveredFile(path) => {
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    let p = path.to_string_lossy().into_owned();
+                    let was_empty = slot.hovered_files.is_empty();
+                    if !slot.hovered_files.contains(&p) {
+                        slot.hovered_files.push(p);
+                    }
+                    let kind = if was_empty {
+                        DragEventKind::Enter
+                    } else {
+                        DragEventKind::Over
+                    };
+                    let _ = slot.engine_tx.send(EngineMsg::FileDrag {
+                        kind,
+                        paths: slot.hovered_files.clone(),
+                        x: slot.cursor.0,
+                        y: slot.cursor.1,
+                    });
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    let paths = std::mem::take(&mut slot.hovered_files);
+                    let _ = slot.engine_tx.send(EngineMsg::FileDrag {
+                        kind: DragEventKind::Leave,
+                        paths,
+                        x: slot.cursor.0,
+                        y: slot.cursor.1,
+                    });
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    let p = path.to_string_lossy().into_owned();
+                    slot.hovered_files.retain(|item| item != &p);
+                    let _ = slot.engine_tx.send(EngineMsg::FileDrag {
+                        kind: DragEventKind::Drop,
+                        paths: vec![p],
+                        x: slot.cursor.0,
+                        y: slot.cursor.1,
+                    });
+                }
             }
             WindowEvent::ModifiersChanged(mods) => {
-                self.modifiers = mods;
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    slot.modifiers = mods;
+                }
             }
             WindowEvent::Resized(size) => {
-                if let (Some(surface), Some(device), Some(config), Some(win)) =
-                    (&self.surface, &self.device, &mut self.config, &self.window)
-                {
-                    config.width = size.width.max(1);
-                    config.height = size.height.max(1);
-                    surface.configure(device, config);
-                    let dpr = if self.dpr_set {
-                        self.init_dpr
+                let dpr_set = self.base_args.dpr_set;
+                let init_dpr = self.base_args.dpr;
+                if let (Some(gpu), Some(slot)) = (&self.gpu, self.slots.get_mut(&id)) {
+                    slot.config.width = size.width.max(1);
+                    slot.config.height = size.height.max(1);
+                    slot.surface.configure(&gpu.device, &slot.config);
+                    let dpr = if dpr_set {
+                        init_dpr
                     } else {
-                        win.scale_factor() as f32
+                        slot.window.scale_factor() as f32
                     };
                     let width = (size.width as f32 / dpr).max(1.0);
                     let height = (size.height as f32 / dpr).max(1.0);
-                    self.compositor.viewport_w = width;
-                    self.compositor.viewport_h = height;
-                    self.compositor.dpr = dpr;
-                    let _ = self.engine_tx.send(EngineMsg::Resize { width, height, dpr });
-                    win.request_redraw();
+                    slot.compositor.viewport_w = width;
+                    slot.compositor.viewport_h = height;
+                    slot.compositor.dpr = dpr;
+                    let _ = slot
+                        .engine_tx
+                        .send(EngineMsg::Resize { width, height, dpr });
+                    slot.window.request_redraw();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(win) = &self.window {
-                    let dpr = if self.dpr_set {
-                        self.init_dpr
+                let dpr_set = self.base_args.dpr_set;
+                let init_dpr = self.base_args.dpr;
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    let dpr = if dpr_set {
+                        init_dpr
                     } else {
-                        win.scale_factor() as f32
+                        slot.window.scale_factor() as f32
                     };
-                    self.cursor = (position.x as f32 / dpr, position.y as f32 / dpr);
+                    slot.cursor = (position.x as f32 / dpr, position.y as f32 / dpr);
+                    if !slot.hovered_files.is_empty() {
+                        let _ = slot.engine_tx.send(EngineMsg::FileDrag {
+                            kind: DragEventKind::Over,
+                            paths: slot.hovered_files.clone(),
+                            x: slot.cursor.0,
+                            y: slot.cursor.1,
+                        });
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 // Instant 120-240Hz compositor-thread scroll: never touches V8 or blocks on Engine!
-                let (dirty, commits) =
-                    self.compositor
-                        .handle_mouse_wheel(self.cursor, delta, phase);
-                if !commits.is_empty() {
-                    let _ = self.engine_tx.send(EngineMsg::ScrollSync(commits));
-                }
-                if dirty {
-                    self.request_redraw();
+                if let Some(slot) = self.slots.get_mut(&id) {
+                    let (dirty, commits) =
+                        slot.compositor
+                            .handle_mouse_wheel(slot.cursor, delta, phase);
+                    if !commits.is_empty() {
+                        let _ = slot.engine_tx.send(EngineMsg::ScrollSync(commits));
+                    }
+                    if dirty {
+                        slot.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let btn = match button {
-                    MouseButton::Left => 0,
-                    MouseButton::Middle => 1,
-                    MouseButton::Right => 2,
-                    _ => 0,
-                };
-                let msg = match state {
-                    ElementState::Pressed => EngineMsg::PointerDown {
-                        x: self.cursor.0,
-                        y: self.cursor.1,
-                        button: btn,
-                    },
-                    ElementState::Released => EngineMsg::PointerUp {
-                        x: self.cursor.0,
-                        y: self.cursor.1,
-                        button: btn,
-                    },
-                };
-                let _ = self.engine_tx.send(msg);
+                if let Some(slot) = self.slots.get(&id) {
+                    let btn = match button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        _ => 0,
+                    };
+                    let msg = match state {
+                        ElementState::Pressed => EngineMsg::PointerDown {
+                            x: slot.cursor.0,
+                            y: slot.cursor.1,
+                            button: btn,
+                        },
+                        ElementState::Released => EngineMsg::PointerUp {
+                            x: slot.cursor.0,
+                            y: slot.cursor.1,
+                            button: btn,
+                        },
+                    };
+                    let _ = slot.engine_tx.send(msg);
+                }
             }
             WindowEvent::Ime(ime_ev) => {
-                if let Some(action) = self.ime.translate_winit_ime(ime_ev) {
-                    let _ = self.engine_tx.send(EngineMsg::Ime(action));
+                if let Some(slot) = self.slots.get_mut(&id)
+                    && let Some(action) = slot.ime.translate_winit_ime(ime_ev)
+                {
+                    let _ = slot.engine_tx.send(EngineMsg::Ime(action));
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                // While an OS IME composition is active (e.g. Korean Hangul), do not duplicate
-                // raw character keys into DOM text controls.
-                if self.ime.is_composing() {
-                    return;
-                }
-                let (key, code) = map_winit_key(&event.logical_key, &event.physical_key);
-                if !key.is_empty() {
-                    let event_type = match event.state {
-                        ElementState::Pressed => "keydown",
-                        ElementState::Released => "keyup",
-                    };
-                    let state = self.modifiers.state();
-                    let _ = self.engine_tx.send(EngineMsg::Key {
-                        event_type,
-                        key,
-                        code,
-                        shift: state.shift_key(),
-                        ctrl: state.control_key(),
-                        alt: state.alt_key(),
-                        meta: state.super_key(),
-                        repeat: event.repeat,
-                    });
+                let recently_dispatched_menu_clip = self
+                    .last_menu_clipboard_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(50));
+                if let Some(slot) = self.slots.get(&id) {
+                    // While an OS IME composition is active (e.g. Korean Hangul), do not duplicate
+                    // raw character keys into DOM text controls.
+                    if slot.ime.is_composing() {
+                        return;
+                    }
+                    let (key, code) = map_winit_key(&event.logical_key, &event.physical_key);
+                    if !key.is_empty() {
+                        let event_type = match event.state {
+                            ElementState::Pressed => "keydown",
+                            ElementState::Released => "keyup",
+                        };
+                        let state = slot.modifiers.state();
+                        let ctrl = state.control_key();
+                        let alt = state.alt_key();
+                        let meta = state.super_key();
+                        // Guard against double-firing clipboard shortcuts when native menu bar
+                        // already handled the same accelerator moments earlier.
+                        if event_type == "keydown"
+                            && recently_dispatched_menu_clip
+                            && is_clipboard_shortcut_key(&key, ctrl, alt, meta)
+                        {
+                            return;
+                        }
+                        let _ = slot.engine_tx.send(EngineMsg::Key {
+                            event_type,
+                            key,
+                            code,
+                            shift: state.shift_key(),
+                            ctrl,
+                            alt,
+                            meta,
+                            repeat: event.repeat,
+                        });
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
                 let t = Instant::now();
-                let (_, commits) = self.compositor.step_animations();
-                if !commits.is_empty() {
-                    let _ = self.engine_tx.send(EngineMsg::ScrollSync(commits));
-                }
-
-                if let (
-                    Some(surface),
-                    Some(device),
-                    Some(queue),
-                    Some(config),
-                    Some(renderer),
-                    Some(scene),
-                ) = (
-                    &self.surface,
-                    &self.device,
-                    &self.queue,
-                    &self.config,
-                    &mut self.renderer,
-                    &self.compositor.latest_scene,
-                ) {
-                    let frame = match surface.get_current_texture() {
-                        wgpu::CurrentSurfaceTexture::Success(tex)
-                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
-                        wgpu::CurrentSurfaceTexture::Outdated
-                        | wgpu::CurrentSurfaceTexture::Lost => {
-                            surface.configure(device, config);
-                            return;
-                        }
-                        _ => return,
-                    };
-                    let view = frame
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default());
-                    if !self.compositor.active_layers.is_empty() {
-                        renderer.update_layers(queue, &self.compositor.active_layers);
+                if let (Some(gpu), Some(slot)) = (&self.gpu, self.slots.get_mut(&id)) {
+                    let (_, commits) = slot.compositor.step_animations();
+                    if !commits.is_empty() {
+                        let _ = slot.engine_tx.send(EngineMsg::ScrollSync(commits));
                     }
-                    renderer.render_to_view(
-                        device,
-                        queue,
-                        &view,
-                        scene,
-                        self.compositor.viewport_w,
-                        self.compositor.viewport_h,
-                    );
-                    queue.present(frame);
-                    self.compositor.layers_dirty = false;
-                    self.compositor.has_pending_present = false;
-                    let frame_ms = t.elapsed().as_secs_f64() * 1000.0;
-                    let _ = self.engine_tx.send(EngineMsg::MarkPresented { frame_ms });
+                    if let Some(scene) = &slot.compositor.latest_scene {
+                        let frame = match slot.surface.get_current_texture() {
+                            wgpu::CurrentSurfaceTexture::Success(tex)
+                            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                            wgpu::CurrentSurfaceTexture::Outdated
+                            | wgpu::CurrentSurfaceTexture::Lost => {
+                                slot.surface.configure(&gpu.device, &slot.config);
+                                return;
+                            }
+                            _ => return,
+                        };
+                        let view = frame
+                            .texture
+                            .create_view(&wgpu::TextureViewDescriptor::default());
+                        if !slot.compositor.active_layers.is_empty() {
+                            slot.renderer
+                                .update_layers(&gpu.queue, &slot.compositor.active_layers);
+                        }
+                        slot.renderer.render_to_view(
+                            &gpu.device,
+                            &gpu.queue,
+                            &view,
+                            scene,
+                            slot.compositor.viewport_w,
+                            slot.compositor.viewport_h,
+                        );
+                        gpu.queue.present(frame);
+                        slot.compositor.layers_dirty = false;
+                        slot.compositor.has_pending_present = false;
+                        let frame_ms = t.elapsed().as_secs_f64() * 1000.0;
+                        let _ = slot.engine_tx.send(EngineMsg::MarkPresented { frame_ms });
+                    }
                 }
             }
             _ => {}
@@ -2796,8 +3633,14 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.compositor.is_animating() {
-            self.request_redraw();
+        let mut any_animating = false;
+        for slot in self.slots.values() {
+            if slot.compositor.is_animating() {
+                slot.window.request_redraw();
+                any_animating = true;
+            }
+        }
+        if any_animating {
             // High-rate compositor pacing (up to 240Hz) only while scroll inertia / transitions run.
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(4),
@@ -3339,72 +4182,76 @@ fn main() {
         .expect("event loop");
     let proxy = event_loop.create_proxy();
 
+    // Forward native OS menu bar activations (`muda::MenuEvent`) into the winit event loop.
+    // Registered ONLY in windowed mode (never in headless/offscreen/tests!).
+    install_menu_event_handler(proxy.clone());
+
     let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
     let a11y_active = Arc::new(AtomicBool::new(false));
+    let clipboard: Arc<dyn ClipboardBackend> = Arc::new(SystemClipboard::new());
 
     let _watcher = if let Some(ref dir) = args.bundle_dir {
         let _ = std::fs::create_dir_all(dir);
-        let watch_tx = engine_tx.clone();
+        let watch_proxy = proxy.clone();
         platform::watch_manifest(dir, move || {
-            let _ = watch_tx.send(EngineMsg::ManifestChanged);
+            let _ = watch_proxy.send_event(ShellEvent::ManifestChanged);
         })
     } else {
         None
     };
 
     if args.watch_stdin {
-        spawn_stdin_watcher(DevtoolsSink::Engine(engine_tx.clone()));
+        spawn_stdin_watcher(DevtoolsSink::EventLoop(proxy.clone()));
     }
 
     let devtools_port = args.devtools_port.map(|port| {
-        let bound = devtools::spawn(port, DevtoolsSink::Engine(engine_tx.clone()))
+        let bound = devtools::spawn(port, DevtoolsSink::EventLoop(proxy.clone()))
             .expect("bind devtools port");
         println!("[keel] devtools listening on 127.0.0.1:{bound}");
         bound
     });
 
-    let title = args
-        .title
-        .clone()
-        .unwrap_or_else(|| "Keel Native Web Engine".to_string());
-    let init_width = args.width;
-    let init_height = args.height;
-    let init_dpr = args.dpr;
-    let dpr_set = args.dpr_set;
-
-    let _engine_thread = spawn_engine_thread(
-        args,
-        devtools_port,
-        false,
+    let primary_host: Arc<dyn NativeHostBridge> = Arc::new(ShellNativeHostBridge::new(
+        PRIMARY_WINDOW_ID,
+        Arc::clone(&clipboard),
+        ShellSink::EventLoop(proxy.clone()),
+    ));
+    let primary_handle = spawn_engine_thread_with_config(
+        EngineThreadConfig {
+            window_id: PRIMARY_WINDOW_ID,
+            args: args.clone(),
+            devtools_port,
+            offscreen: false,
+            native_host: Some(primary_host),
+            bootstrap_js: Some(build_window_bootstrap_js(PRIMARY_WINDOW_ID, None, None)),
+            inline_js: None,
+            initial_dark: false,
+        },
         engine_rx,
         ShellSink::EventLoop(proxy.clone()),
         Arc::clone(&a11y_active),
     );
 
     let mut app = WindowedApp {
-        title,
-        init_width,
-        init_height,
-        init_dpr,
-        dpr_set,
+        base_args: args,
+        devtools_port,
         proxy,
-        engine_tx: engine_tx.clone(),
-        a11y_active,
-        a11y_adapter: None,
-        latest_a11y_tree: None,
-        compositor: CompositorState::new(init_width as f32, init_height as f32, init_dpr),
-        ime: ImeState::new(),
-        window: None,
-        surface: None,
-        device: None,
-        queue: None,
-        config: None,
-        renderer: None,
-        cursor: (0.0, 0.0),
-        modifiers: Modifiers::default(),
+        clipboard,
+        native_menu: None,
+        gpu: None,
+        slots: HashMap::new(),
+        keel_to_winit: HashMap::new(),
+        focused_window: None,
+        next_window_id: PRIMARY_WINDOW_ID + 1,
+        primary_seed: Some(PrimaryEngineSeed {
+            engine_tx,
+            a11y_active,
+            engine_handle: Some(primary_handle),
+        }),
+        last_menu_clipboard_at: None,
     };
     event_loop.run_app(&mut app).expect("run app");
-    let _ = engine_tx.send(EngineMsg::Shutdown);
+    app.shutdown_all_windows();
 }
 
 #[cfg(test)]
@@ -3786,7 +4633,7 @@ mod tests {
         let recv_scene = |ev_rx: &mpsc::Receiver<ShellEvent>| -> SceneFrame {
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
-                if let Ok(ShellEvent::SceneReady(frame)) =
+                if let Ok(ShellEvent::SceneReady { frame, .. }) =
                     ev_rx.recv_timeout(Duration::from_millis(200))
                 {
                     return frame;
@@ -3835,7 +4682,7 @@ mod tests {
         engine_tx.send(EngineMsg::RequestA11yTree).unwrap();
         let tree = loop {
             match ev_rx.recv_timeout(Duration::from_secs(5)).expect("a11y tree") {
-                ShellEvent::A11yTreeReady(t) => break t,
+                ShellEvent::A11yTreeReady { tree, .. } => break tree,
                 _ => continue,
             }
         };
@@ -4310,5 +5157,824 @@ mod tests {
                 .render_offscreen_png(&device, &queue, &hi_scene, 500, 340, 2.0, Path::new(&out_path))
                 .expect("write verification screenshot");
         }
+    }
+
+    fn send_engine_dt(tx: &mpsc::Sender<EngineMsg>, payload: Value) -> Value {
+        let cmd = payload
+            .get("cmd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(EngineMsg::Devtools(DevRequest {
+            cmd,
+            args: payload,
+            reply: reply_tx,
+        }))
+        .expect("send devtools request to engine thread");
+        reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("devtools reply from engine thread")
+    }
+
+    fn recv_scene_for(ev_rx: &mpsc::Receiver<ShellEvent>, target_window_id: u64) -> SceneFrame {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ShellEvent::SceneReady { window_id, frame }) =
+                ev_rx.recv_timeout(Duration::from_millis(200))
+                && window_id == target_window_id
+            {
+                return frame;
+            }
+        }
+        panic!("timed out waiting for SceneReady for window {target_window_id}");
+    }
+
+    #[test]
+    fn theme_changed_engine_thread_updates_stylo_match_media_and_scene_bg() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-shell-theme-test-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let css = r#"
+            body { margin: 0; padding: 16px; background-color: #ffffff; color: #0f172a; }
+            #card { width: 200px; height: 80px; background-color: #f8fafc; }
+            @media (prefers-color-scheme: dark) {
+                body { background-color: #0f172a; color: #f8fafc; }
+                #card { background-color: #1e293b; }
+            }
+        "#;
+        let js = r#"
+            globalThis.__themeEvents = [];
+            const mq = window.matchMedia('(prefers-color-scheme: dark)');
+            globalThis.__initialMatches = mq.matches;
+            mq.addEventListener('change', (ev) => {
+                globalThis.__themeEvents.push(ev.matches);
+                document.getElementById('status').textContent = ev.matches ? 'dark' : 'light';
+            });
+            const card = document.createElement('div');
+            card.id = 'card';
+            const status = document.createElement('span');
+            status.id = 'status';
+            status.textContent = mq.matches ? 'dark' : 'light';
+            card.appendChild(status);
+            document.body.appendChild(card);
+        "#;
+        std::fs::write(dir.join("bundle.js"), js).unwrap();
+        std::fs::write(dir.join("bundle.css"), css).unwrap();
+
+        let args = CliArgs {
+            bundle_js: Some(dir.join("bundle.js")),
+            bundle_css: Some(dir.join("bundle.css")),
+            no_snapshot: true,
+            width: 400,
+            height: 300,
+            width_set: true,
+            height_set: true,
+            dpr: 1.0,
+            dpr_set: true,
+            ..Default::default()
+        };
+
+        let (engine_tx, engine_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let handle = spawn_engine_thread(
+            args,
+            None,
+            true,
+            engine_rx,
+            ShellSink::Channel(ev_tx),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        engine_tx.send(EngineMsg::BootInitial).unwrap();
+        let light_frame = recv_scene_for(&ev_rx, PRIMARY_WINDOW_ID);
+        assert!(
+            light_frame.display_list.clear_color[0] > 0.9,
+            "initial light clear_color expected near white, got {:?}",
+            light_frame.display_list.clear_color
+        );
+        let st_light = send_engine_dt(&engine_tx, json!({ "cmd": "style", "id": "card" }));
+        assert_eq!(st_light["style"]["backgroundColor"], "#f8fafc");
+
+        // Switch OS theme to Dark via EngineMsg::ThemeChanged
+        engine_tx
+            .send(EngineMsg::ThemeChanged { dark: true })
+            .unwrap();
+        let dark_frame = recv_scene_for(&ev_rx, PRIMARY_WINDOW_ID);
+        assert!(
+            dark_frame.display_list.clear_color[0] < 0.2,
+            "dark clear_color expected dark slate, got {:?}",
+            dark_frame.display_list.clear_color
+        );
+        let st_dark = send_engine_dt(&engine_tx, json!({ "cmd": "style", "id": "card" }));
+        assert_eq!(st_dark["style"]["backgroundColor"], "#1e293b");
+        let mq_state = send_engine_dt(
+            &engine_tx,
+            json!({
+                "cmd": "eval",
+                "code": "JSON.stringify({ init: globalThis.__initialMatches, now: window.matchMedia('(prefers-color-scheme: dark)').matches, events: globalThis.__themeEvents, status: document.getElementById('status').textContent })"
+            }),
+        );
+        let parsed: Value = serde_json::from_str(mq_state["value"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["init"], false);
+        assert_eq!(parsed["now"], true);
+        assert_eq!(parsed["events"], json!([true]));
+        assert_eq!(parsed["status"], "dark");
+
+        // Drain any earlier SceneReady emitted by the `eval` command above, then toggle back to Light.
+        while ev_rx.try_recv().is_ok() {}
+        let dt_theme = send_engine_dt(&engine_tx, json!({ "cmd": "theme", "dark": false }));
+        assert_eq!(dt_theme["ok"], true);
+        assert_eq!(dt_theme["dark"], false);
+        assert_eq!(dt_theme["changed"], true);
+        let back_to_light = recv_scene_for(&ev_rx, PRIMARY_WINDOW_ID);
+        assert!(back_to_light.display_list.clear_color[0] > 0.9);
+        let st_back = send_engine_dt(&engine_tx, json!({ "cmd": "style", "id": "card" }));
+        assert_eq!(st_back["style"]["backgroundColor"], "#f8fafc");
+
+        engine_tx.send(EngineMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_navigator_clipboard_and_edit_menu_through_engine_thread() {
+        use crate::os_native::{MemoryClipboard, MockFileDialogRunner};
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-shell-clipboard-test-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let js = r#"
+            const inp = document.createElement('input');
+            inp.id = 'editor';
+            inp.value = 'Hello Keel';
+            document.body.appendChild(inp);
+            globalThis.__clipRead = '';
+            navigator.clipboard.writeText('SeedText').then(() =>
+                navigator.clipboard.readText().then((t) => { globalThis.__clipRead = t; })
+            );
+        "#;
+        std::fs::write(dir.join("bundle.js"), js).unwrap();
+
+        let clipboard = Arc::new(MemoryClipboard::new());
+        let dialogs = Arc::new(MockFileDialogRunner::new(Vec::new(), None));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let host: Arc<dyn NativeHostBridge> = Arc::new(ShellNativeHostBridge::with_file_dialog_runner(
+            PRIMARY_WINDOW_ID,
+            clipboard.clone(),
+            ShellSink::Channel(ev_tx.clone()),
+            dialogs,
+        ));
+
+        let args = CliArgs {
+            bundle_js: Some(dir.join("bundle.js")),
+            no_snapshot: true,
+            width: 400,
+            height: 200,
+            width_set: true,
+            height_set: true,
+            dpr: 1.0,
+            dpr_set: true,
+            ..Default::default()
+        };
+
+        let (engine_tx, engine_rx) = mpsc::channel();
+        let handle = spawn_engine_thread_with_config(
+            EngineThreadConfig {
+                window_id: PRIMARY_WINDOW_ID,
+                args,
+                devtools_port: None,
+                offscreen: true,
+                native_host: Some(host),
+                bootstrap_js: None,
+                inline_js: None,
+                initial_dark: false,
+            },
+            engine_rx,
+            ShellSink::Channel(ev_tx),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        engine_tx.send(EngineMsg::BootInitial).unwrap();
+        let _ = recv_scene_for(&ev_rx, PRIMARY_WINDOW_ID);
+
+        // 1. navigator.clipboard round-trip through MemoryClipboard
+        let clip_read = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "globalThis.__clipRead" }),
+        );
+        assert_eq!(clip_read["value"], "SeedText");
+        assert_eq!(clipboard.get(), "SeedText");
+
+        // 2. Focus input, select all + copy via Cmd+A / Cmd+C keyboard events
+        let foc = send_engine_dt(&engine_tx, json!({ "cmd": "focus", "id": "editor" }));
+        assert_eq!(foc["ok"], true);
+        engine_tx
+            .send(EngineMsg::Key {
+                event_type: "keydown",
+                key: "a".into(),
+                code: "KeyA".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: true,
+                repeat: false,
+            })
+            .unwrap();
+        engine_tx
+            .send(EngineMsg::Key {
+                event_type: "keydown",
+                key: "c".into(),
+                code: "KeyC".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: true,
+                repeat: false,
+            })
+            .unwrap();
+        // Sync via eval to ensure keys processed
+        let _ = send_engine_dt(&engine_tx, json!({ "cmd": "eval", "code": "1" }));
+        assert_eq!(clipboard.get(), "Hello Keel");
+
+        // 3. Cut via Cmd+X clears input and keeps clipboard text
+        engine_tx
+            .send(EngineMsg::Key {
+                event_type: "keydown",
+                key: "x".into(),
+                code: "KeyX".into(),
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: true,
+                repeat: false,
+            })
+            .unwrap();
+        let after_cut = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "document.getElementById('editor').value" }),
+        );
+        assert_eq!(after_cut["value"], "");
+
+        // 4. Paste via Edit menu action (`edit.paste`) + direct ClipboardShortcut("paste")
+        clipboard.set("Native ");
+        engine_tx
+            .send(EngineMsg::MenuAction("edit.paste".into()))
+            .unwrap();
+        let after_menu_paste = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "document.getElementById('editor').value" }),
+        );
+        assert_eq!(after_menu_paste["value"], "Native ");
+
+        clipboard.set("Keel!");
+        engine_tx
+            .send(EngineMsg::ClipboardShortcut("paste".into()))
+            .unwrap();
+        let after_shortcut_paste = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "document.getElementById('editor').value" }),
+        );
+        assert_eq!(after_shortcut_paste["value"], "Native Keel!");
+
+        engine_tx.send(EngineMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_dialog_and_drag_drop_through_engine_thread_and_devtools() {
+        use crate::os_native::{MemoryClipboard, MockFileDialogRunner};
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-shell-files-drag-test-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let css = r#"
+            body { margin: 0; padding: 16px; }
+            #picker { width: 160px; height: 32px; display: block; margin-bottom: 12px; }
+            #dropzone { width: 320px; height: 140px; background: #e2e8f0; }
+        "#;
+        let js = r#"
+            globalThis.__picked = [];
+            globalThis.__dragEvents = [];
+            globalThis.__nativeDialog = null;
+
+            const picker = document.createElement('input');
+            picker.id = 'picker';
+            picker.type = 'file';
+            picker.multiple = true;
+            picker.accept = '.md,.txt';
+            picker.addEventListener('change', () => {
+                globalThis.__picked = Array.from(picker.files).map((f) => f.path);
+            });
+
+            const dz = document.createElement('div');
+            dz.id = 'dropzone';
+            for (const t of ['dragenter', 'dragover', 'dragleave', 'drop']) {
+                dz.addEventListener(t, (ev) => {
+                    const files = Array.from(ev.dataTransfer.files).map((f) => f.path);
+                    globalThis.__dragEvents.push({ type: ev.type, target: ev.target.id, files });
+                });
+            }
+
+            document.body.appendChild(picker);
+            document.body.appendChild(dz);
+
+            Promise.all([
+                window.__keelNative.openFileDialog({ title: 'Open Notes', multiple: true, filters: [['Markdown', ['md']]] }),
+                window.__keelNative.saveFileDialog({ title: 'Save Note', defaultName: 'note.md' }),
+            ]).then(([opened, saved]) => {
+                globalThis.__nativeDialog = { opened, saved };
+            });
+        "#;
+        std::fs::write(dir.join("bundle.js"), js).unwrap();
+        std::fs::write(dir.join("bundle.css"), css).unwrap();
+
+        let clipboard = Arc::new(MemoryClipboard::new());
+        let dialogs = Arc::new(MockFileDialogRunner::new(
+            vec!["/docs/readme.md".into(), "/docs/guide.txt".into()],
+            Some("/docs/note.md".into()),
+        ));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let host: Arc<dyn NativeHostBridge> = Arc::new(ShellNativeHostBridge::with_file_dialog_runner(
+            PRIMARY_WINDOW_ID,
+            clipboard,
+            ShellSink::Channel(ev_tx.clone()),
+            dialogs.clone(),
+        ));
+
+        let args = CliArgs {
+            bundle_js: Some(dir.join("bundle.js")),
+            bundle_css: Some(dir.join("bundle.css")),
+            no_snapshot: true,
+            width: 420,
+            height: 300,
+            width_set: true,
+            height_set: true,
+            dpr: 1.0,
+            dpr_set: true,
+            ..Default::default()
+        };
+
+        let (engine_tx, engine_rx) = mpsc::channel();
+        let handle = spawn_engine_thread_with_config(
+            EngineThreadConfig {
+                window_id: PRIMARY_WINDOW_ID,
+                args,
+                devtools_port: None,
+                offscreen: true,
+                native_host: Some(host),
+                bootstrap_js: None,
+                inline_js: None,
+                initial_dark: false,
+            },
+            engine_rx,
+            ShellSink::Channel(ev_tx),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        engine_tx.send(EngineMsg::BootInitial).unwrap();
+        let _ = recv_scene_for(&ev_rx, PRIMARY_WINDOW_ID);
+
+        // 1. Verify __keelNative.openFileDialog & saveFileDialog resolved cleanly via mock runner
+        let native_res = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "JSON.stringify(globalThis.__nativeDialog)" }),
+        );
+        let parsed: Value = serde_json::from_str(native_res["value"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["opened"], json!(["/docs/readme.md", "/docs/guide.txt"]));
+        assert_eq!(parsed["saved"], "/docs/note.md");
+
+        // 2. Click <input type="file"> -> triggers mock runner with accept filters & fires DOM change
+        let clk = send_engine_dt(&engine_tx, json!({ "cmd": "click", "id": "picker" }));
+        assert_eq!(clk["ok"], true);
+        let picked = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "JSON.stringify(globalThis.__picked)" }),
+        );
+        assert_eq!(picked["value"], r#"["/docs/readme.md","/docs/guide.txt"]"#);
+        assert_eq!(dialogs.open_calls().len(), 2);
+        assert_eq!(dialogs.save_calls().len(), 1);
+
+        // 3. Dispatch EngineMsg::FileDrag (Enter -> Over -> Drop) onto #dropzone center
+        let dz_box = send_engine_dt(&engine_tx, json!({ "cmd": "box", "id": "dropzone" }));
+        let cx = (dz_box["rect"]["x"].as_f64().unwrap() + dz_box["rect"]["w"].as_f64().unwrap() * 0.5) as f32;
+        let cy = (dz_box["rect"]["y"].as_f64().unwrap() + dz_box["rect"]["h"].as_f64().unwrap() * 0.5) as f32;
+
+        let drag_paths = vec!["/Users/demo/photo.png".to_string()];
+        engine_tx
+            .send(EngineMsg::FileDrag {
+                kind: DragEventKind::Enter,
+                paths: drag_paths.clone(),
+                x: cx,
+                y: cy,
+            })
+            .unwrap();
+        engine_tx
+            .send(EngineMsg::FileDrag {
+                kind: DragEventKind::Over,
+                paths: drag_paths.clone(),
+                x: cx,
+                y: cy,
+            })
+            .unwrap();
+        engine_tx
+            .send(EngineMsg::FileDrag {
+                kind: DragEventKind::Drop,
+                paths: drag_paths,
+                x: cx,
+                y: cy,
+            })
+            .unwrap();
+
+        let drag_log = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "JSON.stringify(globalThis.__dragEvents)" }),
+        );
+        let events: Vec<Value> = serde_json::from_str(drag_log["value"].as_str().unwrap()).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "dragenter");
+        assert_eq!(events[0]["target"], "dropzone");
+        assert_eq!(events[2]["type"], "drop");
+        assert_eq!(events[2]["files"], json!(["/Users/demo/photo.png"]));
+
+        // 4. DevTools `drop` command
+        let dt_drop = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "drop", "paths": ["/tmp/spec.pdf"], "x": cx, "y": cy, "kind": "drop" }),
+        );
+        assert_eq!(dt_drop["ok"], true);
+        let drag_log2 = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "JSON.stringify(globalThis.__dragEvents.slice(-1)[0])" }),
+        );
+        let last_ev: Value = serde_json::from_str(drag_log2["value"].as_str().unwrap()).unwrap();
+        assert_eq!(last_ev["type"], "drop");
+        assert_eq!(last_ev["target"], "dropzone");
+        assert_eq!(last_ev["files"], json!(["/tmp/spec.pdf"]));
+
+        engine_tx.send(EngineMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_menu_spec_construction_and_menu_action_dispatch_to_js() {
+        use crate::os_native::{MemoryClipboard, MockFileDialogRunner, parse_accelerator};
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-shell-menu-test-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let js = r#"
+            globalThis.__menuActions = [];
+            const label = document.createElement('div');
+            label.id = 'menu-status';
+            label.textContent = 'idle';
+            document.body.appendChild(label);
+
+            window.addEventListener('keel:menu', (ev) => {
+                globalThis.__menuActions.push(ev.detail.id);
+                label.textContent = 'menu:' + ev.detail.id;
+            });
+
+            window.__keelNative.setMenu([
+                {
+                    id: 'file',
+                    label: 'File',
+                    submenu: [
+                        { id: 'custom.export', label: 'Export PDF', accelerator: 'CmdOrCtrl+Shift+E', enabled: true }
+                    ]
+                }
+            ]);
+        "#;
+        std::fs::write(dir.join("bundle.js"), js).unwrap();
+
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let host: Arc<dyn NativeHostBridge> = Arc::new(ShellNativeHostBridge::with_file_dialog_runner(
+            PRIMARY_WINDOW_ID,
+            Arc::new(MemoryClipboard::new()),
+            ShellSink::Channel(ev_tx.clone()),
+            Arc::new(MockFileDialogRunner::new(Vec::new(), None)),
+        ));
+
+        let args = CliArgs {
+            bundle_js: Some(dir.join("bundle.js")),
+            no_snapshot: true,
+            width: 360,
+            height: 200,
+            width_set: true,
+            height_set: true,
+            dpr: 1.0,
+            dpr_set: true,
+            ..Default::default()
+        };
+
+        let (engine_tx, engine_rx) = mpsc::channel();
+        let handle = spawn_engine_thread_with_config(
+            EngineThreadConfig {
+                window_id: PRIMARY_WINDOW_ID,
+                args,
+                devtools_port: None,
+                offscreen: true,
+                native_host: Some(host),
+                bootstrap_js: None,
+                inline_js: None,
+                initial_dark: false,
+            },
+            engine_rx,
+            ShellSink::Channel(ev_tx),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        engine_tx.send(EngineMsg::BootInitial).unwrap();
+
+        // Collect SetNativeMenu and initial SceneReady
+        let mut received_menu = None;
+        let mut got_scene = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && (received_menu.is_none() || !got_scene) {
+            match ev_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ShellEvent::SetNativeMenu { window_id, items }) => {
+                    assert_eq!(window_id, PRIMARY_WINDOW_ID);
+                    received_menu = Some(items);
+                }
+                Ok(ShellEvent::SceneReady { window_id, .. }) if window_id == PRIMARY_WINDOW_ID => {
+                    got_scene = true;
+                }
+                _ => {}
+            }
+        }
+        let custom_items = received_menu.expect("expected SetNativeMenu from JS");
+        let merged = merge_custom_menu_specs("Keel App", custom_items);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "app");
+        assert_eq!(merged[1].id, "file");
+        assert_eq!(merged[1].submenu[0].id, "custom.export");
+        assert!(
+            parse_accelerator(merged[1].submenu[0].accelerator.as_deref().unwrap()).is_some(),
+            "custom menu accelerator must parse cleanly"
+        );
+
+        // Dispatch custom menu action to engine thread -> JS receives `keel:menu` & updates DOM + Scene
+        engine_tx
+            .send(EngineMsg::MenuAction("custom.export".into()))
+            .unwrap();
+        let _ = recv_scene_for(&ev_rx, PRIMARY_WINDOW_ID);
+
+        let status = send_engine_dt(
+            &engine_tx,
+            json!({ "cmd": "eval", "code": "document.getElementById('menu-status').textContent" }),
+        );
+        assert_eq!(status["value"], "menu:custom.export");
+
+        engine_tx.send(EngineMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_window_two_live_engine_threads_post_message_and_secondary_close() {
+        use crate::multi_window::{MultiWindowRouter, WindowMeta};
+        use crate::os_native::{MemoryClipboard, MockFileDialogRunner};
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-shell-multiwin-test-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let primary_js = r#"
+            globalThis.__received = [];
+            window.addEventListener('message', (ev) => {
+                globalThis.__received.push({ src: ev.sourceWindowId, data: ev.data });
+            });
+            globalThis.__openInspector = () => {
+                const win = window.open('secondary.js', 'inspector', 'width=420,height=300,popover=yes,left=80,top=60');
+                globalThis.__child = win;
+                return win ? win.windowId : -1;
+            };
+        "#;
+        let secondary_js = r#"
+            globalThis.__childMsgs = [];
+            window.addEventListener('message', (ev) => {
+                globalThis.__childMsgs.push({ src: ev.sourceWindowId, data: ev.data });
+                if (window.opener) {
+                    window.opener.postMessage('pong:' + ev.data);
+                }
+            });
+        "#;
+        std::fs::write(dir.join("primary.js"), primary_js).unwrap();
+        std::fs::write(dir.join("secondary.js"), secondary_js).unwrap();
+
+        let clipboard = Arc::new(MemoryClipboard::new());
+        let dialogs = Arc::new(MockFileDialogRunner::new(Vec::new(), None));
+        let (shell_tx, shell_rx) = mpsc::channel::<ShellEvent>();
+
+        let mut router = MultiWindowRouter::new();
+        let primary_id = router.allocate_id();
+        assert_eq!(primary_id, PRIMARY_WINDOW_ID);
+
+        let (tx1, rx1) = mpsc::channel();
+        let host1: Arc<dyn NativeHostBridge> = Arc::new(ShellNativeHostBridge::with_file_dialog_runner(
+            primary_id,
+            clipboard.clone(),
+            ShellSink::Channel(shell_tx.clone()),
+            dialogs.clone(),
+        ));
+        let handle1 = spawn_engine_thread_with_config(
+            EngineThreadConfig {
+                window_id: primary_id,
+                args: CliArgs {
+                    bundle_js: Some(dir.join("primary.js")),
+                    no_snapshot: true,
+                    width: 600,
+                    height: 400,
+                    width_set: true,
+                    height_set: true,
+                    dpr: 1.0,
+                    dpr_set: true,
+                    ..Default::default()
+                },
+                devtools_port: None,
+                offscreen: true,
+                native_host: Some(host1),
+                bootstrap_js: Some(build_window_bootstrap_js(primary_id, None, None)),
+                inline_js: None,
+                initial_dark: false,
+            },
+            rx1,
+            ShellSink::Channel(shell_tx.clone()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        router.register(
+            WindowMeta {
+                keel_id: primary_id,
+                opener_id: None,
+                is_primary: true,
+                is_popover: false,
+                title: "Primary".into(),
+                url: String::new(),
+            },
+            tx1.clone(),
+            Some(handle1),
+        );
+
+        tx1.send(EngineMsg::BootInitial).unwrap();
+        let _ = recv_scene_for(&shell_rx, primary_id);
+
+        // Trigger window.open() on primary asynchronously while our router thread handles ShellEvents!
+        let (open_reply_tx, open_reply_rx) = mpsc::channel();
+        tx1.send(EngineMsg::Devtools(DevRequest {
+            cmd: "eval".into(),
+            args: json!({ "cmd": "eval", "code": "globalThis.__openInspector()" }),
+            reply: open_reply_tx,
+        }))
+        .unwrap();
+
+        // Main-thread simulation: receive ShellEvent::OpenWindow, spawn real secondary engine thread!
+        let secondary_id = loop {
+            match shell_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                ShellEvent::OpenWindow {
+                    opener_window_id,
+                    req,
+                    reply,
+                } => {
+                    assert_eq!(opener_window_id, primary_id);
+                    assert!(req.is_popover);
+                    assert_eq!(req.x, Some(80.0));
+                    assert_eq!(req.y, Some(60.0));
+
+                    let cid = router.allocate_id();
+                    let (tx2, rx2) = mpsc::channel();
+                    let host2: Arc<dyn NativeHostBridge> =
+                        Arc::new(ShellNativeHostBridge::with_file_dialog_runner(
+                            cid,
+                            clipboard.clone(),
+                            ShellSink::Channel(shell_tx.clone()),
+                            dialogs.clone(),
+                        ));
+                    let handle2 = spawn_engine_thread_with_config(
+                        EngineThreadConfig {
+                            window_id: cid,
+                            args: CliArgs {
+                                bundle_js: Some(dir.join("secondary.js")),
+                                no_snapshot: true,
+                                width: req.width as u32,
+                                height: req.height as u32,
+                                width_set: true,
+                                height_set: true,
+                                dpr: 1.0,
+                                dpr_set: true,
+                                ..Default::default()
+                            },
+                            devtools_port: None,
+                            offscreen: true,
+                            native_host: Some(host2),
+                            bootstrap_js: Some(build_window_bootstrap_js(
+                                cid,
+                                Some(opener_window_id),
+                                Some(&req),
+                            )),
+                            inline_js: None,
+                            initial_dark: false,
+                        },
+                        rx2,
+                        ShellSink::Channel(shell_tx.clone()),
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    router.register(
+                        WindowMeta {
+                            keel_id: cid,
+                            opener_id: Some(opener_window_id),
+                            is_primary: false,
+                            is_popover: req.is_popover,
+                            title: req.title.clone(),
+                            url: req.url.clone(),
+                        },
+                        tx2.clone(),
+                        Some(handle2),
+                    );
+                    tx2.send(EngineMsg::BootInitial).unwrap();
+                    let _ = reply.send(Ok(cid));
+                    break cid;
+                }
+                _ => continue,
+            }
+        };
+
+        let open_eval = open_reply_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(open_eval["value"], secondary_id.to_string());
+        let _ = recv_scene_for(&shell_rx, secondary_id);
+        assert_eq!(router.len(), 2);
+
+        // Primary posts a message to secondary -> secondary receives it and posts reply back to primary!
+        let _ = send_engine_dt(
+            &tx1,
+            json!({ "cmd": "eval", "code": "globalThis.__child.postMessage('hello-window-2')" }),
+        );
+
+        let mut routed_to_child = false;
+        let mut routed_to_primary = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && (!routed_to_child || !routed_to_primary) {
+            if let Ok(ShellEvent::PostWindowMessage {
+                source_window_id,
+                target_window_id,
+                payload,
+            }) = shell_rx.recv_timeout(Duration::from_millis(200))
+            {
+                assert!(router.route_window_message(source_window_id, target_window_id, payload));
+                if target_window_id == secondary_id {
+                    routed_to_child = true;
+                } else if target_window_id == primary_id {
+                    routed_to_primary = true;
+                }
+            }
+        }
+        assert!(routed_to_child, "message primary -> secondary must route");
+        assert!(routed_to_primary, "reply secondary -> primary must route");
+
+        let primary_msgs = send_engine_dt(
+            &tx1,
+            json!({ "cmd": "eval", "code": "JSON.stringify(globalThis.__received)" }),
+        );
+        let p_arr: Vec<Value> = serde_json::from_str(primary_msgs["value"].as_str().unwrap()).unwrap();
+        assert_eq!(p_arr.len(), 1);
+        assert_eq!(p_arr[0]["src"], secondary_id);
+        assert_eq!(p_arr[0]["data"], "pong:hello-window-2");
+
+        // Close secondary window -> shuts down ONLY secondary, notifies primary, primary stays alive!
+        let closed = router.close_window(secondary_id);
+        assert!(closed.is_some());
+        assert_eq!(router.len(), 1);
+        assert_eq!(router.focused_id(), Some(primary_id));
+
+        let child_closed_flag = send_engine_dt(
+            &tx1,
+            json!({ "cmd": "eval", "code": "globalThis.__child.closed" }),
+        );
+        assert_eq!(child_closed_flag["value"], "true");
+
+        // Shutdown primary cleanly
+        router.shutdown_all();
+        assert!(router.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

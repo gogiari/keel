@@ -56,6 +56,9 @@ parking_lot = "0.12"
 url = "2"
 cssparser = "0.38"
 notify = "8"
+arboard = "3.7"
+muda = "0.17"
+rfd = "0.17"
 
 [profile.dev.package."*"]
 opt-level = 2
