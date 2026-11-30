@@ -43,6 +43,8 @@ v8 = "152.2.0"
 # GPU / Windowing / OS
 wgpu = "30"
 winit = "0.30"
+accesskit = "0.24.1"
+accesskit_winit = "0.33.2"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 png = "0.18"

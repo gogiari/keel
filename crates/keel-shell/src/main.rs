@@ -1,7 +1,9 @@
+mod a11y;
 mod devtools;
 mod hmr;
 mod inspect;
 mod platform;
+mod scroll_physics;
 
 use crate::devtools::{DevRequest, DevtoolsSink};
 use crate::hmr::{HmrRecord, Manifest, now_ms, refresh_error_message};
