@@ -487,6 +487,7 @@ export function keelAotPlugin(options = {}) {
       build.onResolve({ filter: /^(?:@?keel\/aot(?:\/react)?)$/ }, (args) => ({
         path: args.path,
         namespace: 'keel-aot-virtual',
+        pluginData: { resolveDir: args.resolveDir },
       }));
 
       build.onLoad({ filter: /.*/, namespace: 'keel-aot-virtual' }, (args) => ({
@@ -494,6 +495,7 @@ export function keelAotPlugin(options = {}) {
           ? VIRTUAL_AOT_MODULE
           : VIRTUAL_AOT_STANDALONE_MODULE,
         loader: 'js',
+        resolveDir: args.pluginData?.resolveDir || process.cwd(),
       }));
 
       build.onLoad({ filter: /\.[jt]sx$/ }, async (args) => {

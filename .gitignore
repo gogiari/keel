@@ -1,6 +1,8 @@
 /target
 node_modules/
 .keel/
+.keel-*/
+*.snapshot
 dist/
 validation/
 *.png

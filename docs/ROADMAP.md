@@ -27,16 +27,40 @@
   - **부팅·메모리 (`scripts/bench-boot.mjs`, `n=20`, 664.6 KB 스냅샷)**:
     - `examples/react-tailwind`: `V8 boot+DOM` p50 **1.47 ms** (스냅샷 미사용 `2.26 ms` / v0 `6.47 ms` 대비 4.4× 단축) · 첫 프레임 `Taffy+Parley` **0.46 ms** (v0 `70.47 ms` 대비 153× 단축) · `Total (no GPU)` p50 **8.85 ms** · Click 라운드트립(`n=20`) p50 **0.230 ms** · Max RSS p50 **28.69 MB**
     - `examples/radix-shadcn`: `V8 boot+DOM` p50 **1.45 ms** · `Taffy+Parley` **0.08 ms** · `Total (no GPU)` p50 **18.13 ms** · Max RSS p50 **39.48 MB**
-  - **HMR & Chrome 호환성 (`scripts/validate-hmr.mjs`, `scripts/compat.mjs`)**:
+  - **HMR & Chrome 호환성 (`scripts/validate-hmr.mjs`, `scripts/compat.mjs --release`)**:
     - HMR E2E **11/11 통과** (단일 `keel-shell` PID, 바이너리 무변경): CSS 핫스왑 p50 **20.5–21.6 ms** · TSX Fast Refresh p50 **29.0–30.1 ms** · 구문/렌더 오류 롤백 및 상태 보존
-    - Chrome `compat`: **16/16 태스크 렌더링·비교 성공** (fail 0)
+    - Chrome `compat` (16개 태스크, 800×600 @ 1x, release): **Track A 전 `match 0 / close 2 / mismatch 14 / fail 0` (평균 픽셀 오차 8.85%, 중앙 박스 오차 77.6px)** → **Track A 후 `match 15 / close 1 / mismatch 0 / fail 0` (94% match, 100% match+close, 334개 요소 중 misplaced/broken 0건, 평균 픽셀 오차 0.55%, 평균 중앙 박스 오차 0.64px)** — 표준 HTML5 UA 스타일, `LineHeight::MetricsRelative(1.0)`, `text-align`, OOF `compute_oof_layout`, Parley 다중 런 IFC·`<br>`·`inline-block`, CSS `table` 레이아웃, `@keyframes` 애니메이션 진행, 면별 보더, `linear-gradient`, 가우시안 SDF `box-shadow`, 둥근 `overflow: hidden` SDF 클리핑, 텍스트 장식선 및 `font-optical-sizing: auto` 적용
   - **실제 창 120Hz GPU 컴포지터 (`--bench-present 60`, Apple Silicon Metal, `PresentMode::Fifo`, 프레임당 V8/Stylo/Taffy 호출 0건)**:
     - `update_layers` p50 **0.032 ms** · `render_to_view` p50 **0.127 ms** · `queue.present` p50 **0.008 ms** · `frame-to-frame dt` p50 **8.330 ms** (**120.1 Hz 고정**)
-- [ ] v1 후속 OS 통합 및 대조 벤치마크 (미완료): 멀티 윈도우, 네이티브 메뉴바, 클립보드, 드래그&드롭, 시스템 테마 연동, Electron/Tauri/GPUI 동일 앱 대조 벤치마크
+- [x] v1 후속 OS 네이티브 통합 완료 (`arboard 3.7`, `muda 0.17`, `rfd 0.17`, WebKit/WebCore/JSC 링크 **0건**):
+  - **클립보드**: 시스템 클립보드 읽기/쓰기 + `navigator.clipboard.readText`/`writeText` + `ClipboardEvent` + `HTMLInputElement`/`HTMLTextAreaElement` 선택 영역 및 `Cmd+A/C/V/X` 단축키
+  - **시스템 테마 자동 추종**: `winit` 초기 `window.theme()` + `WindowEvent::ThemeChanged` → Stylo `Device::set_color_scheme` 재평가 + `window.matchMedia('(prefers-color-scheme: dark)')` `change` 이벤트
+  - **네이티브 메뉴바 · 파일 다이얼로그 · 드래그&드롭**: `muda` OS 메뉴바(`Edit`/`File`/`Window` + 커스텀 메뉴 `keel:menu`), 메인 스레드 디스패치 `rfd` 파일 다이얼로그(`<input type="file">` 및 `window.__keelNative`), `HoveredFile`/`DroppedFile` → 히트 테스트 → W3C `DragEvent`/`DataTransfer`
+  - **멀티 윈도우**: 단일 `SharedGpuContext` 공유 + `HashMap<WindowId, WindowSlot>` 보조/팝오버 창 생성·독립 엔진 스레드·이벤트/IME/AccessKit 라우팅·`window.open`/`postMessage`/보조 창 종료 시 메인 창 유지
+- [x] 동일 앱 대조 벤치마크 하네스 (`scripts/bench-compare.mjs`, `examples/bench-compare`, macOS 27.2.1 arm64 · Apple M5 · Chrome 158, `n=20`, release):
+  - **Cold Start (Windowed / First Paint e2e wall)**: Keel(release+snapshot) p50 **188.13 ms** (p95 195.76 ms; Headless no-GPU 내부 **11.44 ms**, Offscreen GPU **70.26 ms**) vs `~/git/webviewless` (`wvl-shell` release) p50 **235.74 ms** (p95 242.54 ms) vs Headless Chrome (`puppeteer-core`) p50 **376.48 ms** (p95 429.73 ms)
+  - **인터랙션 라운드트립 (엔진 내부)**: Keel `--bench` p50 **0.642 ms** (p95 1.772 ms; DevTools TCP e2e 4.65 ms) vs Webviewless `frameCpu` p50 **1.02 ms** (p95 5.77 ms; DevTools TCP e2e 4.42 ms) vs Headless Chrome `click→rAF` p50 **16.70 ms** (p95 17.70 ms; CDP e2e 31.99 ms)
+  - **Max RSS (실행 프로세스 트리 p50/p95)**: Keel Windowed **121.3 / 121.5 MB** (Headless **31.3 MB**, Offscreen GPU **67.7 MB**) vs Webviewless Windowed **104.8 / 104.9 MB** vs Headless Chrome 트리 합계 **628.9 / 634.0 MB** (~7개 프로세스, 클릭 후 655.6 MB; 메인 단독 189.0 MB)
+  - **바이너리/런타임 크기 · 드로우콜**: Keel **58.28 MB** (`keel-shell` 57.57 MB + `base.snapshot` 0.71 MB, **2 draw calls**: 20 quads + 484 glyphs) vs Webviewless **10.88 MB** (드로우콜 미노출) vs Chrome **2,234.2 MB** (드로우콜 미노출)
+  - **미설치 비교군(자동 감지 명시)**: Electron, Tauri CLI, GPUI 네이티브 앱, 시스템 PATH Chromium/Playwright CLI (`미설치`)
 
-## v2 — AOT Fast Path & Cross-Platform Release
-목표: **정적 JSX/Tailwind AOT 고속 경로로 GPUI/네이티브 앱과 정면 승부 + Windows/Linux/macOS 배포 패키징 + 모바일(`JsRuntime` Hermes/JSC) 확장.**
+## v2 — AOT Fast Path & Cross-Platform Release (핵심 기반 완료 · 2026-11-30)
+목표: **정적 JSX/Tailwind AOT 고속 경로로 GPUI/네이티브 앱과 정면 승부 + Rust-Native Escape Hatch + Windows/Linux/macOS 배포 패키징 + 모바일(`JsRuntime` Hermes/JSC) 확장.**
 
-- [ ] 컴파일 타임 AOT Fast Path (정적 DOM 템플릿 + Fine-grained 슬롯 패치 + 프리컴파일 스타일 테이블)
-- [ ] Rust-Native Escape Hatch (제로카피 `SharedArrayBuffer` / 네이티브 로컬 API)
+- [x] 컴파일 타임 AOT Fast Path (Dual-Path on One Arena DOM: 정적 DOM 템플릿 + V8 Fast API Fine-Grained 슬롯 패치 + 실제 `stylo 0.24` 프리컴파일 스타일 ID 테이블 + `<AotIsland>` React 공존):
+  - **실측 (`scripts/bench-aot.mjs`, 100-row 대시보드 ~815 DOM 노드, `n=20`, release + 746.6 KB V8 snapshot)**:
+    - 번들 JS 크기: React 18 VDOM `253.6 KB` → AOT Fast Path **`4.8 KB`** (**52.3× 축소**)
+    - Eval + 초기 마운트: `8.49 ms` → **`1.15 ms`** (**7.38× 단축**)
+    - Stylo 해석: `0.28 ms` → **`0.19 ms`** (**1.47× 단축**, 프리컴파일 14개 스타일, 507 mount hits / 11,010 total hits)
+    - Cold Start Total (no GPU): `15.15 ms` → **`6.95 ms`** (**2.18× 단축**; subprocess wall `22.90 ms` → **`13.63 ms`**)
+    - 100-row 일괄 갱신 라운드트립: p50 `2.255 ms` (p95 `7.137 ms`) → p50 **`1.906 ms`** (p95 **`4.469 ms`**, 1.18× p50 / 1.60× p95 단축)
+    - Max RSS: `37.34 MB` → **`28.38 MB`** (**-8.97 MB 절감**)
+    - Dual-Path 공존(`React 18 + <AotIsland>`): 단일 Arena DOM 위 상호작용 및 Stylo AOT 캐시 히트(2,017회) 검증 통과
+- [x] Rust-Native Escape Hatch (제로카피 `SharedArrayBuffer` `v8::BackingStore` + 전용 Rust OS 스레드풀 오프로드: SHA-256, `flate2` Zlib DEFLATE/INFLATE, 파일 I/O, 인플레이스 변환):
+  - **실측 (`scripts/bench-escape-hatch.mjs`, `n=20`, release, 4 MB 페이로드, 8 워커 스레드)**:
+    - 4 MB SHA-256: Pure JS `44.26 ms` (90.4 MB/s) → Rust SAB async **`10.84 ms`** (369.1 MB/s, **4.08×**) / sync **`10.21 ms`** (**4.34×**)
+    - 4 MB 인플레이스 변환(XOR + RGBA Grayscale): Pure JS `2.15 ms` → Rust SAB **`0.53 ms`** (7,518.8 MB/s, **4.04×**)
+    - 병렬 4×4 MB (16 MB) SHA-256: Pure JS `162.61 ms` (98.4 MB/s) → Rust 스레드풀 async **`11.59 ms`** (1,381.0 MB/s, **14.03×**)
+    - 4 MB Zlib DEFLATE+INFLATE 왕복: **`5.45 ms`** (734.1 MB/s)
+    - 16 MB 버퍼 할당 시 V8 GC 외부 메모리 증가: Pure JS `+16,384.0 KB` vs Rust `allocShared` **`+0.0 KB`** (`zeroCopyTransfers=272`, `offMainThread=true`)
 - [ ] Windows(DirectComposition/DX12), Linux(Wayland/X11/Vulkan), macOS(Metal/CAMetalLayer) 패키징 및 CI 벤치마크 게이트
