@@ -1,18 +1,28 @@
 pub mod fast_api;
 pub mod ime_events;
+pub mod native_bridge;
 pub mod snapshot;
 
 use crate::fast_api::*;
+use crate::native_bridge::{
+    cb_clipboard_read_text, cb_clipboard_write_text, cb_close_window, cb_focus_window,
+    cb_open_file_dialog, cb_open_window, cb_post_window_message, cb_save_file_dialog,
+    cb_set_native_menu,
+};
 use crate::snapshot::{THREAD_LIVE_ISOLATES, V8_PROCESS_LOCK, external_references};
 use keel_dom::{Dom, NodeId};
 use keel_layout::{TextContext, layout_document};
 use keel_style::StyleEngine;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::{Once, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Once, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 pub use fast_api::fast_api_call_count;
+pub use native_bridge::{
+    DragEventKind, FileDialogOptions, MemoryNativeHostBridge, MenuItemSpec, NativeHostBridge,
+    OpenWindowRequest,
+};
 pub use snapshot::{
     create_base_snapshot, create_snapshot_with_optional_vendor, extend_snapshot,
 };
@@ -106,6 +116,7 @@ pub(crate) struct HostSlot {
     pub(crate) last_layout_gen: Cell<u64>,
     pub(crate) start: Instant,
     pub(crate) logs: std::cell::RefCell<Vec<(i32, String)>>,
+    pub(crate) native_host: std::cell::RefCell<Arc<dyn NativeHostBridge>>,
 }
 
 impl HostSlot {
@@ -119,6 +130,7 @@ impl HostSlot {
             last_layout_gen: Cell::new(0),
             start: Instant::now(),
             logs: std::cell::RefCell::new(Vec::new()),
+            native_host: std::cell::RefCell::new(Arc::new(MemoryNativeHostBridge::new())),
         }
     }
 
@@ -381,6 +393,65 @@ impl V8Runtime {
         if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
             slot.last_layout_gen.set(generation);
         }
+    }
+
+    /// Replaces the OS native host bridge (clipboard, file dialogs, native menus, multi-window).
+    pub fn set_native_host(&mut self, host: Arc<dyn NativeHostBridge>) {
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            *slot.native_host.borrow_mut() = host;
+        }
+    }
+
+    /// Triggers a standard clipboard/selection action (`"copy" | "cut" | "paste" | "selectAll"`)
+    /// through the same DOM `ClipboardEvent` + input splicing flow as `Cmd+C/X/V/A`.
+    pub fn dispatch_clipboard_shortcut(
+        &mut self,
+        dom: &mut Dom,
+        action: &str,
+    ) -> Result<(), String> {
+        native_bridge::dispatch_clipboard_shortcut(self, dom, action)
+    }
+
+    /// Updates the JS color scheme (`"light"` / `"dark"`) and fires `change` events on any
+    /// `window.matchMedia` `MediaQueryList` whose `matches` value flipped.
+    pub fn set_color_scheme(&mut self, dom: &mut Dom, dark: bool) -> Result<(), String> {
+        native_bridge::set_color_scheme(self, dom, dark)
+    }
+
+    /// Dispatches an OS file drag & drop event (`dragenter`/`dragover`/`dragleave`/`drop`)
+    /// with `dataTransfer.files` bubbling from `target_id`.
+    pub fn dispatch_file_drag(
+        &mut self,
+        dom: &mut Dom,
+        kind: DragEventKind,
+        target_id: NodeId,
+        paths: &[String],
+        x: f32,
+        y: f32,
+    ) -> Result<(), String> {
+        native_bridge::dispatch_file_drag(self, dom, kind, target_id, paths, x, y)
+    }
+
+    /// Dispatches a native menu selection (`CustomEvent('keel:menu', { detail: { id } })`) on `window`,
+    /// falling back to standard edit actions (`edit.copy`/`edit.cut`/`edit.paste`/`edit.selectAll`)
+    /// if not prevented.
+    pub fn dispatch_menu_action(&mut self, dom: &mut Dom, action_id: &str) -> Result<(), String> {
+        native_bridge::dispatch_menu_action(self, dom, action_id)
+    }
+
+    /// Dispatches a cross-window `MessageEvent('message')` on `window`.
+    pub fn dispatch_window_message(
+        &mut self,
+        dom: &mut Dom,
+        source_window_id: u64,
+        payload: &str,
+    ) -> Result<(), String> {
+        native_bridge::dispatch_window_message(self, dom, source_window_id, payload)
+    }
+
+    /// Marks the corresponding `WindowProxy` as `closed = true` when a native child window closes.
+    pub fn notify_window_closed(&mut self, dom: &mut Dom, window_id: u64) -> Result<(), String> {
+        native_bridge::notify_window_closed(self, dom, window_id)
     }
 
     pub(crate) fn with_bound_dom<R>(
@@ -832,6 +903,17 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     set_slow_fn(scope, host, "getText", cb_get_text);
     set_slow_fn(scope, host, "getInputValue", cb_get_input_value);
     set_slow_fn(scope, host, "log", cb_log);
+
+    // Native OS bridge bindings (registered identically in snapshot::external_references)
+    set_slow_fn(scope, host, "clipboardReadText", cb_clipboard_read_text);
+    set_slow_fn(scope, host, "clipboardWriteText", cb_clipboard_write_text);
+    set_slow_fn(scope, host, "openFileDialog", cb_open_file_dialog);
+    set_slow_fn(scope, host, "saveFileDialog", cb_save_file_dialog);
+    set_slow_fn(scope, host, "setNativeMenu", cb_set_native_menu);
+    set_slow_fn(scope, host, "openWindow", cb_open_window);
+    set_slow_fn(scope, host, "closeWindow", cb_close_window);
+    set_slow_fn(scope, host, "focusWindow", cb_focus_window);
+    set_slow_fn(scope, host, "postWindowMessage", cb_post_window_message);
 
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "__keel").unwrap();
@@ -2118,5 +2200,433 @@ mod tests {
             summary,
             "220;120;400;500;180;380;0,100|50,140|180,380||20,60||4"
         );
+    }
+
+    fn run_native_os_integration_suite(use_snapshot: bool) {
+        let mut dom = Dom::new();
+        let mut rt = if use_snapshot {
+            let blob = V8Runtime::create_snapshot("").expect("create base snapshot");
+            V8Runtime::from_snapshot_owned(blob, &mut dom, 1024.0, 768.0, 2.0)
+                .expect("boot from snapshot")
+        } else {
+            V8Runtime::new(&mut dom, 1024.0, 768.0, 2.0).expect("boot fresh runtime")
+        };
+
+        let host = Arc::new(MemoryNativeHostBridge::new());
+        host.set_open_file_result(vec![
+            "/Users/demo/notes.md".to_string(),
+            "/Users/demo/photo.png".to_string(),
+        ]);
+        host.set_save_file_result(Some("/Users/demo/export.json".to_string()));
+        rt.set_native_host(host.clone());
+
+        // 1. matchMedia + prefers-color-scheme + viewport resize change events
+        rt.eval(
+            &mut dom,
+            r#"
+            globalThis.__mqlEvents = [];
+            const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
+            const lightMq = window.matchMedia('(prefers-color-scheme: light)');
+            const comboMq = window.matchMedia('screen and (min-width: 900px) and (prefers-color-scheme: dark)');
+
+            darkMq.addEventListener('change', (e) => {
+                globalThis.__mqlEvents.push('ev:' + (e instanceof MediaQueryListEvent) + ':' + e.matches + ':' + e.media);
+            });
+            darkMq.onchange = (e) => {
+                globalThis.__mqlEvents.push('on:' + e.matches);
+            };
+            lightMq.addListener((e) => {
+                globalThis.__mqlEvents.push('leg:' + e.matches);
+            });
+            comboMq.addEventListener('change', (e) => {
+                globalThis.__mqlEvents.push('combo:' + e.matches);
+            });
+
+            globalThis.__mqlInitial = [darkMq.matches, lightMq.matches, comboMq.matches].join(',');
+            "#,
+            "mql_test.js",
+        )
+        .unwrap();
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__mqlInitial", "mql_init.js")
+                .unwrap(),
+            "false,true,false"
+        );
+
+        rt.set_color_scheme(&mut dom, true).unwrap();
+        assert_eq!(
+            rt.eval_string(
+                &mut dom,
+                "window.__keelColorScheme + '|' + window.matchMedia('(prefers-color-scheme: dark)').matches + '|' + globalThis.__mqlEvents.join(';')",
+                "mql_dark.js",
+            )
+            .unwrap(),
+            "dark|true|ev:true:true:(prefers-color-scheme: dark);on:true;leg:false;combo:true"
+        );
+
+        // Shrink viewport below 900px: comboMq should flip from true -> false
+        rt.notify_viewport_resize(&mut dom, 720.0, 600.0, 2.0)
+            .unwrap();
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__mqlEvents.slice(-1)[0]", "mql_resize.js")
+                .unwrap(),
+            "combo:false"
+        );
+
+        // Flip back to Light
+        rt.set_color_scheme(&mut dom, false).unwrap();
+        assert_eq!(
+            rt.eval_string(
+                &mut dom,
+                "window.matchMedia('(prefers-color-scheme: light)').matches",
+                "mql_light.js",
+            )
+            .unwrap(),
+            "true"
+        );
+
+        // 2. navigator.clipboard + selection + Cmd+A/C/X/V + dispatch_clipboard_shortcut
+        rt.eval(
+            &mut dom,
+            r#"
+            globalThis.__clipAsync = '';
+            navigator.clipboard.writeText('keel-clip').then(() => navigator.clipboard.readText()).then((t) => {
+                globalThis.__clipAsync = t;
+            });
+
+            const inp = document.createElement('input');
+            inp.id = 'editor';
+            inp.value = 'Hello World';
+            document.body.appendChild(inp);
+            inp.focus();
+
+            globalThis.__clipLog = [];
+            inp.addEventListener('copy', (e) => {
+                globalThis.__clipLog.push('copy:' + (e instanceof ClipboardEvent));
+            });
+            inp.addEventListener('cut', (e) => {
+                globalThis.__clipLog.push('cut:' + (e instanceof ClipboardEvent));
+            });
+            inp.addEventListener('paste', (e) => {
+                globalThis.__clipLog.push('paste:' + e.clipboardData.getData('text/plain'));
+            });
+            inp.addEventListener('input', (e) => {
+                globalThis.__clipLog.push('input:' + e.inputType + ':' + inp.value);
+            });
+            "#,
+            "clip_setup.js",
+        )
+        .unwrap();
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__clipAsync", "clip_async.js")
+                .unwrap(),
+            "keel-clip"
+        );
+        assert_eq!(host.clipboard_text(), "keel-clip");
+
+        // Select "World" (6..11) and Cmd+C
+        rt.eval(
+            &mut dom,
+            "document.getElementById('editor').setSelectionRange(6, 11);",
+            "sel_world.js",
+        )
+        .unwrap();
+        rt.dispatch_keyboard(
+            &mut dom,
+            "keydown",
+            &KeyEventInit {
+                key: "c",
+                code: "KeyC",
+                meta: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(host.clipboard_text(), "World");
+
+        // Cmd+A -> selects all (0..11), then Cmd+X cuts entire value
+        rt.dispatch_keyboard(
+            &mut dom,
+            "keydown",
+            &KeyEventInit {
+                key: "a",
+                code: "KeyA",
+                meta: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rt.eval_string(
+                &mut dom,
+                "const e = document.getElementById('editor'); e.selectionStart + ':' + e.selectionEnd",
+                "check_sel.js",
+            )
+            .unwrap(),
+            "0:11"
+        );
+        rt.dispatch_keyboard(
+            &mut dom,
+            "keydown",
+            &KeyEventInit {
+                key: "x",
+                code: "KeyX",
+                meta: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(host.clipboard_text(), "Hello World");
+        let editor_id = dom.get_element_by_id("editor").unwrap();
+        assert_eq!(dom.input_value(editor_id), "");
+
+        // Paste via Cmd+V, then paste again via dispatch_clipboard_shortcut("paste")
+        host.set_clipboard_text("Keel");
+        rt.dispatch_keyboard(
+            &mut dom,
+            "keydown",
+            &KeyEventInit {
+                key: "v",
+                code: "KeyV",
+                meta: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dom.input_value(editor_id), "Keel");
+        host.set_clipboard_text(" OS");
+        rt.dispatch_clipboard_shortcut(&mut dom, "paste").unwrap();
+        assert_eq!(dom.input_value(editor_id), "Keel OS");
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__clipLog.join('|')", "clip_log.js")
+                .unwrap(),
+            "copy:true|cut:true|input:deleteByCut:|paste:Keel|input:insertFromPaste:Keel|paste: OS|input:insertFromPaste:Keel OS"
+        );
+
+        // 3. <input type="file"> click + __keelNative.openFileDialog/saveFileDialog
+        rt.eval(
+            &mut dom,
+            r#"
+            const fi = document.createElement('input');
+            fi.id = 'picker';
+            fi.type = 'file';
+            fi.multiple = true;
+            fi.accept = '.md,.png';
+            document.body.appendChild(fi);
+
+            globalThis.__fileEvents = [];
+            fi.addEventListener('input', () => globalThis.__fileEvents.push('input'));
+            fi.addEventListener('change', () => {
+                const names = Array.from(fi.files).map((f) => f.name + '@' + f.path + ':' + f.type);
+                globalThis.__fileEvents.push('change:' + fi.files.length + ':' + names.join(','));
+            });
+
+            globalThis.__nativeDialogs = '';
+            Promise.all([
+                window.__keelNative.openFileDialog({ title: 'Pick Docs', multiple: true, filters: [['Markdown', ['md']]] }),
+                window.__keelNative.saveFileDialog({ title: 'Export', defaultName: 'out.json' }),
+            ]).then(([opened, saved]) => {
+                globalThis.__nativeDialogs = opened.join(',') + '||' + saved;
+            });
+            "#,
+            "file_setup.js",
+        )
+        .unwrap();
+
+        let picker_id = dom.get_element_by_id("picker").unwrap();
+        rt.dispatch_click_sequence(&mut dom, picker_id, 10.0, 10.0, 0)
+            .unwrap();
+
+        assert_eq!(
+            rt.eval_string(
+                &mut dom,
+                "globalThis.__fileEvents.join('|') + '||' + document.getElementById('picker').value",
+                "file_verify.js",
+            )
+            .unwrap(),
+            "input|change:2:notes.md@/Users/demo/notes.md:text/markdown,photo.png@/Users/demo/photo.png:image/png||C:\\fakepath\\notes.md"
+        );
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__nativeDialogs", "dialog_verify.js")
+                .unwrap(),
+            "/Users/demo/notes.md,/Users/demo/photo.png||/Users/demo/export.json"
+        );
+        let open_calls = host.open_file_calls();
+        assert_eq!(open_calls.len(), 2);
+        assert!(open_calls[0].multiple);
+        assert_eq!(open_calls[0].title.as_deref(), Some("Pick Docs"));
+        assert!(open_calls[1].multiple);
+        assert_eq!(
+            open_calls[1].filters,
+            vec![("Allowed Files".to_string(), vec!["md".to_string(), "png".to_string()])]
+        );
+        let save_calls = host.save_file_calls();
+        assert_eq!(save_calls.len(), 1);
+        assert_eq!(save_calls[0].default_name.as_deref(), Some("out.json"));
+
+        // 4. Drag & Drop (`dragenter` -> `dragover` -> `drop`) with `dataTransfer.files` bubbling
+        rt.eval(
+            &mut dom,
+            r#"
+            const zone = document.createElement('div');
+            zone.id = 'drop-zone';
+            const inner = document.createElement('span');
+            inner.id = 'drop-inner';
+            zone.appendChild(inner);
+            document.body.appendChild(zone);
+
+            globalThis.__dragLog = [];
+            zone.addEventListener('dragenter', (e) => {
+                globalThis.__dragLog.push('enter:' + (e instanceof DragEvent) + ':' + e.dataTransfer.types.join(','));
+            });
+            zone.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                globalThis.__dragLog.push('over:' + e.clientX + ',' + e.clientY);
+            });
+            zone.addEventListener('drop', (e) => {
+                e.preventDefault();
+                const files = Array.from(e.dataTransfer.files).map((f) => f.name + '=' + f.path);
+                globalThis.__dragLog.push('drop:' + e.target.id + ':' + files.join(','));
+            });
+            "#,
+            "drag_setup.js",
+        )
+        .unwrap();
+
+        let inner_id = dom.get_element_by_id("drop-inner").unwrap();
+        let drag_paths = vec!["/tmp/report.pdf".to_string()];
+        rt.dispatch_file_drag(&mut dom, DragEventKind::Enter, inner_id, &drag_paths, 40.0, 50.0)
+            .unwrap();
+        rt.dispatch_file_drag(&mut dom, DragEventKind::Over, inner_id, &drag_paths, 42.0, 52.0)
+            .unwrap();
+        rt.dispatch_file_drag(&mut dom, DragEventKind::Drop, inner_id, &drag_paths, 42.0, 52.0)
+            .unwrap();
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__dragLog.join('|')", "drag_verify.js")
+                .unwrap(),
+            "enter:true:Files|over:42,52|drop:drop-inner:report.pdf=/tmp/report.pdf"
+        );
+
+        // 5. Native Menu (`__keelNative.setMenu` + `dispatch_menu_action`)
+        rt.eval(
+            &mut dom,
+            r#"
+            globalThis.__menuEvents = [];
+            window.addEventListener('keel:menu', (e) => {
+                globalThis.__menuEvents.push(e.detail.id);
+            });
+            window.__keelNative.setMenu([
+                {
+                    id: 'file',
+                    label: 'File',
+                    submenu: [
+                        { id: 'file.new', label: 'New', accelerator: 'CmdOrCtrl+N', enabled: true },
+                        { id: 'file.save', label: 'Save', accelerator: 'CmdOrCtrl+S', enabled: false },
+                    ],
+                },
+            ]);
+            "#,
+            "menu_setup.js",
+        )
+        .unwrap();
+
+        let menus = host.menu_items();
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].id, "file");
+        assert_eq!(menus[0].submenu.len(), 2);
+        assert_eq!(menus[0].submenu[0].accelerator.as_deref(), Some("CmdOrCtrl+N"));
+        assert!(!menus[0].submenu[1].enabled);
+
+        rt.dispatch_menu_action(&mut dom, "file.new").unwrap();
+        // Also verify standard edit.selectAll + edit.copy menu actions work on focused input
+        rt.eval(&mut dom, "document.getElementById('editor').focus();", "focus_ed.js")
+            .unwrap();
+        rt.dispatch_menu_action(&mut dom, "edit.selectAll").unwrap();
+        rt.dispatch_menu_action(&mut dom, "edit.copy").unwrap();
+        assert_eq!(host.clipboard_text(), "Keel OS");
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__menuEvents.join(',')", "menu_verify.js")
+                .unwrap(),
+            "file.new,edit.selectAll,edit.copy"
+        );
+
+        // 6. Multi-Window (`window.open` + `WindowProxy` + `postMessage` + `notify_window_closed`)
+        rt.eval(
+            &mut dom,
+            r#"
+            globalThis.__winMsgs = [];
+            window.addEventListener('message', (e) => {
+                globalThis.__winMsgs.push((e instanceof MessageEvent) + ':' + e.sourceWindowId + ':' + e.data + ':' + (e.source === globalThis.__child));
+            });
+
+            const child = window.open('keel://localhost/inspector', 'inspector', 'width=480,height=320,left=100,top=80,popup=yes');
+            globalThis.__child = child;
+            child.focus();
+            child.postMessage({ type: 'hello', v: 1 });
+
+            const second = window.__keelNative.openWindow({
+                url: 'keel://localhost/settings',
+                name: 'settings',
+                title: 'Settings',
+                width: 640,
+                height: 480,
+                decorations: false,
+            });
+            globalThis.__second = second;
+            second.close();
+            "#,
+            "window_setup.js",
+        )
+        .unwrap();
+
+        let opened = host.opened_windows();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].1.url, "keel://localhost/inspector");
+        assert_eq!(opened[0].1.width, 480.0);
+        assert_eq!(opened[0].1.height, 320.0);
+        assert_eq!(opened[0].1.x, Some(100.0));
+        assert_eq!(opened[0].1.y, Some(80.0));
+        assert!(opened[0].1.is_popover);
+        assert_eq!(opened[1].1.title, "Settings");
+        assert!(!opened[1].1.decorations);
+
+        let child_id = opened[0].0;
+        let second_id = opened[1].0;
+        assert_eq!(host.focused_windows(), vec![child_id]);
+        assert_eq!(host.closed_windows(), vec![second_id]);
+        assert_eq!(
+            host.posted_messages(),
+            vec![(child_id, "{\"type\":\"hello\",\"v\":1}".to_string())]
+        );
+
+        // Incoming message from child window + native window close notification
+        rt.dispatch_window_message(&mut dom, child_id, "ack-from-child")
+            .unwrap();
+        assert_eq!(
+            rt.eval_string(
+                &mut dom,
+                "globalThis.__winMsgs.join('|') + '||' + globalThis.__child.closed + ',' + globalThis.__second.closed",
+                "win_msg_verify.js",
+            )
+            .unwrap(),
+            format!("true:{child_id}:ack-from-child:true||false,true")
+        );
+
+        rt.notify_window_closed(&mut dom, child_id).unwrap();
+        assert_eq!(
+            rt.eval_string(&mut dom, "globalThis.__child.closed", "win_closed_verify.js")
+                .unwrap(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn native_os_integration_apis_work_on_fresh_runtime() {
+        run_native_os_integration_suite(false);
+    }
+
+    #[test]
+    fn native_os_integration_apis_work_from_v8_snapshot() {
+        run_native_os_integration_suite(true);
     }
 }

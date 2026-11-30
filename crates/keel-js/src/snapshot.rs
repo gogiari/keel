@@ -1,4 +1,9 @@
 use crate::fast_api::*;
+use crate::native_bridge::{
+    cb_clipboard_read_text, cb_clipboard_write_text, cb_close_window, cb_focus_window,
+    cb_open_file_dialog, cb_open_window, cb_post_window_message, cb_save_file_dialog,
+    cb_set_native_menu,
+};
 use crate::{
     DOM_PRELUDE_JS, cb_compare_document_position, cb_contains, cb_create_comment,
     cb_create_element, cb_create_element_ns, cb_create_text, cb_get_active_element,
@@ -136,6 +141,17 @@ pub fn external_references() -> &'static [ExternalReference] {
             push_slow_ref!(v, cb_get_text);
             push_slow_ref!(v, cb_get_input_value);
             push_slow_ref!(v, cb_log);
+
+            // Native OS bridge callbacks
+            push_slow_ref!(v, cb_clipboard_read_text);
+            push_slow_ref!(v, cb_clipboard_write_text);
+            push_slow_ref!(v, cb_open_file_dialog);
+            push_slow_ref!(v, cb_save_file_dialog);
+            push_slow_ref!(v, cb_set_native_menu);
+            push_slow_ref!(v, cb_open_window);
+            push_slow_ref!(v, cb_close_window);
+            push_slow_ref!(v, cb_focus_window);
+            push_slow_ref!(v, cb_post_window_message);
 
             // Null terminator so CreateParams::external_references can borrow zero-copy.
             v.push(ExternalReference {

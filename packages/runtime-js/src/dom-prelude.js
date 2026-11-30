@@ -12,6 +12,10 @@
   let _listenerPins = null;    // Set<Node> for connected nodes with active listeners
   let _imeComposing = false;
   let _imeTarget = null;
+  let _colorScheme = 'light';
+  let _mediaQueries = null;    // Set<WeakRef<MediaQueryList>>
+  let _mediaQueryPins = null;  // Set<MediaQueryList> for MQLs with active listeners
+  let _windowProxies = null;   // Map<number, WindowProxy>
   let doc = null;
 
   function _registerWrapper(id, node) {
@@ -297,6 +301,154 @@
     }
   }
 
+  function _pathBasename(p) {
+    const s = String(p ?? '');
+    const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return idx >= 0 ? s.slice(idx + 1) : s;
+  }
+
+  function _guessMimeType(name) {
+    const dot = name.lastIndexOf('.');
+    const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
+    switch (ext) {
+      case 'txt': return 'text/plain';
+      case 'html': case 'htm': return 'text/html';
+      case 'css': return 'text/css';
+      case 'js': case 'mjs': return 'text/javascript';
+      case 'json': return 'application/json';
+      case 'png': return 'image/png';
+      case 'jpg': case 'jpeg': return 'image/jpeg';
+      case 'gif': return 'image/gif';
+      case 'webp': return 'image/webp';
+      case 'svg': return 'image/svg+xml';
+      case 'pdf': return 'application/pdf';
+      case 'md': return 'text/markdown';
+      case 'csv': return 'text/csv';
+      default: return 'application/octet-stream';
+    }
+  }
+
+  class File {
+    constructor(partsOrPath, name, opts = {}) {
+      if (typeof partsOrPath === 'string' && name === undefined) {
+        this.path = partsOrPath;
+        this.name = _pathBasename(partsOrPath);
+        this.size = Number(opts.size) || 0;
+        this.type = opts.type || _guessMimeType(this.name);
+        this.lastModified = opts.lastModified ?? Date.now();
+      } else {
+        const parts = Array.isArray(partsOrPath) ? partsOrPath : [partsOrPath];
+        let size = 0;
+        for (let i = 0; i < parts.length; i++) {
+          const p = parts[i];
+          if (typeof p === 'string') size += p.length;
+          else if (p && typeof p.byteLength === 'number') size += p.byteLength;
+        }
+        this.name = String(name ?? '');
+        this.path = opts.path ? String(opts.path) : '';
+        this.size = opts.size !== undefined ? Number(opts.size) : size;
+        this.type = opts.type || _guessMimeType(this.name);
+        this.lastModified = opts.lastModified ?? Date.now();
+      }
+    }
+  }
+
+  class FileList extends Array {
+    item(index) {
+      return index >= 0 && index < this.length ? this[index] : null;
+    }
+  }
+
+  function _normalizeMimeFormat(format) {
+    const f = String(format ?? '').trim().toLowerCase();
+    if (f === 'text') return 'text/plain';
+    if (f === 'url') return 'text/uri-list';
+    return f;
+  }
+
+  class DataTransfer {
+    constructor() {
+      this._data = new Map();
+      this._written = false;
+      this._hasFiles = false;
+      this.files = new FileList();
+      this.dropEffect = 'none';
+      this.effectAllowed = 'all';
+    }
+    get types() {
+      const out = Array.from(this._data.keys());
+      if ((this.files.length > 0 || this._hasFiles) && !out.includes('Files')) {
+        out.push('Files');
+      }
+      return out;
+    }
+    get items() {
+      const list = [];
+      for (const [type, val] of this._data.entries()) {
+        list.push({
+          kind: 'string',
+          type,
+          getAsString(cb) { if (typeof cb === 'function') cb(val); },
+          getAsFile() { return null; },
+        });
+      }
+      for (let i = 0; i < this.files.length; i++) {
+        const file = this.files[i];
+        list.push({
+          kind: 'file',
+          type: file.type,
+          getAsString() {},
+          getAsFile() { return file; },
+        });
+      }
+      return list;
+    }
+    getData(format) {
+      return this._data.get(_normalizeMimeFormat(format)) ?? '';
+    }
+    setData(format, data) {
+      this._data.set(_normalizeMimeFormat(format), String(data ?? ''));
+      this._written = true;
+    }
+    clearData(format) {
+      if (format === undefined) this._data.clear();
+      else this._data.delete(_normalizeMimeFormat(format));
+    }
+  }
+
+  class ClipboardEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.clipboardData = init.clipboardData || new DataTransfer();
+    }
+  }
+
+  class DragEvent extends MouseEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.dataTransfer = init.dataTransfer || new DataTransfer();
+    }
+  }
+
+  class MediaQueryListEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.matches = Boolean(init.matches);
+      this.media = String(init.media ?? '');
+    }
+  }
+
+  class MessageEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.data = init.data ?? null;
+      this.origin = init.origin !== undefined ? String(init.origin) : 'keel://localhost';
+      this.lastEventId = init.lastEventId !== undefined ? String(init.lastEventId) : '';
+      this.source = init.source ?? null;
+      this.ports = Array.isArray(init.ports) ? init.ports.slice() : [];
+    }
+  }
+
   class EventTarget {
     constructor() {
       this._listeners = null;
@@ -348,12 +500,13 @@
       }
     }
     _invokeListeners(event, capturePhase) {
+      const publicTarget = this._hostObj || this;
       if (!this._listeners) {
         if (!capturePhase && !event._stopImm) {
-          const inline = this['on' + event.type];
+          const inline = publicTarget['on' + event.type];
           if (typeof inline === 'function') {
-            event.currentTarget = this;
-            inline.call(this, event);
+            event.currentTarget = publicTarget;
+            inline.call(publicTarget, event);
           }
         }
         return;
@@ -369,24 +522,24 @@
           if (entry.once) {
             this.removeEventListener(event.type, entry.listener, entry.capture);
           }
-          event.currentTarget = this;
+          event.currentTarget = publicTarget;
           if (typeof entry.listener === 'function') {
-            entry.listener.call(this, event);
+            entry.listener.call(publicTarget, event);
           } else if (typeof entry.listener.handleEvent === 'function') {
             entry.listener.handleEvent(event);
           }
         }
       }
       if (!capturePhase && !event._stopImm) {
-        const inline = this['on' + event.type];
+        const inline = publicTarget['on' + event.type];
         if (typeof inline === 'function') {
-          event.currentTarget = this;
-          inline.call(this, event);
+          event.currentTarget = publicTarget;
+          inline.call(publicTarget, event);
         }
       }
     }
     dispatchEvent(event) {
-      event.target = this;
+      event.target = this._hostObj || this;
       const path = [];
       let cur = this;
       while (cur) {
@@ -2216,14 +2369,14 @@
     click() {
       if (this.disabled) return;
       const r = this.getBoundingClientRect();
-      this.dispatchEvent(
-        new MouseEvent('click', {
-          bubbles: true,
-          cancelable: true,
-          clientX: r.left + r.width / 2,
-          clientY: r.top + r.height / 2,
-        })
-      );
+      const ev = new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+        clientX: r.left + r.width / 2,
+        clientY: r.top + r.height / 2,
+      });
+      this.dispatchEvent(ev);
+      _runClickDefaultAction(this, ev);
     }
     matches(selector) {
       return matchSelector(this, selector);
@@ -2295,6 +2448,9 @@
     'onpointerdown', 'onpointerup', 'onpointermove', 'onpointerenter', 'onpointerleave', 'onpointercancel',
     'onkeydown', 'onkeyup', 'onkeypress', 'onfocus', 'onblur', 'onfocusin', 'onfocusout',
     'onsubmit', 'onreset', 'onscroll', 'onwheel', 'onselect',
+    'oncopy', 'oncut', 'onpaste',
+    'ondrag', 'ondragstart', 'ondragend', 'ondragenter', 'ondragover', 'ondragleave', 'ondrop',
+    'onmessage',
     'oncompositionstart', 'oncompositionupdate', 'oncompositionend',
     'onanimationstart', 'onanimationend', 'onanimationiteration', 'ontransitionend',
   ];
@@ -2333,21 +2489,99 @@
   class HTMLIFrameElement extends HTMLElement {}
   class HTMLDialogElement extends HTMLElement {}
 
+  function _getSelectionStart(el) {
+    const len = el.value.length;
+    if (el._selStart === undefined || el._selStart === null) return len;
+    return Math.max(0, Math.min(len, el._selStart));
+  }
+
+  function _getSelectionEnd(el) {
+    const len = el.value.length;
+    if (el._selEnd === undefined || el._selEnd === null) return len;
+    const s = _getSelectionStart(el);
+    return Math.max(s, Math.min(len, el._selEnd));
+  }
+
+  function _setSelectionRange(el, start, end, direction) {
+    const len = el.value.length;
+    const rawS = Number(start);
+    const s = Math.max(0, Math.min(len, Number.isFinite(rawS) ? Math.trunc(rawS) : 0));
+    const rawE = end === undefined || end === null ? s : Number(end);
+    const e = Math.max(s, Math.min(len, Number.isFinite(rawE) ? Math.trunc(rawE) : s));
+    el._selStart = s;
+    el._selEnd = e;
+    el._selDir = (direction === 'forward' || direction === 'backward') ? direction : 'none';
+  }
+
   class HTMLInputElement extends HTMLElement {
     get value() {
       return this._id >= 0 ? g.__keel.getInputValue(this._id) : '';
     }
     set value(v) {
       const s = v === null || v === undefined ? '' : String(v);
+      if (this.type === 'file' && s === '') {
+        this._files = new FileList();
+      }
       if (this._id >= 0) g.__keel.setInputValue(this._id, s);
+      this._selStart = null;
+      this._selEnd = null;
+      this._selDir = 'none';
+    }
+    get type() {
+      return (this.getAttribute('type') || 'text').toLowerCase();
+    }
+    set type(v) {
+      this.setAttribute('type', String(v));
+    }
+    get multiple() {
+      return this.hasAttribute('multiple');
+    }
+    set multiple(v) {
+      if (v) this.setAttribute('multiple', '');
+      else this.removeAttribute('multiple');
+    }
+    get accept() {
+      return this.getAttribute('accept') || '';
+    }
+    set accept(v) {
+      this.setAttribute('accept', String(v));
+    }
+    get files() {
+      if (!this._files) this._files = new FileList();
+      return this._files;
     }
     get checked() { return this.hasAttribute('checked'); }
     set checked(v) {
       if (v) this.setAttribute('checked', '');
       else this.removeAttribute('checked');
     }
-    select() {}
-    setSelectionRange() {}
+    get selectionStart() { return _getSelectionStart(this); }
+    set selectionStart(v) {
+      const len = this.value.length;
+      const s = Math.max(0, Math.min(len, Number(v) || 0));
+      const curE = _getSelectionEnd(this);
+      this._selStart = s;
+      this._selEnd = Math.max(s, curE);
+    }
+    get selectionEnd() { return _getSelectionEnd(this); }
+    set selectionEnd(v) {
+      const len = this.value.length;
+      const e = Math.max(0, Math.min(len, Number(v) || 0));
+      const curS = _getSelectionStart(this);
+      this._selEnd = e;
+      this._selStart = Math.min(curS, e);
+    }
+    get selectionDirection() { return this._selDir || 'none'; }
+    set selectionDirection(dir) {
+      this._selDir = (dir === 'forward' || dir === 'backward') ? dir : 'none';
+    }
+    select() {
+      _setSelectionRange(this, 0, this.value.length, 'none');
+      this.dispatchEvent(new Event('select', { bubbles: true, cancelable: false }));
+    }
+    setSelectionRange(start, end, direction = 'none') {
+      _setSelectionRange(this, start, end, direction);
+    }
   }
 
   class HTMLTextAreaElement extends HTMLElement {
@@ -2357,9 +2591,37 @@
     set value(v) {
       const s = v === null || v === undefined ? '' : String(v);
       if (this._id >= 0) g.__keel.setInputValue(this._id, s);
+      this._selStart = null;
+      this._selEnd = null;
+      this._selDir = 'none';
     }
-    select() {}
-    setSelectionRange() {}
+    get selectionStart() { return _getSelectionStart(this); }
+    set selectionStart(v) {
+      const len = this.value.length;
+      const s = Math.max(0, Math.min(len, Number(v) || 0));
+      const curE = _getSelectionEnd(this);
+      this._selStart = s;
+      this._selEnd = Math.max(s, curE);
+    }
+    get selectionEnd() { return _getSelectionEnd(this); }
+    set selectionEnd(v) {
+      const len = this.value.length;
+      const e = Math.max(0, Math.min(len, Number(v) || 0));
+      const curS = _getSelectionStart(this);
+      this._selEnd = e;
+      this._selStart = Math.min(curS, e);
+    }
+    get selectionDirection() { return this._selDir || 'none'; }
+    set selectionDirection(dir) {
+      this._selDir = (dir === 'forward' || dir === 'backward') ? dir : 'none';
+    }
+    select() {
+      _setSelectionRange(this, 0, this.value.length, 'none');
+      this.dispatchEvent(new Event('select', { bubbles: true, cancelable: false }));
+    }
+    setSelectionRange(start, end, direction = 'none') {
+      _setSelectionRange(this, start, end, direction);
+    }
   }
 
   class HTMLOptionElement extends HTMLElement {
@@ -2593,6 +2855,7 @@
 
   // ---- Snapshot-safe Window / Global wiring ----
   const winTarget = new EventTarget();
+  winTarget._hostObj = g;
 
   g.window = g;
   g.self = g;
@@ -2601,13 +2864,257 @@
   // Lightweight prototype placeholder before `__keelBootDocument` so vendor snapshots
   // (e.g. React's `canUseDOM` check) succeed without touching Rust `HostSlot`.
   g.document = Object.create(Document.prototype);
+  // ---- MediaQueryList & matchMedia ----
+  function _parseCssPx(raw) {
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(px|rem|em)?$/i.exec(String(raw || '').trim());
+    if (!m) return NaN;
+    const val = parseFloat(m[1]);
+    const unit = (m[2] || 'px').toLowerCase();
+    if (unit === 'rem' || unit === 'em') return val * 16;
+    return val;
+  }
+
+  function _evalMediaClause(clause) {
+    const c = clause.trim().toLowerCase();
+    if (!c) return true;
+    if (c === 'all' || c === 'screen') return true;
+    if (c === 'print' || c === 'speech') return false;
+    if (!c.startsWith('(') || !c.endsWith(')')) return false;
+    const inner = c.slice(1, -1).trim();
+    const colon = inner.indexOf(':');
+    if (colon < 0) {
+      if (inner === 'color' || inner === 'hover' || inner === 'pointer') return true;
+      return false;
+    }
+    const feature = inner.slice(0, colon).trim();
+    const value = inner.slice(colon + 1).trim();
+    switch (feature) {
+      case 'prefers-color-scheme':
+        return value === _colorScheme;
+      case 'min-width': {
+        const px = _parseCssPx(value);
+        return Number.isFinite(px) && g.innerWidth >= px;
+      }
+      case 'max-width': {
+        const px = _parseCssPx(value);
+        return Number.isFinite(px) && g.innerWidth <= px;
+      }
+      case 'width': {
+        const px = _parseCssPx(value);
+        return Number.isFinite(px) && Math.abs(g.innerWidth - px) < 0.5;
+      }
+      case 'min-height': {
+        const px = _parseCssPx(value);
+        return Number.isFinite(px) && g.innerHeight >= px;
+      }
+      case 'max-height': {
+        const px = _parseCssPx(value);
+        return Number.isFinite(px) && g.innerHeight <= px;
+      }
+      case 'height': {
+        const px = _parseCssPx(value);
+        return Number.isFinite(px) && Math.abs(g.innerHeight - px) < 0.5;
+      }
+      case 'orientation':
+        return value === 'landscape' ? g.innerWidth >= g.innerHeight : (value === 'portrait' ? g.innerHeight > g.innerWidth : false);
+      case 'hover':
+        return value === 'hover';
+      case 'pointer':
+        return value === 'fine';
+      case 'prefers-reduced-motion':
+        return value === 'no-preference';
+      default:
+        return false;
+    }
+  }
+
+  function _evalMediaQuery(query) {
+    const raw = String(query ?? '').trim();
+    if (!raw) return true;
+    const branches = raw.split(',');
+    for (let b = 0; b < branches.length; b++) {
+      let branch = branches[b].trim();
+      if (!branch) continue;
+      let negate = false;
+      if (/^not\s+/i.test(branch)) {
+        negate = true;
+        branch = branch.replace(/^not\s+/i, '').trim();
+      } else if (/^only\s+/i.test(branch)) {
+        branch = branch.replace(/^only\s+/i, '').trim();
+      }
+      const clauses = branch.split(/\s+and\s+/i);
+      let ok = true;
+      for (let i = 0; i < clauses.length; i++) {
+        if (!_evalMediaClause(clauses[i])) {
+          ok = false;
+          break;
+        }
+      }
+      if (negate) ok = !ok;
+      if (ok) return true;
+    }
+    return false;
+  }
+
+  function _updateMediaQueryPin(mql) {
+    if (!_mediaQueryPins) return;
+    if (mql._hasActiveListeners() || typeof mql._onchange === 'function') {
+      _mediaQueryPins.add(mql);
+    } else {
+      _mediaQueryPins.delete(mql);
+    }
+  }
+
+  class MediaQueryList extends EventTarget {
+    constructor(query) {
+      super();
+      this.media = String(query ?? '');
+      this._matches = _evalMediaQuery(this.media);
+      this._onchange = null;
+      if (_mediaQueries) {
+        _mediaQueries.add(new WeakRef(this));
+      }
+    }
+    get matches() {
+      return _evalMediaQuery(this.media);
+    }
+    get onchange() {
+      return this._onchange;
+    }
+    set onchange(fn) {
+      this._onchange = typeof fn === 'function' ? fn : null;
+      _updateMediaQueryPin(this);
+    }
+    addEventListener(type, listener, options) {
+      super.addEventListener(type, listener, options);
+      _updateMediaQueryPin(this);
+    }
+    removeEventListener(type, listener, options) {
+      super.removeEventListener(type, listener, options);
+      _updateMediaQueryPin(this);
+    }
+    addListener(fn) {
+      if (typeof fn === 'function') this.addEventListener('change', fn);
+    }
+    removeListener(fn) {
+      if (typeof fn === 'function') this.removeEventListener('change', fn);
+    }
+  }
+
+  function _updateMediaQueries() {
+    if (!_mediaQueries || _mediaQueries.size === 0) return;
+    for (const ref of Array.from(_mediaQueries)) {
+      const mql = ref.deref();
+      if (!mql) {
+        _mediaQueries.delete(ref);
+        continue;
+      }
+      const next = _evalMediaQuery(mql.media);
+      if (next !== mql._matches) {
+        mql._matches = next;
+        mql.dispatchEvent(new MediaQueryListEvent('change', { matches: next, media: mql.media, isTrusted: true }));
+      }
+    }
+  }
+
+  // ---- Multi-Window Proxy & Native Bridge Helpers ----
+  class WindowProxy {
+    constructor(windowId, name) {
+      this.windowId = windowId;
+      this.name = name || '';
+      this.closed = false;
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      g.__keel.closeWindow(this.windowId);
+    }
+    focus() {
+      if (this.closed) return;
+      g.__keel.focusWindow(this.windowId);
+    }
+    postMessage(message, _targetOrigin) {
+      if (this.closed) return;
+      const payload = typeof message === 'string' ? message : JSON.stringify(message);
+      g.__keel.postWindowMessage(this.windowId, payload);
+    }
+  }
+
+  function _openNativeWindow(opts) {
+    const url = String(opts.url ?? '');
+    const name = String(opts.name ?? '');
+    const title = String(opts.title ?? (name || url || ''));
+    const width = Number.isFinite(Number(opts.width)) && Number(opts.width) > 0 ? Number(opts.width) : 800;
+    const height = Number.isFinite(Number(opts.height)) && Number(opts.height) > 0 ? Number(opts.height) : 600;
+    const hasX = opts.x !== undefined && opts.x !== null && Number.isFinite(Number(opts.x));
+    const hasY = opts.y !== undefined && opts.y !== null && Number.isFinite(Number(opts.y));
+    const hasPos = hasX || hasY;
+    const x = hasX ? Number(opts.x) : 0;
+    const y = hasY ? Number(opts.y) : 0;
+    const decorations = opts.decorations !== undefined ? Boolean(opts.decorations) : true;
+    const isPopover = Boolean(opts.isPopover);
+    const id = g.__keel.openWindow(url, name, title, width, height, hasPos, x, y, decorations, isPopover);
+    if (id < 0) return null;
+    const proxy = new WindowProxy(id, name);
+    if (_windowProxies) _windowProxies.set(id, proxy);
+    return proxy;
+  }
+
+  function _parseWindowFeatures(features) {
+    const out = { width: 800, height: 600, x: null, y: null, decorations: true, isPopover: false, title: undefined };
+    const raw = String(features ?? '').trim();
+    if (!raw) return out;
+    const parts = raw.split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i].trim();
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      const key = (eq >= 0 ? part.slice(0, eq) : part).trim().toLowerCase();
+      const val = eq >= 0 ? part.slice(eq + 1).trim() : 'yes';
+      const lowerVal = val.toLowerCase();
+      const truthy = lowerVal === 'yes' || lowerVal === '1' || lowerVal === 'true';
+      if (key === 'width' || key === 'innerwidth') {
+        const n = parseFloat(val);
+        if (Number.isFinite(n) && n > 0) out.width = n;
+      } else if (key === 'height' || key === 'innerheight') {
+        const n = parseFloat(val);
+        if (Number.isFinite(n) && n > 0) out.height = n;
+      } else if (key === 'left' || key === 'screenx') {
+        const n = parseFloat(val);
+        if (Number.isFinite(n)) out.x = n;
+      } else if (key === 'top' || key === 'screeny') {
+        const n = parseFloat(val);
+        if (Number.isFinite(n)) out.y = n;
+      } else if (key === 'popup' || key === 'popover') {
+        out.isPopover = truthy;
+      } else if (key === 'decorations' || key === 'titlebar') {
+        out.decorations = truthy;
+      } else if (key === 'title') {
+        out.title = val;
+      }
+    }
+    return out;
+  }
+
   g.navigator = {
     userAgent: 'Keel/0.1 (Macintosh; Intel Mac OS X 10_15_7) Native Rust Web Engine',
     language: 'ko-KR',
     languages: ['ko-KR', 'en-US'],
     platform: 'MacIntel',
     maxTouchPoints: 0,
+    clipboard: {
+      readText() {
+        return Promise.resolve(g.__keel.clipboardReadText());
+      },
+      writeText(text) {
+        const ok = g.__keel.clipboardWriteText(String(text ?? ''));
+        return ok
+          ? Promise.resolve()
+          : Promise.reject(new DOMException('Clipboard write failed', 'NotAllowedError'));
+      },
+    },
   };
+  g.__keelColorScheme = _colorScheme;
   g.location = { href: 'keel://localhost/', protocol: 'keel:', host: 'localhost', hostname: 'localhost', pathname: '/', search: '', hash: '' };
   g.innerWidth = 1024;
   g.innerHeight = 768;
@@ -2633,22 +3140,61 @@
     addEventListener() {},
     removeEventListener() {},
   };
-  g.matchMedia = (query) => ({
-    matches: false,
-    media: String(query),
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent() { return false; },
-  });
+  g.matchMedia = (query) => new MediaQueryList(query);
+  g.open = (url = '', target = '', features = '') => {
+    const parsed = _parseWindowFeatures(features);
+    return _openNativeWindow({
+      url: String(url ?? ''),
+      name: String(target ?? ''),
+      title: parsed.title !== undefined ? parsed.title : String(target || url || ''),
+      width: parsed.width,
+      height: parsed.height,
+      x: parsed.x,
+      y: parsed.y,
+      decorations: parsed.decorations,
+      isPopover: parsed.isPopover,
+    });
+  };
+  g.__keelNative = {
+    openFileDialog(opts = {}) {
+      const multiple = Boolean(opts.multiple);
+      const directory = Boolean(opts.directory);
+      const title = opts.title ? String(opts.title) : '';
+      const accept = opts.accept ? String(opts.accept) : '';
+      const filters = Array.isArray(opts.filters) ? opts.filters : undefined;
+      return Promise.resolve(g.__keel.openFileDialog(multiple, directory, title, accept, filters));
+    },
+    saveFileDialog(opts = {}) {
+      const title = opts.title ? String(opts.title) : '';
+      const defaultName = opts.defaultName ? String(opts.defaultName) : '';
+      const filters = Array.isArray(opts.filters) ? opts.filters : (opts.accept ? String(opts.accept) : undefined);
+      return Promise.resolve(g.__keel.saveFileDialog(title, defaultName, filters));
+    },
+    setMenu(items) {
+      const ok = g.__keel.setNativeMenu(Array.isArray(items) ? items : []);
+      return ok
+        ? Promise.resolve()
+        : Promise.reject(new DOMException('Failed to update native menu', 'OperationError'));
+    },
+    openWindow(opts = {}) {
+      return _openNativeWindow(opts || {});
+    },
+  };
   g.getSelection = () => SELECTION_STUB;
   g.CSS = {
     escape: (s) => String(s).replace(/([^\w-])/g, '\\$1'),
     supports: () => true,
   };
 
+  g.File = File;
+  g.FileList = FileList;
+  g.DataTransfer = DataTransfer;
+  g.ClipboardEvent = ClipboardEvent;
+  g.DragEvent = DragEvent;
+  g.MediaQueryList = MediaQueryList;
+  g.MediaQueryListEvent = MediaQueryListEvent;
+  g.MessageEvent = MessageEvent;
+  g.WindowProxy = WindowProxy;
   g.DOMRect = DOMRect;
   g.DOMRectReadOnly = DOMRectReadOnly;
   g.EventTarget = EventTarget;
@@ -2718,6 +3264,11 @@
     _listenerPins = new Set();
     _imeComposing = false;
     _imeTarget = null;
+    _colorScheme = 'light';
+    g.__keelColorScheme = 'light';
+    _mediaQueries = new Set();
+    _mediaQueryPins = new Set();
+    _windowProxies = new Map();
     _wrapperRegistry = new FinalizationRegistry((held) => {
       if (_wrappers && _wrappers.get(held.id) === held.ref) {
         _wrappers.delete(held.id);
@@ -2756,6 +3307,153 @@
     'pointercancel', 'gotpointercapture', 'lostpointercapture',
   ]);
 
+  const NON_TEXT_INPUT_TYPES = new Set([
+    'checkbox', 'radio', 'file', 'button', 'submit', 'reset', 'image', 'range', 'color', 'hidden',
+  ]);
+
+  function _isTextEditable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.localName === 'textarea') return true;
+    if (el.localName === 'input') {
+      return !NON_TEXT_INPUT_TYPES.has((el.getAttribute('type') || 'text').toLowerCase());
+    }
+    return false;
+  }
+
+  function _runClickDefaultAction(target, clickEv) {
+    if (!clickEv || clickEv.defaultPrevented || !target || target.nodeType !== 1 || target.disabled) return;
+    if (target.localName === 'input' && target.type === 'file') {
+      const paths = g.__keel.openFileDialog(target.multiple, false, '', target.accept || '');
+      if (Array.isArray(paths) && paths.length > 0) {
+        const fl = new FileList();
+        for (let i = 0; i < paths.length; i++) {
+          fl.push(new File(paths[i]));
+        }
+        target._files = fl;
+        if (target._id >= 0) {
+          g.__keel.setInputValue(target._id, 'C:\\fakepath\\' + fl[0].name);
+        }
+        target.dispatchEvent(new Event('input', { bubbles: true, cancelable: false, composed: true, isTrusted: true }));
+        target.dispatchEvent(new Event('change', { bubbles: true, cancelable: false, isTrusted: true }));
+      }
+    }
+  }
+
+  function _performClipboardAction(action, explicitTarget) {
+    const target = explicitTarget
+      || ((doc && doc.activeElement && doc.activeElement.isConnected) ? doc.activeElement : (doc ? doc.body : null));
+    if (!target) return;
+
+    if (action === 'selectAll') {
+      if (_isTextEditable(target)) {
+        target.select();
+      }
+      return;
+    }
+
+    if (action === 'copy') {
+      const dt = new DataTransfer();
+      const ev = new ClipboardEvent('copy', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clipboardData: dt,
+        isTrusted: true,
+      });
+      target.dispatchEvent(ev);
+      if (ev.defaultPrevented) {
+        if (dt._written) {
+          g.__keel.clipboardWriteText(dt.getData('text/plain'));
+        }
+        return;
+      }
+      if (_isTextEditable(target)) {
+        const val = target.value;
+        const s = target.selectionStart;
+        const e = target.selectionEnd;
+        if (e > s) {
+          g.__keel.clipboardWriteText(val.slice(s, e));
+        }
+      }
+      return;
+    }
+
+    if (action === 'cut') {
+      const dt = new DataTransfer();
+      const ev = new ClipboardEvent('cut', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clipboardData: dt,
+        isTrusted: true,
+      });
+      target.dispatchEvent(ev);
+      if (ev.defaultPrevented) {
+        if (dt._written) {
+          g.__keel.clipboardWriteText(dt.getData('text/plain'));
+        }
+        return;
+      }
+      if (_isTextEditable(target) && !target.disabled && !target.readOnly) {
+        const val = target.value;
+        const s = target.selectionStart;
+        const e = target.selectionEnd;
+        if (e > s) {
+          const selected = val.slice(s, e);
+          g.__keel.clipboardWriteText(selected);
+          const next = val.slice(0, s) + val.slice(e);
+          if (target._id >= 0) g.__keel.setInputValue(target._id, next);
+          target._selStart = s;
+          target._selEnd = s;
+          target._selDir = 'none';
+          target.dispatchEvent(new InputEvent('input', {
+            bubbles: true,
+            cancelable: false,
+            composed: true,
+            data: null,
+            inputType: 'deleteByCut',
+            isTrusted: true,
+          }));
+        }
+      }
+      return;
+    }
+
+    if (action === 'paste') {
+      const clipText = g.__keel.clipboardReadText();
+      const dt = new DataTransfer();
+      dt.setData('text/plain', clipText);
+      dt._written = false;
+      const ev = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clipboardData: dt,
+        isTrusted: true,
+      });
+      target.dispatchEvent(ev);
+      if (!ev.defaultPrevented && _isTextEditable(target) && !target.disabled && !target.readOnly) {
+        const val = target.value;
+        const s = target.selectionStart;
+        const e = target.selectionEnd;
+        const next = val.slice(0, s) + clipText + val.slice(e);
+        const caret = s + clipText.length;
+        if (target._id >= 0) g.__keel.setInputValue(target._id, next);
+        target._selStart = caret;
+        target._selEnd = caret;
+        target._selDir = 'none';
+        target.dispatchEvent(new InputEvent('input', {
+          bubbles: true,
+          cancelable: false,
+          composed: true,
+          data: clipText,
+          inputType: 'insertFromPaste',
+          isTrusted: true,
+        }));
+      }
+    }
+  }
+
   function findFocusableAncestor(node) {
     let cur = node;
     while (cur && cur.nodeType === 1) {
@@ -2793,6 +3491,8 @@
       } else if (doc.activeElement && doc.activeElement !== doc.body) {
         doc.activeElement.blur();
       }
+    } else if (type === 'click') {
+      _runClickDefaultAction(target, ev);
     }
     return !ev.defaultPrevented;
   };
@@ -2879,6 +3579,7 @@
         isTrusted: true,
       });
       target.dispatchEvent(clickEv);
+      _runClickDefaultAction(target, clickEv);
     }
   };
 
@@ -2900,6 +3601,25 @@
     target.dispatchEvent(ev);
 
     if (type === 'keydown' && !ev.defaultPrevented) {
+      if ((meta || ctrl) && !alt) {
+        const lowerKey = key.length === 1 ? key.toLowerCase() : '';
+        if (lowerKey === 'a') {
+          _performClipboardAction('selectAll', target);
+          return;
+        }
+        if (lowerKey === 'c') {
+          _performClipboardAction('copy', target);
+          return;
+        }
+        if (lowerKey === 'x') {
+          _performClipboardAction('cut', target);
+          return;
+        }
+        if (lowerKey === 'v') {
+          _performClipboardAction('paste', target);
+          return;
+        }
+      }
       if (key === 'Tab') {
         const nextId = g.__keel.nextTabTarget(Boolean(shift));
         if (nextId >= 0) {
@@ -2908,17 +3628,125 @@
         }
       } else if ((key === 'Enter' || key === ' ') && target.nodeType === 1 && (target.localName === 'button' || target.role === 'button')) {
         target.click();
-      } else if (target.nodeType === 1 && (target.localName === 'input' || target.localName === 'textarea') && !target.disabled && !target.readOnly && !ctrl && !meta && !alt) {
+      } else if (_isTextEditable(target) && !target.disabled && !target.readOnly && !ctrl && !meta && !alt) {
+        const val = target.value;
+        const s = target.selectionStart;
+        const e = target.selectionEnd;
         if (key === 'Backspace') {
-          if (target.value.length > 0) {
-            target.value = target.value.slice(0, -1);
+          if (e > s) {
+            const next = val.slice(0, s) + val.slice(e);
+            if (target._id >= 0) g.__keel.setInputValue(target._id, next);
+            target._selStart = s;
+            target._selEnd = s;
+            target._selDir = 'none';
+            target.dispatchEvent(new InputEvent('input', { bubbles: true, data: null, inputType: 'deleteContentBackward' }));
+          } else if (s > 0) {
+            const next = val.slice(0, s - 1) + val.slice(s);
+            if (target._id >= 0) g.__keel.setInputValue(target._id, next);
+            target._selStart = s - 1;
+            target._selEnd = s - 1;
+            target._selDir = 'none';
             target.dispatchEvent(new InputEvent('input', { bubbles: true, data: null, inputType: 'deleteContentBackward' }));
           }
+        } else if (key === 'Delete') {
+          if (e > s) {
+            const next = val.slice(0, s) + val.slice(e);
+            if (target._id >= 0) g.__keel.setInputValue(target._id, next);
+            target._selStart = s;
+            target._selEnd = s;
+            target._selDir = 'none';
+            target.dispatchEvent(new InputEvent('input', { bubbles: true, data: null, inputType: 'deleteContentForward' }));
+          } else if (s < val.length) {
+            const next = val.slice(0, s) + val.slice(s + 1);
+            if (target._id >= 0) g.__keel.setInputValue(target._id, next);
+            target._selStart = s;
+            target._selEnd = s;
+            target._selDir = 'none';
+            target.dispatchEvent(new InputEvent('input', { bubbles: true, data: null, inputType: 'deleteContentForward' }));
+          }
         } else if (key.length === 1) {
-          target.value = target.value + key;
+          const next = val.slice(0, s) + key + val.slice(e);
+          const caret = s + key.length;
+          if (target._id >= 0) g.__keel.setInputValue(target._id, next);
+          target._selStart = caret;
+          target._selEnd = caret;
+          target._selDir = 'none';
           target.dispatchEvent(new InputEvent('input', { bubbles: true, data: key, inputType: 'insertText' }));
         }
       }
+    }
+  };
+
+  g.__keelDispatchClipboardShortcut = (action) => {
+    _performClipboardAction(String(action ?? ''), null);
+  };
+
+  g.__keelSetColorScheme = (dark) => {
+    _colorScheme = dark ? 'dark' : 'light';
+    g.__keelColorScheme = _colorScheme;
+    _updateMediaQueries();
+  };
+
+  g.__keelDispatchFileDrag = (type, targetId, paths, x, y) => {
+    const target = wrapNode(targetId) || (doc ? doc.body : null);
+    if (!target) return;
+    const dt = new DataTransfer();
+    dt._hasFiles = true;
+    if (Array.isArray(paths)) {
+      for (let i = 0; i < paths.length; i++) {
+        dt.files.push(new File(paths[i]));
+      }
+    }
+    dt.dropEffect = type === 'drop' ? 'copy' : 'none';
+    dt.effectAllowed = 'copy';
+    const ev = new DragEvent(String(type), {
+      bubbles: true,
+      cancelable: type !== 'dragleave',
+      composed: true,
+      clientX: x,
+      clientY: y,
+      dataTransfer: dt,
+      isTrusted: true,
+    });
+    target.dispatchEvent(ev);
+  };
+
+  g.__keelDispatchMenuAction = (actionId) => {
+    const id = String(actionId ?? '');
+    const ev = new CustomEvent('keel:menu', {
+      bubbles: false,
+      cancelable: true,
+      detail: { id },
+      isTrusted: true,
+    });
+    g.dispatchEvent(ev);
+    if (!ev.defaultPrevented) {
+      if (id === 'edit.copy') _performClipboardAction('copy', null);
+      else if (id === 'edit.cut') _performClipboardAction('cut', null);
+      else if (id === 'edit.paste') _performClipboardAction('paste', null);
+      else if (id === 'edit.selectAll') _performClipboardAction('selectAll', null);
+    }
+  };
+
+  g.__keelDispatchWindowMessage = (sourceWindowId, payload) => {
+    const source = _windowProxies ? (_windowProxies.get(sourceWindowId) || null) : null;
+    const ev = new MessageEvent('message', {
+      bubbles: false,
+      cancelable: false,
+      data: payload,
+      origin: 'keel://localhost',
+      source,
+      isTrusted: true,
+    });
+    ev.sourceWindowId = sourceWindowId;
+    g.dispatchEvent(ev);
+  };
+
+  g.__keelNotifyWindowClosed = (windowId) => {
+    if (!_windowProxies) return;
+    const proxy = _windowProxies.get(windowId);
+    if (proxy) {
+      proxy.closed = true;
     }
   };
 
@@ -2981,6 +3809,9 @@
     _imeComposing = false;
     _imeTarget = null;
     if (!target) return;
+    target._selStart = null;
+    target._selEnd = null;
+    target._selDir = 'none';
     const s = String(text ?? '');
     if (wasComposing) {
       target.dispatchEvent(new CompositionEvent('compositionend', {
@@ -3038,6 +3869,7 @@
     g.outerWidth = width;
     g.outerHeight = height;
     g.devicePixelRatio = dpr;
+    _updateMediaQueries();
     g.dispatchEvent(new Event('resize'));
     _flushResizeObservers();
     _flushIntersectionObservers();
