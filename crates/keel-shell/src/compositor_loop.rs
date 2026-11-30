@@ -490,6 +490,7 @@ mod tests {
         let dl = Arc::new(DisplayList {
             quads: Vec::new(),
             glyphs: Vec::new(),
+            textured_quads: Vec::new(),
             gradients: Vec::new(),
             batches: Vec::new(),
             layers: vec![root, outer, inner],

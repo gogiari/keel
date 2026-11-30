@@ -1,9 +1,15 @@
 pub mod compositor;
 pub mod ime_overlay;
+pub mod surfaces;
 
 use bytemuck::{Pod, Zeroable};
 pub use compositor::{CompositorLayer, GpuLayer, MAX_COMPOSITOR_LAYERS, pack_gpu_layers};
 pub use ime_overlay::{ImeOverlayStyle, append_ime_overlay, build_ime_overlay_quads};
+pub use surfaces::{
+    DecodedImage, PositionedImage, SurfaceCache, TextureSource, compute_background_image_geometry,
+    compute_object_fit_geometry, extract_background_image_urls, global_svg_fontdb,
+    serialize_svg_subtree,
+};
 use keel_dom::{Dom, NodeId, NodeKind, Rect};
 use keel_layout::{TextContext, rgba_from_background};
 use parley::PositionedLayoutItem;
@@ -12,6 +18,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Arc;
 use style::color::ColorSpace;
 use style::values::computed::image::{Image as ComputedImage, LineDirection};
 use style::values::generics::image::{
@@ -40,6 +47,11 @@ pub const QUAD_KIND_SHADOW: u32 = 1;
 pub const QUAD_KIND_INSET_SHADOW: u32 = 2;
 /// Crisp SDF checkmark quad for native checked `<input type="checkbox">` (`quad_kind == 3`).
 pub const QUAD_KIND_CHECKMARK: u32 = 3;
+/// Flag bit in `TexturedQuadInstance::meta[1]` indicating premultiplied RGBA8 input pixels
+/// (e.g. `tiny_skia::Pixmap` from `resvg`).
+pub const TEXTURE_FLAG_PREMULTIPLIED: u32 = 1;
+/// Maximum number of GPU-uploaded bitmap textures retained in `GpuRenderer`'s LRU cache.
+const MAX_GPU_TEXTURE_CACHE: usize = 256;
 
 /// Packs a normalized RGBA color (`0.0..=1.0`) into a `u32` compatible with WGSL `unpack4x8unorm`.
 #[inline]
@@ -152,6 +164,31 @@ pub struct GlyphInstance {
     pub uv: [f32; 4],
     pub color: [f32; 4],
     pub layer_id: u32,
+}
+
+/// 96-byte instanced textured quad matching `struct TexturedQuadInstance` in `texture.wgsl`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
+pub struct TexturedQuadInstance {
+    /// Destination quad `[x, y, w, h]` in CSS px.
+    pub bounds: [f32; 4],
+    /// Texture UV sub-rectangle `[u0, v0, u1, v1]`.
+    pub uv: [f32; 4],
+    /// Element rounded-corner clip box `[x, y, w, h]` in CSS px.
+    pub clip_box: [f32; 4],
+    /// Corner radii `[tl, tr, br, bl]` in CSS px for rounded `<img>` / `<canvas>` SDF clipping.
+    pub radii: [f32; 4],
+    /// `[opacity, 0.0, 0.0, 0.0]`
+    pub params: [f32; 4],
+    /// `[layer_id, flags, 0, 0]` (`flags & TEXTURE_FLAG_PREMULTIPLIED` = premultiplied RGBA8).
+    pub meta: [u32; 4],
+}
+
+/// A textured quad paired with its CPU bitmap or external GPU texture source.
+#[derive(Clone, Debug)]
+pub struct TexturedQuad {
+    pub instance: TexturedQuadInstance,
+    pub source: TextureSource,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -349,11 +386,14 @@ pub struct DrawBatch {
     pub quad_end: u32,
     pub glyph_start: u32,
     pub glyph_end: u32,
+    pub textured_start: u32,
+    pub textured_end: u32,
 }
 
 pub struct DisplayList {
     pub quads: Vec<QuadInstance>,
     pub glyphs: Vec<GlyphInstance>,
+    pub textured_quads: Vec<TexturedQuad>,
     pub gradients: Vec<GpuGradient>,
     pub batches: Vec<DrawBatch>,
     pub layers: Vec<CompositorLayer>,
@@ -1163,10 +1203,57 @@ fn emit_element_box_quads(
     }
 }
 
+#[inline]
+fn flush_and_push_batch(
+    quads: &[QuadInstance],
+    glyphs: &[GlyphInstance],
+    textured_quads: &[TexturedQuad],
+    batches: &mut Vec<DrawBatch>,
+) {
+    let q = quads.len() as u32;
+    let g = glyphs.len() as u32;
+    let t = textured_quads.len() as u32;
+    if let Some(last) = batches.last_mut() {
+        last.quad_end = q;
+        last.glyph_end = g;
+        last.textured_end = t;
+    }
+    batches.push(DrawBatch {
+        quad_start: q,
+        quad_end: q,
+        glyph_start: g,
+        glyph_end: g,
+        textured_start: t,
+        textured_end: t,
+    });
+}
+
+#[inline]
+fn inset_radii(radii: [f32; 4], top: f32, right: f32, bottom: f32, left: f32) -> [f32; 4] {
+    [
+        (radii[0] - top.max(left)).max(0.0),
+        (radii[1] - top.max(right)).max(0.0),
+        (radii[2] - bottom.max(right)).max(0.0),
+        (radii[3] - bottom.max(left)).max(0.0),
+    ]
+}
+
+#[inline]
+fn hash_canvas_bitmap_key(node_id: NodeId, generation: u64, width: u32, height: u32) -> u64 {
+    let mut h = DefaultHasher::new();
+    0xCA11_BA5Eu64.hash(&mut h);
+    node_id.hash(&mut h);
+    generation.hash(&mut h);
+    width.hash(&mut h);
+    height.hash(&mut h);
+    h.finish()
+}
+
 /// CPU-only scene builder & glyph rasterizer that can run on the Engine thread independently
 /// of `wgpu::Device`/`Queue`/`Surface` on the Main/Compositor thread.
 pub struct SceneBuilder {
     atlas: GlyphAtlas,
+    surfaces: SurfaceCache,
 }
 
 impl Default for SceneBuilder {
@@ -1179,6 +1266,7 @@ impl SceneBuilder {
     pub fn new() -> Self {
         Self {
             atlas: GlyphAtlas::new(),
+            surfaces: SurfaceCache::new(),
         }
     }
 
@@ -1191,12 +1279,15 @@ impl SceneBuilder {
     pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> DisplayList {
         let mut quads = Vec::with_capacity(128);
         let mut glyphs = Vec::with_capacity(512);
+        let mut textured_quads = Vec::new();
         let mut gradients = Vec::new();
         let mut batches = vec![DrawBatch {
             quad_start: 0,
             quad_end: 0,
             glyph_start: 0,
             glyph_end: 0,
+            textured_start: 0,
+            textured_end: 0,
         }];
         let html_rect = dom
             .node(dom.html_id)
@@ -1235,6 +1326,7 @@ impl SceneBuilder {
             0,
             &mut quads,
             &mut glyphs,
+            &mut textured_quads,
             &mut gradients,
             &mut batches,
             &mut layers,
@@ -1243,11 +1335,17 @@ impl SceneBuilder {
         if let Some(last) = batches.last_mut() {
             last.quad_end = quads.len() as u32;
             last.glyph_end = glyphs.len() as u32;
+            last.textured_end = textured_quads.len() as u32;
         }
-        batches.retain(|b| b.quad_end > b.quad_start || b.glyph_end > b.glyph_start);
+        batches.retain(|b| {
+            b.quad_end > b.quad_start
+                || b.glyph_end > b.glyph_start
+                || b.textured_end > b.textured_start
+        });
         let mut scene = DisplayList {
             quads,
             glyphs,
+            textured_quads,
             gradients,
             batches,
             layers,
@@ -1260,6 +1358,271 @@ impl SceneBuilder {
         }
 
         scene
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_background_image_urls(
+        &mut self,
+        r: Rect,
+        cv: &style::properties::ComputedValues,
+        dpr: f32,
+        opacity: f32,
+        layer_id: u32,
+        quads: &[QuadInstance],
+        glyphs: &[GlyphInstance],
+        textured_quads: &mut Vec<TexturedQuad>,
+        batches: &mut Vec<DrawBatch>,
+    ) {
+        if cv.get_background().background_image.0.is_empty() {
+            return;
+        }
+        let urls = extract_background_image_urls(cv);
+        if urls.is_empty() {
+            return;
+        }
+        let border = cv.get_border();
+        let bw = extract_border_widths(border);
+        let pad_box = Rect {
+            x: r.x + bw[3],
+            y: r.y + bw[0],
+            width: (r.width - bw[3] - bw[1]).max(0.0),
+            height: (r.height - bw[0] - bw[2]).max(0.0),
+        };
+        if pad_box.width <= 0.0 || pad_box.height <= 0.0 {
+            return;
+        }
+        let outer_radii = extract_border_radii(border, r);
+        let pad_radii = inset_radii(outer_radii, bw[0], bw[1], bw[2], bw[3]);
+
+        for (layer_idx, url) in urls {
+            let Some((nat_w, nat_h)) =
+                self.surfaces
+                    .image_natural_size(&url, pad_box.width, pad_box.height)
+            else {
+                continue;
+            };
+            let Some(pos) =
+                compute_background_image_geometry(cv, layer_idx, pad_box, nat_w, nat_h)
+            else {
+                continue;
+            };
+            let target_px_w = (pos.draw_width * dpr).round().max(1.0) as u32;
+            let target_px_h = (pos.draw_height * dpr).round().max(1.0) as u32;
+            let Some(decoded) = self.surfaces.decode_image_src(&url, target_px_w, target_px_h)
+            else {
+                continue;
+            };
+            if let Some(last) = batches.last()
+                && glyphs.len() as u32 > last.glyph_start
+            {
+                flush_and_push_batch(quads, glyphs, textured_quads, batches);
+            }
+            let flags = if decoded.premultiplied {
+                TEXTURE_FLAG_PREMULTIPLIED
+            } else {
+                0
+            };
+            textured_quads.push(TexturedQuad {
+                instance: TexturedQuadInstance {
+                    bounds: [pos.dest.x, pos.dest.y, pos.dest.width, pos.dest.height],
+                    uv: pos.uv,
+                    clip_box: [pad_box.x, pad_box.y, pad_box.width, pad_box.height],
+                    radii: pad_radii,
+                    params: [opacity, 0.0, 0.0, 0.0],
+                    meta: [layer_id, flags, 0, 0],
+                },
+                source: TextureSource::Bitmap {
+                    key: decoded.key,
+                    width: decoded.width,
+                    height: decoded.height,
+                    rgba: decoded.rgba,
+                },
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_replaced_element_surface(
+        &mut self,
+        dom: &Dom,
+        id: NodeId,
+        el: &keel_dom::ElementNode,
+        node: &keel_dom::Node,
+        r: Rect,
+        cv: Option<&style::properties::ComputedValues>,
+        dpr: f32,
+        opacity: f32,
+        layer_id: u32,
+        quads: &[QuadInstance],
+        glyphs: &[GlyphInstance],
+        textured_quads: &mut Vec<TexturedQuad>,
+        batches: &mut Vec<DrawBatch>,
+    ) {
+        let pad = node.final_layout.padding;
+        let bdr = node.final_layout.border;
+        let content_rect = Rect {
+            x: r.x + bdr.left + pad.left,
+            y: r.y + bdr.top + pad.top,
+            width: (r.width - bdr.left - bdr.right - pad.left - pad.right).max(0.0),
+            height: (r.height - bdr.top - bdr.bottom - pad.top - pad.bottom).max(0.0),
+        };
+        if content_rect.width <= 0.0 || content_rect.height <= 0.0 {
+            return;
+        }
+        let content_radii = cv
+            .map(|c| {
+                let outer = extract_border_radii(c.get_border(), r);
+                inset_radii(
+                    outer,
+                    bdr.top + pad.top,
+                    bdr.right + pad.right,
+                    bdr.bottom + pad.bottom,
+                    bdr.left + pad.left,
+                )
+            })
+            .unwrap_or([0.0; 4]);
+
+        let push_textured = |dest: Rect,
+                             uv: [f32; 4],
+                             flags: u32,
+                             source: TextureSource,
+                             textured_quads: &mut Vec<TexturedQuad>,
+                             batches: &mut Vec<DrawBatch>| {
+            if let Some(last) = batches.last()
+                && glyphs.len() as u32 > last.glyph_start
+            {
+                flush_and_push_batch(quads, glyphs, textured_quads, batches);
+            }
+            textured_quads.push(TexturedQuad {
+                instance: TexturedQuadInstance {
+                    bounds: [dest.x, dest.y, dest.width, dest.height],
+                    uv,
+                    clip_box: [
+                        content_rect.x,
+                        content_rect.y,
+                        content_rect.width,
+                        content_rect.height,
+                    ],
+                    radii: content_radii,
+                    params: [opacity, 0.0, 0.0, 0.0],
+                    meta: [layer_id, flags, 0, 0],
+                },
+                source,
+            });
+        };
+
+        match el.raw_tag.as_str() {
+            "img" => {
+                let Some(src) = el.get_attr("src") else {
+                    return;
+                };
+                let Some((nat_w, nat_h)) = self.surfaces.image_natural_size(
+                    src,
+                    content_rect.width,
+                    content_rect.height,
+                ) else {
+                    return;
+                };
+                let (object_fit, object_pos) = cv
+                    .map(|c| {
+                        let p = c.get_position();
+                        (p.object_fit, p.object_position.clone())
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            style::values::specified::position::ObjectFit::Fill,
+                            style::values::computed::Position::center(),
+                        )
+                    });
+                let Some(pos) = compute_object_fit_geometry(
+                    content_rect,
+                    nat_w,
+                    nat_h,
+                    object_fit,
+                    &object_pos,
+                ) else {
+                    return;
+                };
+                let target_px_w = (pos.draw_width * dpr).round().max(1.0) as u32;
+                let target_px_h = (pos.draw_height * dpr).round().max(1.0) as u32;
+                let Some(decoded) = self.surfaces.decode_image_src(src, target_px_w, target_px_h)
+                else {
+                    return;
+                };
+                let flags = if decoded.premultiplied {
+                    TEXTURE_FLAG_PREMULTIPLIED
+                } else {
+                    0
+                };
+                push_textured(
+                    pos.dest,
+                    pos.uv,
+                    flags,
+                    TextureSource::Bitmap {
+                        key: decoded.key,
+                        width: decoded.width,
+                        height: decoded.height,
+                        rgba: decoded.rgba,
+                    },
+                    textured_quads,
+                    batches,
+                );
+            }
+            "svg" => {
+                let Some(decoded) = self.surfaces.rasterize_svg_element(
+                    dom,
+                    id,
+                    content_rect.width,
+                    content_rect.height,
+                    dpr,
+                ) else {
+                    return;
+                };
+                push_textured(
+                    content_rect,
+                    [0.0, 0.0, 1.0, 1.0],
+                    TEXTURE_FLAG_PREMULTIPLIED,
+                    TextureSource::Bitmap {
+                        key: decoded.key,
+                        width: decoded.width,
+                        height: decoded.height,
+                        rgba: decoded.rgba,
+                    },
+                    textured_quads,
+                    batches,
+                );
+            }
+            "canvas" => {
+                if let Some(handle) = dom.surfaces.get_external_texture(id) {
+                    push_textured(
+                        content_rect,
+                        [0.0, 0.0, 1.0, 1.0],
+                        0,
+                        TextureSource::External(handle),
+                        textured_quads,
+                        batches,
+                    );
+                } else if let Some(bmp) = dom.surfaces.get_canvas_bitmap(id)
+                    && bmp.is_valid()
+                {
+                    let key = hash_canvas_bitmap_key(id, bmp.generation, bmp.width, bmp.height);
+                    push_textured(
+                        content_rect,
+                        [0.0, 0.0, 1.0, 1.0],
+                        0,
+                        TextureSource::Bitmap {
+                            key,
+                            width: bmp.width,
+                            height: bmp.height,
+                            rgba: Arc::clone(&bmp.rgba),
+                        },
+                        textured_quads,
+                        batches,
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1334,6 +1697,7 @@ impl SceneBuilder {
         layer_id: u32,
         quads: &mut Vec<QuadInstance>,
         glyphs: &mut Vec<GlyphInstance>,
+        textured_quads: &mut Vec<TexturedQuad>,
         gradients: &mut Vec<GpuGradient>,
         batches: &mut Vec<DrawBatch>,
         layers: &mut Vec<CompositorLayer>,
@@ -1357,6 +1721,7 @@ impl SceneBuilder {
                 layer_id,
                 quads,
                 glyphs,
+                textured_quads,
                 gradients,
                 batches,
                 layers,
@@ -1382,6 +1747,7 @@ impl SceneBuilder {
                 layer_id,
                 quads,
                 glyphs,
+                textured_quads,
                 gradients,
                 batches,
                 layers,
@@ -1402,7 +1768,9 @@ impl SceneBuilder {
         parent_layer_id: u32,
         quads: &mut Vec<QuadInstance>,
         glyphs: &mut Vec<GlyphInstance>,
+        textured_quads: &mut Vec<TexturedQuad>,
         gradients: &mut Vec<GpuGradient>,
+        batches: &mut Vec<DrawBatch>,
         layers: &mut Vec<CompositorLayer>,
     ) {
         if text.pseudo_elements.is_empty() {
@@ -1444,7 +1812,23 @@ impl SceneBuilder {
         };
 
         if pl.rect.width > 0.0 && pl.rect.height > 0.0 {
+            if let Some(last) = batches.last()
+                && textured_quads.len() as u32 > last.textured_start
+            {
+                flush_and_push_batch(quads, glyphs, textured_quads, batches);
+            }
             emit_element_box_quads(pl.rect, &pcv, p_opacity, p_layer_id, quads, gradients);
+            self.emit_background_image_urls(
+                pl.rect,
+                &pcv,
+                dpr,
+                p_opacity,
+                p_layer_id,
+                quads,
+                glyphs,
+                textured_quads,
+                batches,
+            );
         }
         if let Some(ref layout) = pl.layout {
             self.emit_text_layout(
@@ -1471,6 +1855,7 @@ impl SceneBuilder {
         parent_layer_id: u32,
         quads: &mut Vec<QuadInstance>,
         glyphs: &mut Vec<GlyphInstance>,
+        textured_quads: &mut Vec<TexturedQuad>,
         gradients: &mut Vec<GpuGradient>,
         batches: &mut Vec<DrawBatch>,
         layers: &mut Vec<CompositorLayer>,
@@ -1528,25 +1913,29 @@ impl SceneBuilder {
                 };
 
                 // Start a fresh draw batch when entering a positioned overlay / stacking layer
-                // if the current batch already has glyphs (so overlay quads cover underlying text).
+                // if the current batch already has glyphs or textured quads (so overlay quads cover
+                // underlying text and images).
                 let is_overlay_layer = dom.stacking_order_key(id).0 >= 2;
                 if is_overlay_layer {
-                    if let Some(last) = batches.last_mut() {
-                        if glyphs.len() as u32 > last.glyph_start {
-                            last.quad_end = quads.len() as u32;
-                            last.glyph_end = glyphs.len() as u32;
-                            batches.push(DrawBatch {
-                                quad_start: quads.len() as u32,
-                                quad_end: quads.len() as u32,
-                                glyph_start: glyphs.len() as u32,
-                                glyph_end: glyphs.len() as u32,
-                            });
-                        }
+                    if let Some(last) = batches.last()
+                        && (glyphs.len() as u32 > last.glyph_start
+                            || textured_quads.len() as u32 > last.textured_start)
+                    {
+                        flush_and_push_batch(quads, glyphs, textured_quads, batches);
                     }
                 }
 
                 if self_visible && r.width > 0.0 && r.height > 0.0 {
                     if let Some(ref cv) = cv {
+                        // If the current batch already emitted a textured quad, split before emitting
+                        // a subsequent element's box quads so later elements stack above earlier images/SVGs.
+                        let has_prev_textured = batches
+                            .last()
+                            .is_some_and(|last| textured_quads.len() as u32 > last.textured_start);
+                        let quad_before = quads.len();
+                        if has_prev_textured {
+                            flush_and_push_batch(quads, glyphs, textured_quads, batches);
+                        }
                         if !emit_native_checkbox_or_radio(el, r, cv, opacity, active_layer_id, quads)
                         {
                             emit_element_box_quads(
@@ -1558,7 +1947,38 @@ impl SceneBuilder {
                                 gradients,
                             );
                         }
+                        let _ = quad_before;
+                        self.emit_background_image_urls(
+                            r,
+                            cv,
+                            dpr,
+                            opacity,
+                            active_layer_id,
+                            quads,
+                            glyphs,
+                            textured_quads,
+                            batches,
+                        );
                     }
+                }
+
+                let is_replaced = matches!(el.raw_tag.as_str(), "img" | "svg" | "canvas");
+                if is_replaced && self_visible && r.width > 0.0 && r.height > 0.0 {
+                    self.emit_replaced_element_surface(
+                        dom,
+                        id,
+                        el,
+                        node,
+                        r,
+                        cv.as_deref(),
+                        dpr,
+                        opacity,
+                        active_layer_id,
+                        quads,
+                        glyphs,
+                        textured_quads,
+                        batches,
+                    );
                 }
 
                 // Paint `<ul>`/`<ol>` `<li>` list marker outside/beside the list item box.
@@ -1636,76 +2056,84 @@ impl SceneBuilder {
                     child_layer_id,
                     quads,
                     glyphs,
+                    textured_quads,
                     gradients,
+                    batches,
                     layers,
                 );
 
-                if let Some(layout) = text.layouts.get(&id) {
-                    if self_visible {
-                        // Paint inline element children's boxes (e.g. <span>, <code>, <mark>
-                        // backgrounds/borders/shadows) BEFORE the ranged text glyphs.
-                        let sorted = dom.paint_sorted_children(id);
-                        for &c in &sorted {
-                            self.walk_paint_inline_boxes(
-                                dom,
-                                text,
-                                id,
-                                c,
+                // Atomic replaced elements (`<img>`, `<svg>`, `<canvas>`) own their entire visual
+                // subtree (e.g. `<svg><text>` is rendered by `resvg`, never as raw HTML text runs).
+                if !is_replaced {
+                    if let Some(layout) = text.layouts.get(&id) {
+                        if self_visible {
+                            // Paint inline element children's boxes (e.g. <span>, <code>, <mark>
+                            // backgrounds/borders/shadows) BEFORE the ranged text glyphs.
+                            let sorted = dom.paint_sorted_children(id);
+                            for &c in &sorted {
+                                self.walk_paint_inline_boxes(
+                                    dom,
+                                    text,
+                                    id,
+                                    c,
+                                    opacity,
+                                    child_layer_id,
+                                    quads,
+                                    gradients,
+                                );
+                            }
+                            let pad = node.final_layout.padding;
+                            let bdr = node.final_layout.border;
+                            let origin_x = r.x + pad.left + bdr.left - node.scroll_offset[0];
+                            let origin_y = r.y + pad.top + bdr.top - node.scroll_offset[1];
+                            self.emit_text_layout(
+                                layout,
+                                origin_x,
+                                origin_y,
+                                dpr,
                                 opacity,
                                 child_layer_id,
                                 quads,
-                                gradients,
+                                glyphs,
                             );
+                            // Paint atomic inline descendants (`inline-block`, `<input>`, `<button>`, `<img>`, `<svg>`, `<canvas>`) in full.
+                            for &c in &sorted {
+                                self.walk_paint_ifc_atomics(
+                                    dom,
+                                    text,
+                                    id,
+                                    c,
+                                    dpr,
+                                    opacity,
+                                    child_layer_id,
+                                    quads,
+                                    glyphs,
+                                    textured_quads,
+                                    gradients,
+                                    batches,
+                                    layers,
+                                    node_layers,
+                                );
+                            }
                         }
-                        let pad = node.final_layout.padding;
-                        let bdr = node.final_layout.border;
-                        let origin_x = r.x + pad.left + bdr.left - node.scroll_offset[0];
-                        let origin_y = r.y + pad.top + bdr.top - node.scroll_offset[1];
-                        self.emit_text_layout(
-                            layout,
-                            origin_x,
-                            origin_y,
-                            dpr,
-                            opacity,
-                            child_layer_id,
-                            quads,
-                            glyphs,
-                        );
-                        // Paint atomic inline descendants (`inline-block`, `<input>`, `<button>`) in full.
-                        for &c in &sorted {
-                            self.walk_paint_ifc_atomics(
+                    } else {
+                        for c in dom.paint_sorted_children(id) {
+                            self.walk_paint(
                                 dom,
                                 text,
-                                id,
                                 c,
                                 dpr,
                                 opacity,
                                 child_layer_id,
                                 quads,
                                 glyphs,
+                                textured_quads,
                                 gradients,
                                 batches,
                                 layers,
                                 node_layers,
                             );
                         }
-                    }
-                } else {
-                    for c in dom.paint_sorted_children(id) {
-                        self.walk_paint(
-                            dom,
-                            text,
-                            c,
-                            dpr,
-                            opacity,
-                            child_layer_id,
-                            quads,
-                            glyphs,
-                            gradients,
-                            batches,
-                            layers,
-                            node_layers,
-                        );
                     }
                 }
 
@@ -1720,7 +2148,9 @@ impl SceneBuilder {
                     child_layer_id,
                     quads,
                     glyphs,
+                    textured_quads,
                     gradients,
+                    batches,
                     layers,
                 );
             }
@@ -1751,6 +2181,7 @@ impl SceneBuilder {
                         parent_layer_id,
                         quads,
                         glyphs,
+                        textured_quads,
                         gradients,
                         batches,
                         layers,
@@ -1915,10 +2346,24 @@ impl SceneBuilder {
     }
 }
 
+struct GpuCachedTexture {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    last_used: u64,
+}
+
+struct ExternalTextureEntry {
+    view: wgpu::TextureView,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
 pub struct GpuRenderer {
     format: wgpu::TextureFormat,
     quad_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
+    texture_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     layer_buf: wgpu::Buffer,
     gradient_buf: wgpu::Buffer,
@@ -1927,6 +2372,12 @@ pub struct GpuRenderer {
     quad_bgl: wgpu::BindGroupLayout,
     quad_bind_group: wgpu::BindGroup,
     glyph_bind_group: wgpu::BindGroup,
+    texture_common_bg: wgpu::BindGroup,
+    texture_sample_bgl: wgpu::BindGroupLayout,
+    texture_sampler: wgpu::Sampler,
+    gpu_textures: HashMap<u64, GpuCachedTexture>,
+    gpu_texture_tick: u64,
+    external_textures: HashMap<u64, ExternalTextureEntry>,
     atlas_tex: wgpu::Texture,
     scene_builder: SceneBuilder,
 }
@@ -2208,10 +2659,134 @@ impl GpuRenderer {
             cache: None,
         });
 
+        // Textured quad pipeline (`<img>`, `<svg>`, `<canvas>`, CSS `background-image: url(...)`)
+        let texture_common_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("keel-texture-common-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let texture_common_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("keel-texture-common-bg"),
+            layout: &texture_common_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: layer_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let texture_sample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("keel-texture-sample-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let texture_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("keel-texture-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let texture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("keel-texture-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("texture.wgsl").into()),
+        });
+
+        let texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("keel-texture-pl"),
+            bind_group_layouts: &[Some(&texture_common_bgl), Some(&texture_sample_bgl)],
+            immediate_size: 0,
+        });
+
+        let texture_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("keel-texture-pipeline"),
+            layout: Some(&texture_layout),
+            vertex: wgpu::VertexState {
+                module: &texture_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TexturedQuadInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4,
+                        1 => Float32x4,
+                        2 => Float32x4,
+                        3 => Float32x4,
+                        4 => Float32x4,
+                        5 => Uint32x4,
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &texture_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             format,
             quad_pipeline,
             glyph_pipeline,
+            texture_pipeline,
             uniform_buf,
             layer_buf,
             gradient_buf,
@@ -2220,8 +2795,148 @@ impl GpuRenderer {
             quad_bgl,
             quad_bind_group,
             glyph_bind_group,
+            texture_common_bg,
+            texture_sample_bgl,
+            texture_sampler,
+            gpu_textures: HashMap::new(),
+            gpu_texture_tick: 0,
+            external_textures: HashMap::new(),
             atlas_tex,
             scene_builder: SceneBuilder::new(),
+        }
+    }
+
+    /// Registers an external GPU `wgpu::TextureView` under `id` for zero-copy GPU-to-GPU
+    /// compositing (e.g. WebGPU `GPUCanvasContext` / `three.js` canvases).
+    pub fn register_external_texture(&mut self, id: u64, view: wgpu::TextureView) {
+        self.external_textures.insert(
+            id,
+            ExternalTextureEntry {
+                view,
+                bind_group: None,
+            },
+        );
+    }
+
+    /// Unregisters an external GPU texture handle previously registered via
+    /// `register_external_texture`.
+    pub fn unregister_external_texture(&mut self, id: u64) -> bool {
+        self.external_textures.remove(&id).is_some()
+    }
+
+    /// Returns the number of currently cached uploaded GPU bitmap textures.
+    pub fn cached_texture_count(&self) -> usize {
+        self.gpu_textures.len()
+    }
+
+    fn ensure_cached_gpu_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+            return;
+        }
+        self.gpu_texture_tick = self.gpu_texture_tick.wrapping_add(1);
+        let tick = self.gpu_texture_tick;
+        if let Some(entry) = self.gpu_textures.get_mut(&key) {
+            if entry.width == width && entry.height == height {
+                entry.last_used = tick;
+                return;
+            }
+        }
+
+        if self.gpu_textures.len() >= MAX_GPU_TEXTURE_CACHE && !self.gpu_textures.contains_key(&key)
+        {
+            if let Some((&oldest_key, _)) =
+                self.gpu_textures.iter().min_by_key(|(_, e)| e.last_used)
+            {
+                self.gpu_textures.remove(&oldest_key);
+            }
+        }
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("keel-surface-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba[..(width as usize * height as usize * 4)],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("keel-surface-bg"),
+            layout: &self.texture_sample_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.texture_sampler),
+                },
+            ],
+        });
+        self.gpu_textures.insert(
+            key,
+            GpuCachedTexture {
+                _texture: texture,
+                bind_group,
+                width,
+                height,
+                last_used: tick,
+            },
+        );
+    }
+
+    fn ensure_external_texture_bind_group(&mut self, device: &wgpu::Device, id: u64) {
+        if let Some(entry) = self.external_textures.get_mut(&id)
+            && entry.bind_group.is_none()
+        {
+            entry.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("keel-external-tex-bg"),
+                layout: &self.texture_sample_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&entry.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.texture_sampler),
+                    },
+                ],
+            }));
         }
     }
 
@@ -2345,6 +3060,33 @@ impl GpuRenderer {
             None
         };
 
+        let textured_buf = if !scene.textured_quads.is_empty() {
+            let mut instances = Vec::with_capacity(scene.textured_quads.len());
+            for tq in &scene.textured_quads {
+                instances.push(tq.instance);
+                match &tq.source {
+                    TextureSource::Bitmap {
+                        key,
+                        width,
+                        height,
+                        rgba,
+                    } => {
+                        self.ensure_cached_gpu_texture(device, queue, *key, *width, *height, rgba);
+                    }
+                    TextureSource::External(id) => {
+                        self.ensure_external_texture_bind_group(device, *id);
+                    }
+                }
+            }
+            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("keel-textured-instances"),
+                contents: bytemuck::cast_slice(&instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            }))
+        } else {
+            None
+        };
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("keel-frame-encoder"),
         });
@@ -2371,6 +3113,12 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
 
+            #[derive(PartialEq, Eq, Clone, Copy)]
+            enum TexKey {
+                Bitmap(u64),
+                External(u64),
+            }
+
             for batch in &scene.batches {
                 if batch.quad_end > batch.quad_start {
                     if let Some(ref qb) = quad_buf {
@@ -2378,6 +3126,45 @@ impl GpuRenderer {
                         pass.set_bind_group(0, &self.quad_bind_group, &[]);
                         pass.set_vertex_buffer(0, qb.slice(..));
                         pass.draw(0..6, batch.quad_start..batch.quad_end);
+                    }
+                }
+                if batch.textured_end > batch.textured_start {
+                    if let Some(ref tb) = textured_buf {
+                        pass.set_pipeline(&self.texture_pipeline);
+                        pass.set_bind_group(0, &self.texture_common_bg, &[]);
+                        pass.set_vertex_buffer(0, tb.slice(..));
+                        let mut i = batch.textured_start;
+                        while i < batch.textured_end {
+                            let cur_key = match &scene.textured_quads[i as usize].source {
+                                TextureSource::Bitmap { key, .. } => TexKey::Bitmap(*key),
+                                TextureSource::External(id) => TexKey::External(*id),
+                            };
+                            let mut run_end = i + 1;
+                            while run_end < batch.textured_end {
+                                let next_key = match &scene.textured_quads[run_end as usize].source
+                                {
+                                    TextureSource::Bitmap { key, .. } => TexKey::Bitmap(*key),
+                                    TextureSource::External(id) => TexKey::External(*id),
+                                };
+                                if next_key == cur_key {
+                                    run_end += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let bg = match cur_key {
+                                TexKey::Bitmap(k) => self.gpu_textures.get(&k).map(|e| &e.bind_group),
+                                TexKey::External(id) => self
+                                    .external_textures
+                                    .get(&id)
+                                    .and_then(|e| e.bind_group.as_ref()),
+                            };
+                            if let Some(bg) = bg {
+                                pass.set_bind_group(1, bg, &[]);
+                                pass.draw(0..6, i..run_end);
+                            }
+                            i = run_end;
+                        }
                     }
                 }
                 if batch.glyph_end > batch.glyph_start {
@@ -2599,12 +3386,15 @@ mod tests {
                 1,
             )],
             glyphs: Vec::new(),
+            textured_quads: Vec::new(),
             gradients: Vec::new(),
             batches: vec![DrawBatch {
                 quad_start: 0,
                 quad_end: 1,
                 glyph_start: 0,
                 glyph_end: 0,
+                textured_start: 0,
+                textured_end: 0,
             }],
             layers: vec![root_layer, clip_layer],
             clear_color: [1.0, 1.0, 1.0, 1.0],
@@ -3362,5 +4152,453 @@ mod tests {
         assert!(rad_dot[0] > 240 && rad_dot[1] > 240 && rad_dot[2] > 240, "checked radio center must be white dot, got {rad_dot:?}");
         let rad_ring = pixel_at(&rgba, w, 83, 240);
         assert!(rad_ring[2] > 200 && rad_ring[0] < 60, "checked radio ring must be blue, got {rad_ring:?}");
+    }
+
+    fn make_two_tone_png_data_uri(width: u32, height: u32, left: [u8; 4], right: [u8; 4]) -> String {
+        use base64::Engine as _;
+        let mut img = image::RgbaImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let c = if x < width / 2 { left } else { right };
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        format!("data:image/png;base64,{b64}")
+    }
+
+    #[test]
+    fn gpu_img_object_fit_cover_contain_and_rounded_avatar_clip() {
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+
+        // 100x50 PNG: left half red, right half blue.
+        let png_uri = make_two_tone_png_data_uri(100, 50, [255, 0, 0, 255], [0, 0, 255, 255]);
+        let css = r#"
+            body { margin: 0; background: #ffffff; }
+            .cover-avatar {
+                position: absolute;
+                left: 10px; top: 10px;
+                width: 60px; height: 60px;
+                object-fit: cover;
+                border-radius: 50%;
+            }
+            .contain-box {
+                position: absolute;
+                left: 90px; top: 10px;
+                width: 60px; height: 60px;
+                object-fit: contain;
+            }
+            .natural-img {
+                position: absolute;
+                left: 10px; top: 90px;
+            }
+            .overlay-badge {
+                position: absolute;
+                left: 25px; top: 25px;
+                width: 30px; height: 30px;
+                background: #16a34a;
+                z-index: 10;
+            }
+        "#;
+
+        let mut img_nat_id = 0;
+        let (dom, text) = style_and_layout(css, |dom| {
+            let cover = dom.create_element("img");
+            dom.set_attribute(cover, "class", "cover-avatar");
+            dom.set_attribute(cover, "src", &png_uri);
+            dom.append_child(dom.body_id, cover);
+
+            let contain = dom.create_element("img");
+            dom.set_attribute(contain, "class", "contain-box");
+            dom.set_attribute(contain, "src", &png_uri);
+            dom.append_child(dom.body_id, contain);
+
+            let nat = dom.create_element("img");
+            dom.set_attribute(nat, "class", "natural-img");
+            dom.set_attribute(nat, "src", &png_uri);
+            dom.append_child(dom.body_id, nat);
+            img_nat_id = nat;
+
+            // Z-index overlay on top of the cover avatar center
+            let badge = dom.create_element("div");
+            dom.set_attribute(badge, "class", "overlay-badge");
+            dom.append_child(dom.body_id, badge);
+        });
+
+        // Verify natural intrinsic sizing from PNG header
+        assert_eq!(dom.node(img_nat_id).unwrap().abs_rect.width, 100.0);
+        assert_eq!(dom.node(img_nat_id).unwrap().abs_rect.height, 50.0);
+
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let scene = renderer.build_scene(&dom, &text, 1.0);
+        assert_eq!(scene.textured_quads.len(), 3);
+
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 200, 160, 1.0)
+            .expect("render img scene");
+
+        // All 3 <img> elements share the exact same data URI -> uploaded ONCE to GPU cache!
+        assert_eq!(renderer.cached_texture_count(), 1);
+        // Re-rendering the same scene reuses the GPU texture without growing cache.
+        let _ = renderer
+            .capture_rgba(&device, &queue, &scene, 200, 160, 1.0)
+            .expect("re-render img scene");
+        assert_eq!(renderer.cached_texture_count(), 1);
+
+        // 1. Rounded avatar (10..70, 10..70):
+        // Corner (12, 12) is outside the 30px circle -> MUST be clipped to white!
+        let corner = pixel_at(&rgba, w, 12, 12);
+        assert!(
+            corner[0] > 245 && corner[1] > 245 && corner[2] > 245,
+            "rounded avatar corner must be clipped to white, got {corner:?}"
+        );
+        // Inside left circle (20, 40) -> red from cover-cropped left half!
+        let left_px = pixel_at(&rgba, w, 20, 40);
+        assert!(
+            left_px[0] > 230 && left_px[1] < 20 && left_px[2] < 20,
+            "expected red on left of cover avatar, got {left_px:?}"
+        );
+        // Inside right circle (60, 40) -> blue from cover-cropped right half!
+        let right_px = pixel_at(&rgba, w, 60, 40);
+        assert!(
+            right_px[2] > 230 && right_px[0] < 20 && right_px[1] < 20,
+            "expected blue on right of cover avatar, got {right_px:?}"
+        );
+        // Overlay badge at (40, 40) (z-index: 10) MUST stack ABOVE the image -> green!
+        let overlay_px = pixel_at(&rgba, w, 40, 40);
+        assert!(
+            overlay_px[1] > 140 && overlay_px[0] < 40,
+            "z-index overlay div must paint above <img>, got {overlay_px:?}"
+        );
+
+        // 2. object-fit: contain (90..150, 10..70) for 100x50 image -> 60x30 strip at y=25..55!
+        // Top letterbox (120, 15) MUST stay white!
+        let letterbox_top = pixel_at(&rgba, w, 120, 15);
+        assert!(
+            letterbox_top[0] > 245 && letterbox_top[1] > 245 && letterbox_top[2] > 245,
+            "contain top letterbox must stay white, got {letterbox_top:?}"
+        );
+        // Middle-left (105, 40) -> red; middle-right (135, 40) -> blue!
+        let contain_l = pixel_at(&rgba, w, 105, 40);
+        assert!(
+            contain_l[0] > 230 && contain_l[2] < 20,
+            "expected red in left half of contain image, got {contain_l:?}"
+        );
+        let contain_r = pixel_at(&rgba, w, 135, 40);
+        assert!(
+            contain_r[2] > 230 && contain_r[0] < 20,
+            "expected blue in right half of contain image, got {contain_r:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_inline_svg_lucide_current_color_and_recharts_text_no_html_leak() {
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+
+        let css = r#"
+            body { margin: 0; background: #ffffff; }
+            .icon {
+                position: absolute;
+                left: 10px; top: 10px;
+                color: #2563eb;
+            }
+            .chart {
+                position: absolute;
+                left: 10px; top: 50px;
+            }
+        "#;
+
+        let (dom, text) = style_and_layout(css, |dom| {
+            // Lucide-style 24x24 icon using `stroke="currentColor"` and camelCase attrs
+            let icon = dom.create_element_ns("svg", true);
+            dom.set_attribute(icon, "class", "icon");
+            dom.set_attribute(icon, "width", "24");
+            dom.set_attribute(icon, "height", "24");
+            dom.set_attribute(icon, "viewBox", "0 0 24 24");
+            dom.set_attribute(icon, "fill", "none");
+            let path = dom.create_element_ns("path", true);
+            dom.set_attribute(path, "d", "M 2 12 L 22 12");
+            dom.set_attribute(path, "stroke", "currentColor");
+            dom.set_attribute(path, "strokeWidth", "6");
+            dom.set_attribute(path, "strokeLinecap", "round");
+            dom.append_child(icon, path);
+            dom.append_child(dom.body_id, icon);
+
+            // Recharts-style chart with colored <rect> bar AND <text> axis label
+            let chart = dom.create_element_ns("svg", true);
+            dom.set_attribute(chart, "class", "chart");
+            dom.set_attribute(chart, "width", "200");
+            dom.set_attribute(chart, "height", "80");
+            dom.set_attribute(chart, "viewBox", "0 0 200 80");
+
+            let bar = dom.create_element_ns("rect", true);
+            dom.set_attribute(bar, "x", "10");
+            dom.set_attribute(bar, "y", "10");
+            dom.set_attribute(bar, "width", "40");
+            dom.set_attribute(bar, "height", "50");
+            dom.set_attribute(bar, "fill", "#16a34a");
+            dom.append_child(chart, bar);
+
+            let label = dom.create_element_ns("text", true);
+            dom.set_attribute(label, "x", "70");
+            dom.set_attribute(label, "y", "48");
+            dom.set_attribute(label, "fontSize", "28");
+            dom.set_attribute(label, "fontWeight", "700");
+            dom.set_attribute(label, "fill", "#111827");
+            let t = dom.create_text("REV");
+            dom.append_child(label, t);
+            dom.append_child(chart, label);
+
+            dom.append_child(dom.body_id, chart);
+        });
+
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let scene = renderer.build_scene(&dom, &text, 1.0);
+
+        // CRITICAL: `<svg><text>` must NEVER leak raw HTML text runs into `scene.glyphs`!
+        assert!(
+            scene.glyphs.is_empty(),
+            "inline <svg><text> must be rendered by resvg, not leaked as HTML glyphs"
+        );
+        assert_eq!(scene.textured_quads.len(), 2);
+
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 240, 150, 1.0)
+            .expect("render inline svg scene");
+
+        // 1. Lucide icon stroke at (10+12, 10+12) = (22, 22) must be #2563eb blue!
+        let stroke_px = pixel_at(&rgba, w, 22, 22);
+        assert!(
+            stroke_px[2] > 200 && stroke_px[0] < 60,
+            "expected #2563eb currentColor SVG stroke at (22,22), got {stroke_px:?}"
+        );
+
+        // 2. Recharts bar at (10+30, 50+35) = (40, 85) must be #16a34a green!
+        let bar_px = pixel_at(&rgba, w, 40, 85);
+        assert!(
+            bar_px[1] > 140 && bar_px[0] < 40,
+            "expected green Recharts <rect> bar at (40,85), got {bar_px:?}"
+        );
+
+        // 3. Recharts <text> "REV" around x=80..150, y=70..105 must render dark text pixels!
+        let mut dark_text_pixels = 0usize;
+        for py in 68..106 {
+            for px in 75..160 {
+                let p = pixel_at(&rgba, w, px, py);
+                if p[0] < 80 && p[1] < 80 && p[2] < 80 {
+                    dark_text_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            dark_text_pixels > 40,
+            "expected crisp resvg <svg><text> pixels for 'REV', found only {dark_text_pixels}"
+        );
+    }
+
+    #[test]
+    fn gpu_css_background_image_svg_data_uri() {
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+
+        let css = r#"
+            body { margin: 0; background: #ffffff; }
+            .check-icon {
+                position: absolute;
+                left: 20px; top: 20px;
+                width: 40px; height: 40px;
+                background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%2240%22%20height%3D%2240%22%3E%3Ccircle%20cx%3D%2220%22%20cy%3D%2220%22%20r%3D%2218%22%20fill%3D%22%23dc2626%22/%3E%3C/svg%3E");
+                background-position: center center;
+            }
+        "#;
+
+        let (dom, text) = style_and_layout(css, |dom| {
+            let el = dom.create_element("div");
+            dom.set_attribute(el, "class", "check-icon");
+            dom.append_child(dom.body_id, el);
+        });
+
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let scene = renderer.build_scene(&dom, &text, 1.0);
+        assert_eq!(scene.textured_quads.len(), 1);
+
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 100, 100, 1.0)
+            .expect("render css background-image svg");
+
+        // Center of circle at (40, 40) must be #dc2626 red; outside at (5, 5) stays white!
+        let center = pixel_at(&rgba, w, 40, 40);
+        assert!(
+            center[0] > 200 && center[1] < 60 && center[2] < 60,
+            "expected red SVG background-image circle at (40,40), got {center:?}"
+        );
+        let outside = pixel_at(&rgba, w, 5, 5);
+        assert!(
+            outside[0] > 245 && outside[1] > 245 && outside[2] > 245,
+            "outside background-image box must remain white, got {outside:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_bitmap_and_external_texture_compositing_with_rounded_clip_and_opacity() {
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+
+        let css = r#"
+            body { margin: 0; background: #ffffff; }
+            .c2d {
+                position: absolute;
+                left: 10px; top: 10px;
+                width: 60px; height: 60px;
+                border-radius: 50%;
+                opacity: 0.5;
+            }
+            .wgpu-canvas {
+                position: absolute;
+                left: 90px; top: 10px;
+                width: 60px; height: 60px;
+                border-radius: 50%;
+            }
+        "#;
+
+        let mut c2d_id = 0;
+        let mut wgpu_id = 0;
+        let (mut dom, text) = style_and_layout(css, |dom| {
+            let c1 = dom.create_element("canvas");
+            dom.set_attribute(c1, "class", "c2d");
+            dom.set_attribute(c1, "width", "60");
+            dom.set_attribute(c1, "height", "60");
+            dom.append_child(dom.body_id, c1);
+            c2d_id = c1;
+
+            let c2 = dom.create_element("canvas");
+            dom.set_attribute(c2, "class", "wgpu-canvas");
+            dom.set_attribute(c2, "width", "60");
+            dom.set_attribute(c2, "height", "60");
+            dom.append_child(dom.body_id, c2);
+            wgpu_id = c2;
+        });
+
+        // Populate Canvas 2D CPU SurfaceBitmap with solid red RGBA8
+        let mut red_pixels = Vec::with_capacity(60 * 60 * 4);
+        for _ in 0..(60 * 60) {
+            red_pixels.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        dom.surfaces.set_canvas_bitmap(
+            c2d_id,
+            keel_dom::SurfaceBitmap::new(60, 60, Arc::from(red_pixels.into_boxed_slice()), 1),
+        );
+
+        // Populate WebGPU external GPU texture handle (zero-copy TextureView!)
+        const EXT_HANDLE: u64 = 777;
+        dom.surfaces.set_external_texture(wgpu_id, EXT_HANDLE);
+
+        let ext_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-webgpu-canvas"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut green_pixels = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..(4 * 4) {
+            green_pixels.extend_from_slice(&[0, 220, 0, 255]);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &ext_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &green_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        let ext_view = ext_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        renderer.register_external_texture(EXT_HANDLE, ext_view);
+
+        let scene = renderer.build_scene(&dom, &text, 1.0);
+        assert_eq!(scene.textured_quads.len(), 2);
+
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 180, 90, 1.0)
+            .expect("render canvas surfaces");
+
+        // 1. Canvas 2D bitmap at (40, 40): 50% opacity red over white -> ~(255, 128, 128)!
+        let c2d_center = pixel_at(&rgba, w, 40, 40);
+        assert!(
+            c2d_center[0] > 245 && (110..=145).contains(&c2d_center[1]) && (110..=145).contains(&c2d_center[2]),
+            "expected 50% opacity red canvas bitmap over white at (40,40), got {c2d_center:?}"
+        );
+        // Rounded corner outside circle (12, 12) must remain white!
+        let c2d_corner = pixel_at(&rgba, w, 12, 12);
+        assert!(
+            c2d_corner[0] > 245 && c2d_corner[1] > 245 && c2d_corner[2] > 245,
+            "rounded canvas 2d corner must be clipped to white, got {c2d_corner:?}"
+        );
+
+        // 2. External WebGPU texture at (120, 40): solid green ~(0, 220, 0)!
+        let ext_center = pixel_at(&rgba, w, 120, 40);
+        assert!(
+            ext_center[1] > 200 && ext_center[0] < 20 && ext_center[2] < 20,
+            "expected green external GPU texture at (120,40), got {ext_center:?}"
+        );
+        // Rounded corner outside circle (92, 12) must remain white!
+        let ext_corner = pixel_at(&rgba, w, 92, 12);
+        assert!(
+            ext_corner[0] > 245 && ext_corner[1] > 245 && ext_corner[2] > 245,
+            "rounded external canvas corner must be clipped to white, got {ext_corner:?}"
+        );
+
+        // Verify unregister_external_texture cleans up cleanly
+        assert!(renderer.unregister_external_texture(EXT_HANDLE));
+        assert!(!renderer.unregister_external_texture(EXT_HANDLE));
+    }
+
+    #[test]
+    fn standard_quad_glyph_scene_stays_single_draw_batch() {
+        let css = r#"
+            body { margin: 0; background: #ffffff; }
+            .card { width: 200px; padding: 12px; background: #f1f5f9; border-radius: 8px; }
+        "#;
+        let (dom, text) = style_and_layout(css, |dom| {
+            let card = dom.create_element("div");
+            dom.set_attribute(card, "class", "card");
+            let t = dom.create_text("Hello Keel");
+            dom.append_child(card, t);
+            dom.append_child(dom.body_id, card);
+        });
+        let mut sb = SceneBuilder::new();
+        let scene = sb.build_scene(&dom, &text, 1.0);
+        assert!(scene.textured_quads.is_empty());
+        assert_eq!(scene.batches.len(), 1, "standard quad+glyph scene must stay at 1 DrawBatch (2 draw calls)");
     }
 }

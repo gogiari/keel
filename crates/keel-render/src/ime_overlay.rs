@@ -82,10 +82,13 @@ pub fn append_ime_overlay(
     scene.quads.extend(overlay_quads);
     let quad_end = scene.quads.len() as u32;
     let glyph_pos = scene.glyphs.len() as u32;
+    let tex_pos = scene.textured_quads.len() as u32;
     scene.batches.push(DrawBatch {
         quad_start,
         quad_end,
         glyph_start: glyph_pos,
         glyph_end: glyph_pos,
+        textured_start: tex_pos,
+        textured_end: tex_pos,
     });
 }

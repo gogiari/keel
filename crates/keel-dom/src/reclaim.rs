@@ -51,6 +51,7 @@ impl Dom {
             if self.active_element == Some(id) {
                 self.active_element = None;
             }
+            self.surfaces.remove_node(id);
             self.nodes.remove(id);
             return 1;
         }
@@ -67,6 +68,7 @@ impl Dom {
             if self.active_element == Some(cur) {
                 self.active_element = None;
             }
+            self.surfaces.remove_node(cur);
             let removed = self.nodes.remove(cur);
             reclaimed += 1;
             stack.extend(removed.children);
