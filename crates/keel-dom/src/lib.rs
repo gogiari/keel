@@ -1,8 +1,10 @@
+pub mod aot;
 pub mod ime;
 pub mod reclaim;
 pub mod scroll;
 pub mod stylo_impl;
 
+pub use aot::{AotInstance, AotRegistry, AotStyleSpec, AotTemplate, TemplateNode};
 pub use ime::{PreeditState, char_index_to_byte_index};
 
 use serde::Serialize;
@@ -122,6 +124,9 @@ pub struct Node {
     pub scroll_offset: [f32; 2],
     pub scroll_size: [f32; 2],
     pub clip_rect: Option<Rect>,
+    /// Optional precompiled AOT Style ID resolved by `StyleEngine` in O(1).
+    /// Cleared automatically when `class` or `style` is mutated externally.
+    pub aot_style_id: Option<u32>,
 }
 
 // SAFETY: `dom_ptr` is only written sequentially before traversal and read-only during traversal.
@@ -151,6 +156,7 @@ impl Node {
             scroll_offset: [0.0, 0.0],
             scroll_size: [0.0, 0.0],
             clip_rect: None,
+            aot_style_id: None,
         }
     }
 
@@ -212,6 +218,7 @@ pub struct Dom {
     pub url_extra_data: UrlExtraData,
     pub generation: u64,
     pub pending_stylesheets: Vec<String>,
+    pub aot: AotRegistry,
 }
 
 // SAFETY: Dom is only shared across threads during Stylo parallel traversal where
@@ -251,6 +258,7 @@ impl Dom {
             url_extra_data,
             generation: 1,
             pending_stylesheets: Vec::new(),
+            aot: AotRegistry::default(),
         };
 
         let html_id = dom.create_element("html");
@@ -454,6 +462,9 @@ impl Dom {
         let Some(node) = self.nodes.get_mut(id) else {
             return;
         };
+        if matches!(lower.as_str(), "class" | "style") {
+            node.aot_style_id = None;
+        }
         let Some(el) = node.as_element_mut() else {
             return;
         };
@@ -522,6 +533,9 @@ impl Dom {
         let Some(node) = self.nodes.get_mut(id) else {
             return;
         };
+        if matches!(lower.as_str(), "class" | "style") {
+            node.aot_style_id = None;
+        }
         let Some(el) = node.as_element_mut() else {
             return;
         };

@@ -153,6 +153,9 @@ pub fn external_references() -> &'static [ExternalReference] {
             push_slow_ref!(v, cb_focus_window);
             push_slow_ref!(v, cb_post_window_message);
 
+            // Compile-Time AOT Fast Path callbacks & V8 Fast API pointers
+            crate::aot_bindings::push_aot_external_references(&mut v);
+
             // Null terminator so CreateParams::external_references can borrow zero-copy.
             v.push(ExternalReference {
                 pointer: std::ptr::null_mut(),
@@ -176,6 +179,7 @@ pub fn create_base_snapshot() -> Result<Vec<u8>, String> {
         let scope = &mut v8::ContextScope::new(handle_scope, ctx);
         install_host_bindings(scope);
         eval_in_scope(scope, DOM_PRELUDE_JS, "keel://dom-prelude.js")?;
+        eval_in_scope(scope, crate::AOT_RUNTIME_JS, "keel://aot-runtime.js")?;
         scope.set_default_context(ctx);
     }
     let blob = creator
