@@ -7,7 +7,16 @@
     "build:radix": "node packages/cli/bin/keel.mjs bundle examples/radix-shadcn",
     "dev": "node packages/cli/bin/keel.mjs dev examples/react-tailwind",
     "dev:radix": "node packages/cli/bin/keel.mjs dev examples/radix-shadcn",
+    "dt": "node packages/cli/bin/keel.mjs dt",
+    "compat": "node scripts/compat.mjs",
+    "validate:hmr": "node scripts/validate-hmr.mjs",
     "test:rust": "cargo test --workspace",
     "bench:v0": "node packages/cli/bin/keel.mjs bench examples/react-tailwind"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "pixelmatch": "^7.2.0",
+    "pngjs": "^7.0.0",
+    "puppeteer-core": "^25.17.0"
   }
 }

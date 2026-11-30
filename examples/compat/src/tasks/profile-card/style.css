@@ -1,0 +1,16 @@
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #f5f7fb; }
+.page { display: flex; justify-content: center; padding: 40px; }
+.profile-card { width: 320px; background: #fff; border-radius: 16px; padding: 28px; text-align: center; box-shadow: 0 4px 24px rgba(0, 0, 0, 0.08); }
+.avatar { width: 80px; height: 80px; margin: 0 auto 16px; border-radius: 50%; background: #6366f1; color: #fff; font-size: 28px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+.name { margin: 0; font-size: 20px; color: #111827; }
+.role { margin: 4px 0 20px; color: #6b7280; font-size: 14px; }
+.stats { display: flex; justify-content: space-around; padding: 16px 0; border-top: 1px solid #e5e7eb; border-bottom: 1px solid #e5e7eb; }
+.stat { display: flex; flex-direction: column; gap: 2px; }
+.stat-value { font-weight: 700; color: #111827; }
+.stat-label { font-size: 12px; color: #9ca3af; }
+.actions { display: flex; gap: 10px; margin-top: 20px; }
+.btn { flex: 1; padding: 10px 0; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; transition: all 0.2s ease; }
+.btn-primary { background: #6366f1; color: #fff; border: none; }
+.btn-primary:hover { background: #4f46e5; }
+.btn-outline { background: transparent; color: #6366f1; border: 1px solid #6366f1; }

@@ -1,0 +1,20 @@
+body { margin: 0; font-family: system-ui, sans-serif; }
+.wrap { padding: 24px; max-width: 420px; }
+.heading { margin: 0 0 10px; font-size: 14px; color: #374151; }
+.tags { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+.tag { padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: 600; }
+.tag-blue { background: #dbeafe; color: #1d4ed8; }
+.tag-indigo { background: #e0e7ff; color: #4338ca; }
+.tag-orange { background: #ffedd5; color: #c2410c; }
+.tag-purple { background: #f3e8ff; color: #7e22ce; }
+.tag-pink { background: #fce7f3; color: #be185d; }
+.tag-green { background: #dcfce7; color: #15803d; }
+.tag-teal { background: #ccfbf1; color: #0f766e; }
+.tag-gray { background: #f3f4f6; color: #374151; }
+.tag-yellow { background: #fef9c3; color: #a16207; }
+.tag-red { background: #fee2e2; color: #b91c1c; }
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; padding: 4px 10px; border: 1px solid #e5e7eb; border-radius: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.dot.online { background: #22c55e; }
+.dot.away { background: #f59e0b; }
+.dot.offline { background: #9ca3af; }

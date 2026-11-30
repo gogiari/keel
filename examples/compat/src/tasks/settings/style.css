@@ -1,0 +1,10 @@
+body { margin: 0; font-family: system-ui, sans-serif; background: #f8fafc; }
+.settings { max-width: 520px; margin: 32px auto; background: white; border-radius: 12px; border: 1px solid #e2e8f0; padding: 8px 24px; }
+.settings h2 { font-size: 18px; margin: 16px 0; }
+.setting-row { display: flex; justify-content: space-between; align-items: center; padding: 16px 0; border-top: 1px solid #f1f5f9; }
+.setting-label { font-weight: 600; font-size: 15px; color: #0f172a; }
+.setting-desc { font-size: 13px; color: #64748b; margin-top: 2px; }
+.switch { position: relative; width: 44px; height: 24px; border-radius: 999px; background: #cbd5e1; border: none; padding: 0; cursor: pointer; transition: background 0.2s; }
+.switch-on { background: #2563eb; }
+.knob { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: white; box-shadow: 0 1px 3px rgba(0,0,0,0.2); transition: transform 0.2s; }
+.switch-on .knob { transform: translateX(20px); }

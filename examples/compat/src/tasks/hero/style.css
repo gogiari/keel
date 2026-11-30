@@ -1,0 +1,8 @@
+body { margin: 0; font-family: system-ui, sans-serif; }
+.hero { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 0 24px; background: linear-gradient(135deg, #1e1b4b 0%, #4c1d95 50%, #be185d 100%); color: white; }
+.pill { font-size: 13px; padding: 6px 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.25); margin-bottom: 24px; backdrop-filter: blur(8px); }
+.hero-title { font-size: 48px; line-height: 1.1; margin: 0 0 16px; font-weight: 800; letter-spacing: -1px; }
+.hero-sub { max-width: 520px; font-size: 18px; color: rgba(255, 255, 255, 0.8); margin: 0 0 32px; }
+.hero-actions { display: flex; gap: 12px; }
+.primary { background: white; color: #4c1d95; border: none; padding: 12px 22px; border-radius: 10px; font-size: 16px; font-weight: 700; cursor: pointer; }
+.ghost { background: transparent; color: white; border: 1px solid rgba(255,255,255,0.4); padding: 12px 22px; border-radius: 10px; font-size: 16px; cursor: pointer; }

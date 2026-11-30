@@ -1,0 +1,12 @@
+body { margin: 0; font-family: system-ui, sans-serif; }
+.app-bg { padding: 24px; background: #f8fafc; min-height: 100vh; }
+.behind { color: #334155; font-size: 18px; }
+.overlay { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); display: flex; align-items: center; justify-content: center; }
+.modal { width: 420px; background: white; border-radius: 12px; box-shadow: 0 20px 50px rgba(0,0,0,0.3); overflow: hidden; }
+.modal-header { display: flex; justify-content: space-between; align-items: center; padding: 18px 20px; border-bottom: 1px solid #e2e8f0; }
+.modal-header h2 { margin: 0; font-size: 18px; }
+.close { background: none; border: none; font-size: 22px; color: #64748b; cursor: pointer; line-height: 1; }
+.modal-body { margin: 0; padding: 20px; color: #475569; font-size: 15px; line-height: 1.5; }
+.modal-footer { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px; background: #f8fafc; }
+.btn-secondary { background: white; border: 1px solid #cbd5e1; padding: 8px 14px; border-radius: 6px; cursor: pointer; }
+.btn-danger { background: #dc2626; color: white; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; }

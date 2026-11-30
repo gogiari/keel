@@ -1,0 +1,14 @@
+body { margin: 0; background: #0b1020; color: #e5e7eb; font-family: system-ui, sans-serif; }
+.pricing { padding: 32px 24px; }
+.pricing-title { text-align: center; font-size: 26px; margin: 0 0 24px; }
+.plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+.plan { position: relative; background: #151b2f; border: 1px solid #263049; border-radius: 12px; padding: 24px 20px; display: flex; flex-direction: column; }
+.plan--featured { border-color: #8b5cf6; box-shadow: 0 0 0 1px #8b5cf6, 0 10px 30px rgba(139, 92, 246, 0.25); }
+.badge { position: absolute; top: -10px; left: 50%; transform: translateX(-50%); background: #8b5cf6; color: #fff; font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 999px; text-transform: uppercase; }
+.plan-name { margin: 0 0 8px; font-size: 18px; }
+.price { margin-bottom: 16px; }
+.amount { font-size: 34px; font-weight: 800; }
+.period { color: #9ca3af; font-size: 14px; margin-left: 4px; }
+.features { list-style: none; padding: 0; margin: 0 0 20px; flex: 1; }
+.features li { padding: 6px 0; font-size: 14px; color: #cbd5e1; }
+.choose { background: #8b5cf6; border: none; color: white; padding: 10px; border-radius: 8px; font-weight: 600; cursor: pointer; }

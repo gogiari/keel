@@ -1,0 +1,11 @@
+body { margin: 0; font-family: system-ui, sans-serif; }
+.page { display: flex; flex-direction: column; min-height: 100vh; }
+.spacer { flex: 1; padding: 24px; color: #6b7280; }
+.footer { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 24px; padding: 32px; background: #0f172a; color: #94a3b8; }
+.footer-logo { color: white; font-weight: 800; font-size: 20px; margin-bottom: 8px; }
+.footer-brand p { margin: 0; font-size: 14px; }
+.footer-col { display: flex; flex-direction: column; gap: 8px; }
+.footer-col h4 { margin: 0 0 4px; color: white; font-size: 14px; }
+.footer-col a { color: #94a3b8; text-decoration: none; font-size: 14px; }
+.footer-col a:hover { color: white; }
+.footer-bottom { grid-column: 1 / -1; border-top: 1px solid #1e293b; padding-top: 16px; font-size: 13px; }

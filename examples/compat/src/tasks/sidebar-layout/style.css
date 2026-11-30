@@ -1,0 +1,16 @@
+body { margin: 0; font-family: system-ui, sans-serif; }
+.layout { display: flex; height: 100vh; }
+.sidebar { width: 200px; background: #111827; color: #d1d5db; padding: 20px 12px; display: flex; flex-direction: column; gap: 20px; }
+.brand { font-weight: 700; font-size: 18px; color: white; padding: 0 8px; }
+.sidebar nav { display: flex; flex-direction: column; gap: 2px; }
+.side-item { color: #9ca3af; text-decoration: none; padding: 8px; border-radius: 6px; font-size: 14px; }
+.side-item:hover { background: #1f2937; color: white; }
+.side-item.selected { background: #374151; color: white; }
+.main { flex: 1; background: #f9fafb; padding: 24px; overflow-y: auto; }
+.topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.topbar h1 { margin: 0; font-size: 22px; }
+.new { background: #111827; color: white; border: 0; padding: 8px 14px; border-radius: 6px; cursor: pointer; }
+.cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+.project { background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; }
+.project h3 { margin: 0 0 4px; font-size: 16px; }
+.project p { margin: 0; color: #6b7280; font-size: 13px; }

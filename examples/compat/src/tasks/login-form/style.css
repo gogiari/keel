@@ -1,0 +1,14 @@
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; background: #eef2ff; }
+.login-wrapper { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+.login-card { width: 360px; background: #fff; padding: 32px; border-radius: 14px; box-shadow: 0 10px 40px rgba(79, 70, 229, 0.12); display: flex; flex-direction: column; gap: 16px; }
+.login-title { margin: 0; font-size: 24px; }
+.login-subtitle { margin: -8px 0 8px; color: #6b7280; font-size: 14px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field-label { font-size: 13px; font-weight: 600; color: #374151; }
+.input { padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 14px; outline: none; }
+.input:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2); }
+.row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+.remember { display: flex; align-items: center; gap: 6px; color: #4b5563; }
+.forgot { color: #4f46e5; text-decoration: none; }
+.submit { background: #4f46e5; color: #fff; border: none; padding: 12px; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }

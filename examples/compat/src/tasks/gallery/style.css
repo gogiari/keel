@@ -1,0 +1,7 @@
+body { margin: 0; font-family: system-ui, sans-serif; }
+.gallery-page { padding: 20px; }
+.gallery-page h2 { margin: 0 0 16px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+.tile { margin: 0; border-radius: 10px; overflow: hidden; background: #f3f4f6; }
+.thumb { aspect-ratio: 4 / 3; width: 100%; }
+.tile figcaption { padding: 8px 10px; font-size: 13px; color: #4b5563; }

@@ -2,7 +2,7 @@
 node_modules/
 .keel/
 dist/
-/validation
+validation/
 *.png
 *.snap
 .DS_Store
