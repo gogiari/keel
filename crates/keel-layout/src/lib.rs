@@ -12,6 +12,7 @@ use inline::{
 };
 use keel_dom::{Dom, NodeId, NodeKind, Rect, char_index_to_byte_index};
 pub use scroll::{hit_test_nearest_scroll_container, hit_test_scroll_container, update_scroll_sizes};
+use parley::layout::BreakReason;
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamilyName, FontStyle, GenericFamily,
     Layout as ParleyLayout, LayoutContext, PositionedLayoutItem,
@@ -71,6 +72,7 @@ struct StyleCacheKey {
     strikethrough: bool,
     deco_color: [u8; 4],
     families: Vec<CachedFontFamily>,
+    font_variations: Vec<(u32, u32)>,
 }
 
 impl StyleCacheKey {
@@ -89,6 +91,11 @@ impl StyleCacheKey {
                 .families
                 .iter()
                 .map(CachedFontFamily::from_parley)
+                .collect(),
+            font_variations: spec
+                .font_variations
+                .iter()
+                .map(|v| (u32::from_be_bytes(v.tag.to_bytes()), f32_cache_bits(v.value)))
                 .collect(),
         }
     }
@@ -460,6 +467,7 @@ impl TextContext {
         text: &str,
         spec: &TextStyleSpec,
         max_width: Option<f32>,
+        available_width: AvailableSpace,
         run_mode: RunMode,
         sizing_mode: SizingMode,
     ) -> (f32, f32) {
@@ -477,7 +485,7 @@ impl TextContext {
                     if store_for_render {
                         meta.last_pass = self.layout_pass;
                     }
-                    return (existing.width(), existing.height());
+                    return layout_measured_dims(existing, available_width);
                 }
             } else {
                 // Same shaped text, different `max_width`: check intrinsic measure cache first
@@ -500,7 +508,7 @@ impl TextContext {
                 if let Some(existing) = self.layouts.get_mut(&id) {
                     existing.set_alignment(Alignment::Start, AlignmentOptions::default());
                     existing.break_all_lines(max_width);
-                    let dims = (existing.width(), existing.height());
+                    let dims = layout_measured_dims(existing, available_width);
                     meta.broken_max_width_bits = max_width_bits;
                     meta.alignment = Alignment::Start;
                     if store_for_render {
@@ -535,7 +543,7 @@ impl TextContext {
         // Cache miss: shape once with Parley and store so subsequent probes in the same pass
         // only call `break_all_lines` instead of re-shaping.
         let layout = self.shape_text_with_spec(text, spec, max_width);
-        let dims = (layout.width(), layout.height());
+        let dims = layout_measured_dims(&layout, available_width);
 
         if self.measure_cache.len() >= MAX_MEASURE_CACHE_ENTRIES {
             self.measure_cache.clear();
@@ -573,6 +581,7 @@ impl TextContext {
         id: NodeId,
         plan: IfcBuildPlan,
         max_width: Option<f32>,
+        available_width: AvailableSpace,
         run_mode: RunMode,
         sizing_mode: SizingMode,
     ) -> (f32, f32) {
@@ -595,11 +604,11 @@ impl TextContext {
                 meta.last_pass = self.layout_pass;
                 self.ifc_spans.insert(id, plan.spans);
             }
-            return (existing.width(), existing.height());
+            return layout_measured_dims(existing, available_width);
         }
 
         let layout = self.shape_ifc_plan(&plan, max_width);
-        let dims = (layout.width(), layout.height());
+        let dims = layout_measured_dims(&layout, available_width);
 
         self.layout_meta.remove(&id);
         self.layouts.insert(id, layout);
@@ -622,6 +631,35 @@ impl TextContext {
 
         dims
     }
+}
+
+/// Computes the CSS intrinsic measured `(width, height)` for a broken Parley text layout.
+///
+/// Per CSS Box Sizing (`fit-content(available) = min(max-content, max(min-content, available))`),
+/// when text soft-wraps against a definite available width (`BreakReason::Regular` / `Emergency`),
+/// the box fills up to `available` rather than shrinking to the ragged right edge of wrapped lines.
+fn layout_measured_dims(
+    layout: &ParleyLayout<TextBrush>,
+    available_width: AvailableSpace,
+) -> (f32, f32) {
+    let raw_w = layout.width();
+    let w = match available_width {
+        AvailableSpace::Definite(avail) => {
+            let soft_wrapped = layout.lines().any(|l| {
+                matches!(
+                    l.break_reason(),
+                    BreakReason::Regular | BreakReason::Emergency
+                )
+            });
+            if soft_wrapped {
+                avail.max(raw_w)
+            } else {
+                raw_w
+            }
+        }
+        _ => raw_w,
+    };
+    (w, layout.height())
 }
 
 fn layout_has_missing_glyphs(layout: &ParleyLayout<TextBrush>) -> bool {
@@ -967,20 +1005,26 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                             &text,
                             &text_style,
                             max_width,
+                            available_space.width,
                             inputs.run_mode,
                             inputs.sizing_mode,
                         );
                         Size {
                             width: known_dimensions.width.unwrap_or_else(|| {
-                                let w = (layout_w + 1.0).ceil();
+                                let w = match available_space.width {
+                                    AvailableSpace::Definite(avail) if layout_w <= avail => {
+                                        (layout_w + 0.05).min(avail)
+                                    }
+                                    _ => layout_w + 0.05,
+                                };
                                 if is_input { w.max(180.0) } else { w }
                             }),
                             height: known_dimensions.height.unwrap_or_else(|| {
-                                layout_h.ceil().max(if is_input {
-                                    approx_lh.ceil()
+                                if is_input {
+                                    layout_h.max(approx_lh)
                                 } else {
-                                    0.0
-                                })
+                                    layout_h
+                                }
                             }),
                         }
                     },
@@ -1011,14 +1055,20 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                             id,
                             plan.clone(),
                             max_width,
+                            available_space.width,
                             inputs.run_mode,
                             inputs.sizing_mode,
                         );
                         Size {
-                            width: known_dimensions
-                                .width
-                                .unwrap_or_else(|| (layout_w + 1.0).ceil()),
-                            height: known_dimensions.height.unwrap_or_else(|| layout_h.ceil()),
+                            width: known_dimensions.width.unwrap_or_else(|| {
+                                match available_space.width {
+                                    AvailableSpace::Definite(avail) if layout_w <= avail => {
+                                        (layout_w + 0.05).min(avail)
+                                    }
+                                    _ => layout_w + 0.05,
+                                }
+                            }),
+                            height: known_dimensions.height.unwrap_or(layout_h),
                         }
                     },
                 );
@@ -1361,10 +1411,17 @@ pub fn compute_ime_visual_metrics(
             caret_found = true;
         }
 
+        let mut last_run_idx: Option<usize> = None;
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                let run = glyph_run.run();
+                let run_idx = run.index();
+                if last_run_idx == Some(run_idx) {
+                    continue;
+                }
+                last_run_idx = Some(run_idx);
                 let mut cluster_x = glyph_run.offset();
-                for cluster in glyph_run.run().visual_clusters() {
+                for cluster in run.visual_clusters() {
                     let range = cluster.text_range();
                     let adv = cluster.advance();
 
@@ -1781,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn system_ui_bold_weight_resolves_distinct_static_face() {
+    fn system_ui_bold_weight_resolves_distinct_face_or_variation() {
         let mut dom = Dom::new();
         let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 2.0);
         style.add_author_stylesheet(
@@ -1807,12 +1864,18 @@ mod tests {
         let mut text_ctx = TextContext::new();
         layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
 
-        let first_face = |layout: &ParleyLayout<TextBrush>| -> Option<(u64, u32)> {
+        let first_face = |layout: &ParleyLayout<TextBrush>| -> Option<(u64, u32, Vec<i16>)> {
             for line in layout.lines() {
                 for item in line.items() {
                     if let PositionedLayoutItem::GlyphRun(gr) = item {
-                        let f = gr.run().font();
-                        return Some((f.data.id(), f.index));
+                        let run = gr.run();
+                        let f = run.font();
+                        let coords = run
+                            .normalized_coords()
+                            .iter()
+                            .map(|c| c.to_bits())
+                            .collect();
+                        return Some((f.data.id(), f.index, coords));
                     }
                 }
             }
@@ -1823,7 +1886,7 @@ mod tests {
         let bold_face = first_face(&text_ctx.layouts[&bold]).expect("bold face");
         assert_ne!(
             reg_face, bold_face,
-            "font-weight 400 ({reg_face:?}) and 700 ({bold_face:?}) must resolve to distinct static font faces"
+            "font-weight 400 ({reg_face:?}) and 700 ({bold_face:?}) must resolve to distinct faces or variable-font coords"
         );
     }
 
@@ -2653,5 +2716,153 @@ mod tests {
         assert!(s_under.is_none());
         assert!(s_deco.is_some(), "strikethrough decoration must be set");
         assert_eq!(s_deco.unwrap().brush, [0x9c, 0xa3, 0xaf, 0xff]);
+    }
+
+    #[test]
+    fn ifc_span_rect_deduplicates_color_split_runs_and_trims_hanging_space() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { margin: 0; font-family: system-ui, sans-serif; }
+            .logo { font-size: 22px; font-weight: 800; }
+            .dot { color: #2563eb; }
+            .para { width: 220px; font-size: 16px; line-height: 1.5; }
+            .link { color: #2563eb; text-decoration: underline; }
+            "#,
+        );
+
+        // Case 1: "Acme<span class='dot'>.</span>" shares one shaping Run split into 2 GlyphRuns.
+        let logo = dom.create_element("div");
+        dom.set_attribute(logo, "class", "logo");
+        let acme = dom.create_text("Acme");
+        let dot_el = dom.create_element("span");
+        dom.set_attribute(dot_el, "class", "dot");
+        let dot_txt = dom.create_text(".");
+        dom.append_child(dot_el, dot_txt);
+        dom.append_child(logo, acme);
+        dom.append_child(logo, dot_el);
+        dom.append_child(dom.body_id, logo);
+
+        // Case 2: inline link wrapping across lines must exclude hanging end-of-line whitespace.
+        let para = dom.create_element("p");
+        dom.set_attribute(para, "class", "para");
+        let pre = dom.create_text("Move hot path to a ");
+        let link = dom.create_element("a");
+        dom.set_attribute(link, "class", "link");
+        let link_txt = dom.create_text("retained-mode engine");
+        dom.append_child(link, link_txt);
+        let post = dom.create_text(" in Rust.");
+        dom.append_child(para, pre);
+        dom.append_child(para, link);
+        dom.append_child(para, post);
+        dom.append_child(dom.body_id, para);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let dot_r = dom.get_bounding_client_rect(dot_el);
+        assert!(
+            dot_r.x > 40.0,
+            "dot span should sit after 'Acme', got x={}",
+            dot_r.x
+        );
+        assert!(
+            dot_r.width > 2.0 && dot_r.width < 15.0,
+            "dot span width must match '.' only (not whole Run), got {}",
+            dot_r.width
+        );
+
+        let link_r = dom.get_bounding_client_rect(link);
+        assert!(
+            link_r.width <= 220.5,
+            "wrapped inline link rect must not exceed container width, got {}",
+            link_r.width
+        );
+    }
+
+    #[test]
+    fn soft_wrapped_flex_item_fills_max_width_and_optical_sizing_updates_metrics() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { margin: 0; font-family: system-ui, sans-serif; }
+            .hero { display: flex; flex-direction: column; align-items: center; padding: 0 24px; }
+            .sub { max-width: 520px; font-size: 18px; }
+            .small-opsz { font-size: 14px; }
+            .large-opsz { font-size: 34px; }
+            "#,
+        );
+
+        let hero = dom.create_element("section");
+        dom.set_attribute(hero, "class", "hero");
+        let sub = dom.create_element("p");
+        dom.set_attribute(sub, "class", "sub");
+        let sub_txt = dom.create_text(
+            "Write React and CSS. Run natively everywhere with a GPU-accelerated Rust engine.",
+        );
+        dom.append_child(sub, sub_txt);
+        dom.append_child(hero, sub);
+        dom.append_child(dom.body_id, hero);
+
+        let small_opsz = dom.create_element("div");
+        dom.set_attribute(small_opsz, "class", "small-opsz");
+        let t1 = dom.create_text("Receive a daily summary by email.");
+        dom.append_child(small_opsz, t1);
+        dom.append_child(dom.body_id, small_opsz);
+
+        let large_opsz = dom.create_element("div");
+        dom.set_attribute(large_opsz, "class", "large-opsz");
+        let t2 = dom.create_text("Receive a daily summary by email.");
+        dom.append_child(large_opsz, t2);
+        dom.append_child(dom.body_id, large_opsz);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let sub_r = dom.get_bounding_client_rect(sub);
+        assert!(
+            (sub_r.width - 520.0).abs() <= 1.0,
+            "soft-wrapped centered flex item must use fit-content max-width (520px), got {}",
+            sub_r.width
+        );
+        assert!(
+            (sub_r.x - 140.0).abs() <= 1.0,
+            "centered 520px flex item in 800px viewport should be at x=140, got {}",
+            sub_r.x
+        );
+
+        // On platforms with a variable `opsz` system font (macOS `.SF NS`), `font-optical-sizing: auto`
+        // maps used `font-size` onto the `opsz` axis so 14px and 34px receive distinct coords.
+        let first_coords = |id: NodeId| -> Vec<i16> {
+            text_ctx.layouts[&id]
+                .lines()
+                .next()
+                .and_then(|l| {
+                    l.items().find_map(|item| match item {
+                        PositionedLayoutItem::GlyphRun(gr) => Some(
+                            gr.run()
+                                .normalized_coords()
+                                .iter()
+                                .map(|c| c.to_bits())
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default()
+        };
+        let c_small = first_coords(small_opsz);
+        let c_large = first_coords(large_opsz);
+        #[cfg(target_os = "macos")]
+        assert_ne!(
+            c_small, c_large,
+            "macOS .SF NS 14px ({c_small:?}) and 34px ({c_large:?}) must receive distinct opsz normalized coords"
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = (c_small, c_large);
     }
 }

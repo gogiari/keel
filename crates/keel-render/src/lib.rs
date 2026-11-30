@@ -253,7 +253,7 @@ impl GlyphAtlas {
             .scale_cx
             .builder(font_ref)
             .size(physical_size)
-            .hint(true);
+            .hint(false);
         if !normalized_coords.is_empty() {
             builder = builder.normalized_coords(normalized_coords);
         }
@@ -738,18 +738,25 @@ impl SceneBuilder {
         let mut layers = vec![CompositorLayer::root(dom.html_id, html_rect)];
         let mut node_layers: HashMap<NodeId, u32> = HashMap::new();
 
-        let clear = dom
-            .node(dom.body_id)
-            .and_then(|n| n.computed_values())
-            .map(|cv| {
-                let c = rgba_from_background(&cv);
-                [
-                    c[0] as f64 / 255.0,
-                    c[1] as f64 / 255.0,
-                    c[2] as f64 / 255.0,
-                    1.0,
-                ]
-            })
+        // CSS Backgrounds & Borders §2.11.2: canvas background propagates from `<html>`, or from
+        // `<body>` when `<html>`'s background is transparent, falling back to opaque white.
+        let canvas_bg_from = |node_id: NodeId| -> Option<[f64; 4]> {
+            let cv = dom.node(node_id).and_then(|n| n.computed_values())?;
+            let c = rgba_from_background(&cv);
+            if c[3] == 0 {
+                return None;
+            }
+            let a = c[3] as f64 / 255.0;
+            let inv = 1.0 - a;
+            Some([
+                (c[0] as f64 / 255.0) * a + inv,
+                (c[1] as f64 / 255.0) * a + inv,
+                (c[2] as f64 / 255.0) * a + inv,
+                1.0,
+            ])
+        };
+        let clear = canvas_bg_from(dom.html_id)
+            .or_else(|| canvas_bg_from(dom.body_id))
             .unwrap_or([1.0, 1.0, 1.0, 1.0]);
 
         self.walk_paint(
@@ -1061,6 +1068,9 @@ impl SceneBuilder {
         glyphs: &mut Vec<GlyphInstance>,
     ) {
         for line in layout.lines() {
+            let lm = line.metrics();
+            let line_non_hanging_end =
+                lm.inline_min_coord + lm.offset + (lm.advance - lm.hanging_advance).max(0.0);
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                     let run = glyph_run.run();
@@ -1091,9 +1101,13 @@ impl SceneBuilder {
                     let run_offset_x = glyph_run.offset();
                     let run_baseline = glyph_run.baseline();
                     let run_advance = glyph_run.advance();
+                    let dec_advance =
+                        ((run_offset_x + run_advance).min(line_non_hanging_end) - run_offset_x)
+                            .max(0.0);
 
-                    // Emit text-decoration quads (underline & line-through) into the current batch.
-                    if run_advance > 0.0 {
+                    // Emit text-decoration quads (underline & line-through) into the current batch,
+                    // excluding hanging end-of-line whitespace per CSS Text Decoration §3.
+                    if dec_advance > 0.0 {
                         let dec_x = origin_x + run_offset_x;
                         let baseline_y = origin_y + run_baseline;
                         if let Some(ref underline) = style.underline {
@@ -1120,7 +1134,7 @@ impl SceneBuilder {
                             ];
                             if dec_color[3] > 0.001 {
                                 quads.push(QuadInstance::solid(
-                                    [dec_x, baseline_y - offset, run_advance, thickness],
+                                    [dec_x, baseline_y - offset, dec_advance, thickness],
                                     dec_color,
                                     layer_id,
                                 ));
@@ -1150,7 +1164,7 @@ impl SceneBuilder {
                             ];
                             if dec_color[3] > 0.001 {
                                 quads.push(QuadInstance::solid(
-                                    [dec_x, baseline_y - offset, run_advance, thickness],
+                                    [dec_x, baseline_y - offset, dec_advance, thickness],
                                     dec_color,
                                     layer_id,
                                 ));
@@ -1174,13 +1188,13 @@ impl SceneBuilder {
                             normalized_coords,
                         ) {
                             if cached.width > 0.0 && cached.height > 0.0 {
+                                // Snap glyph quad origin to the physical pixel grid so integer-pixel
+                                // atlas bitmaps sample 1:1 without bilinear blur.
+                                let inv_dpr = 1.0 / dpr;
+                                let snap_x = ((gx + cached.left) * dpr).round() * inv_dpr;
+                                let snap_y = ((gy - cached.top) * dpr).round() * inv_dpr;
                                 glyphs.push(GlyphInstance {
-                                    bounds: [
-                                        gx + cached.left,
-                                        gy - cached.top,
-                                        cached.width,
-                                        cached.height,
-                                    ],
+                                    bounds: [snap_x, snap_y, cached.width, cached.height],
                                     uv: cached.uv,
                                     color,
                                     layer_id,
@@ -2447,5 +2461,44 @@ mod tests {
         assert!(!scene.glyphs.is_empty());
         // Single DrawBatch — zero extra draw calls!
         assert_eq!(scene.batches.len(), 1);
+    }
+
+    #[test]
+    fn canvas_clear_color_propagates_from_body_when_html_is_transparent() {
+        let mut dom = Dom::new();
+        let mut style = keel_style::StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { margin: 0; background: #f8fafc; }
+            .card { margin: 32px auto; width: 320px; height: 120px; background: #ffffff; }
+            "#,
+        );
+        let card = dom.create_element("div");
+        dom.set_attribute(card, "class", "card");
+        dom.append_child(dom.body_id, card);
+        style.resolve(&mut dom);
+        let mut text = TextContext::new();
+        keel_layout::layout_document(&mut dom, &mut text, 800.0, 600.0);
+
+        let mut sb = SceneBuilder::new();
+        let scene = sb.build_scene(&dom, &text, 1.0);
+
+        // `clear_color` must match `#f8fafc` (body background propagated to canvas), and `<html>`
+        // must not emit an opaque white quad covering collapsed top margins.
+        assert!((scene.clear_color[0] - 0xf8 as f64 / 255.0).abs() < 0.01);
+        assert!((scene.clear_color[1] - 0xfa as f64 / 255.0).abs() < 0.01);
+        assert!((scene.clear_color[2] - 0xfc as f64 / 255.0).abs() < 0.01);
+        let html_white_quad = scene.quads.iter().any(|q| {
+            q.bounds[0] == 0.0
+                && q.bounds[1] == 0.0
+                && q.bounds[2] >= 799.0
+                && q.bg_color[0] > 0.99
+                && q.bg_color[1] > 0.99
+                && q.bg_color[2] > 0.99
+        });
+        assert!(
+            !html_white_quad,
+            "transparent <html> must not paint an opaque white quad over canvas clear_color"
+        );
     }
 }
