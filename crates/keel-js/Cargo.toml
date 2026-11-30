@@ -24,8 +24,8 @@ parley.workspace = true
 swash.workspace = true
 flate2 = "1"
 getrandom = "0.4"
+wgpu.workspace = true
+pollster.workspace = true
 
 [dev-dependencies]
 keel-render.workspace = true
-wgpu.workspace = true
-pollster.workspace = true

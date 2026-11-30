@@ -26,7 +26,10 @@ use crate::os_native::{
 };
 use accesskit::{Action as AkAction, ActionData as AkActionData, ActionRequest as AkActionRequest, TreeId as AkTreeId};
 use keel_dom::{Dom, NodeId};
-use keel_js::{DragEventKind, JsRuntime, KeyEventInit, NativeHostBridge, OpenWindowRequest, V8Runtime};
+use keel_js::{
+    DragEventKind, JsRuntime, KeyEventInit, NativeHostBridge, OpenWindowRequest, V8Runtime,
+    WebGpuBackend,
+};
 use keel_layout::{
     ImeVisualMetrics, TextContext, hit_test, hit_test_nearest_scroll_container,
     hit_test_scroll_container, layout_document,
@@ -197,8 +200,9 @@ struct KeelEngine {
 }
 
 impl KeelEngine {
+    #[allow(dead_code)]
     fn boot(args: &CliArgs) -> Result<(Self, BootMetrics), String> {
-        Self::boot_with_options(args, None, false, None, None)
+        Self::boot_with_options(args, None, false, None, None, None)
     }
 
     fn boot_with_options(
@@ -207,6 +211,7 @@ impl KeelEngine {
         initial_dark: bool,
         bootstrap_js: Option<&str>,
         inline_js: Option<&str>,
+        webgpu_backend: Option<WebGpuBackend>,
     ) -> Result<(Self, BootMetrics), String> {
         let mut js_path = args.bundle_js.clone();
         let mut css_path = args.bundle_css.clone();
@@ -292,6 +297,7 @@ impl KeelEngine {
             native_host,
             initial_dark,
             bootstrap_js,
+            webgpu_backend,
         )
     }
 
@@ -318,6 +324,7 @@ impl KeelEngine {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -334,6 +341,7 @@ impl KeelEngine {
         native_host: Option<Arc<dyn NativeHostBridge>>,
         initial_dark: bool,
         bootstrap_js: Option<&str>,
+        webgpu_backend: Option<WebGpuBackend>,
     ) -> Result<(Self, BootMetrics), String> {
         let t_total = Instant::now();
         let mut dom = Dom::new();
@@ -374,6 +382,9 @@ impl KeelEngine {
         };
         if let Some(host) = native_host {
             js.set_native_host(host);
+        }
+        if let Some(backend) = webgpu_backend {
+            js.set_webgpu_backend(backend);
         }
         if initial_dark {
             style.set_color_scheme(&mut dom, true);
@@ -456,6 +467,23 @@ impl KeelEngine {
         } else {
             false
         }
+    }
+
+    /// Pumps pending microtasks, native async jobs, and `requestAnimationFrame` turns
+    /// so async WebGPU initialization (`await renderer.init()` + `renderer.render(...)`)
+    /// completes cleanly before capturing an offscreen PNG.
+    fn pump_for_offscreen(&mut self) {
+        let w = self.width;
+        let h = self.height;
+        for _ in 0..3 {
+            let _ = self.js.poll_native_jobs(&mut self.dom);
+            let dom = &mut self.dom;
+            self.js
+                .with_layout_context(&mut self.style, &mut self.text, w, h, |rt| {
+                    let _ = rt.tick(dom);
+                });
+        }
+        self.sync_if_dirty();
     }
 
     /// Waits for any in-flight lazy OS system font scan triggered by an uncurated CSS
@@ -1010,6 +1038,7 @@ struct ShellCore {
     args: CliArgs,
     engine: Option<KeelEngine>,
     native_host: Option<Arc<dyn NativeHostBridge>>,
+    webgpu_backend: Option<WebGpuBackend>,
     dark_mode: bool,
     bootstrap_js: Option<String>,
     inline_js: Option<String>,
@@ -1037,6 +1066,7 @@ impl ShellCore {
             args,
             engine: None,
             native_host: None,
+            webgpu_backend: None,
             dark_mode: false,
             bootstrap_js: None,
             inline_js: None,
@@ -1135,6 +1165,7 @@ impl ShellCore {
                 self.dark_mode,
                 self.bootstrap_js.as_deref(),
                 self.inline_js.as_deref(),
+                self.webgpu_backend.clone(),
             )?;
             println!(
                 "[keel] booted in {:.1} ms (v8={:.1}ms react={:.1}ms stylo={:.1}ms layout={:.1}ms)",
@@ -1298,6 +1329,7 @@ impl ShellCore {
                 self.native_host.clone(),
                 self.dark_mode,
                 self.bootstrap_js.as_deref(),
+                self.webgpu_backend.clone(),
             ) {
                 Ok((engine, _)) => {
                     record.js_strategy = Some(if first { "boot" } else { "reload" }.into());
@@ -1400,6 +1432,7 @@ impl ShellCore {
                             self.native_host.clone(),
                             self.dark_mode,
                             self.bootstrap_js.as_deref(),
+                            self.webgpu_backend.clone(),
                         ) {
                             Ok((new_engine, _)) => {
                                 record.js_strategy = Some("reload".into());
@@ -2131,7 +2164,7 @@ fn find_first_scrollable(dom: &Dom, id: NodeId) -> Option<NodeId> {
     None
 }
 
-fn create_headless_gpu_opt() -> Option<(wgpu::Device, wgpu::Queue, String)> {
+fn create_headless_gpu_full_opt() -> Option<(wgpu::Device, wgpu::Queue, String, WebGpuBackend)> {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -2142,13 +2175,34 @@ fn create_headless_gpu_opt() -> Option<(wgpu::Device, wgpu::Queue, String)> {
     .ok()?;
     let info = adapter.get_info();
     let adapter_info = format!("{} ({:?})", info.name, info.backend);
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-    Some((device, queue, adapter_info))
+    let required_features = WebGpuBackend::recommended_features(&adapter);
+    let required_limits = adapter.limits();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("keel-headless-gpu"),
+        required_features,
+        required_limits,
+        ..Default::default()
+    }))
+    .ok()?;
+    let webgpu = WebGpuBackend::new_from_shared(
+        Arc::new(adapter),
+        Arc::new(device.clone()),
+        Arc::new(queue.clone()),
+        wgpu::TextureFormat::Bgra8Unorm,
+    );
+    Some((device, queue, adapter_info, webgpu))
 }
 
+#[allow(dead_code)]
+fn create_headless_gpu_opt() -> Option<(wgpu::Device, wgpu::Queue, String)> {
+    let (device, queue, info, _) = create_headless_gpu_full_opt()?;
+    Some((device, queue, info))
+}
+
+#[allow(dead_code)]
 fn create_headless_gpu() -> (wgpu::Device, wgpu::Queue) {
-    let (device, queue, _) = create_headless_gpu_opt().expect("wgpu headless adapter/device");
+    let (device, queue, _, _) =
+        create_headless_gpu_full_opt().expect("wgpu headless adapter/device");
     (device, queue)
 }
 
@@ -2176,10 +2230,33 @@ fn spawn_stdin_watcher(sink: DevtoolsSink) {
         .expect("spawn stdin-watch thread");
 }
 
+fn sync_webgpu_external_textures(renderer: &mut GpuRenderer, webgpu: &WebGpuBackend) {
+    let (_, views) = webgpu.external_textures_snapshot();
+    for (handle_id, view) in views {
+        renderer.register_external_texture(handle_id, view);
+    }
+}
+
 fn run_headless(args: &CliArgs) -> Result<(), String> {
-    let (mut engine, m) = KeelEngine::boot(args)?;
+    let need_gpu = args.offscreen.is_some() || args.bench;
+    let mut gpu_init_ms = 0.0;
+    let shared_gpu = if need_gpu {
+        let t_gpu_init = Instant::now();
+        let (device, queue, _, webgpu) =
+            create_headless_gpu_full_opt().expect("wgpu headless adapter/device");
+        let renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        gpu_init_ms = t_gpu_init.elapsed().as_secs_f64() * 1000.0;
+        Some((device, queue, renderer, webgpu))
+    } else {
+        None
+    };
+
+    let webgpu_for_boot = shared_gpu.as_ref().map(|(_, _, _, wb)| wb.clone());
+    let (mut engine, m) =
+        KeelEngine::boot_with_options(args, None, false, None, None, webgpu_for_boot)?;
     engine.finish_finite_animations();
     if args.offscreen.is_some() {
+        engine.pump_for_offscreen();
         engine.finish_pending_fonts_for_offscreen();
     }
 
@@ -2207,8 +2284,6 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
         }
     }
 
-    let need_gpu = args.offscreen.is_some() || args.bench;
-    let mut gpu_init_ms = 0.0;
     let mut scene_ms = 0.0;
     let mut render_ms = 0.0;
     let mut quad_count = 0usize;
@@ -2216,11 +2291,8 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
     let mut draw_calls = 0usize;
     let mut renderer_opt = None;
 
-    if need_gpu {
-        let t_gpu_init = Instant::now();
-        let (device, queue) = create_headless_gpu();
-        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        gpu_init_ms = t_gpu_init.elapsed().as_secs_f64() * 1000.0;
+    if let Some((device, queue, mut renderer, webgpu)) = shared_gpu {
+        sync_webgpu_external_textures(&mut renderer, &webgpu);
 
         let t_scene = Instant::now();
         let scene = renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
@@ -2333,17 +2405,19 @@ struct OffscreenGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: GpuRenderer,
+    webgpu: WebGpuBackend,
     adapter_info: String,
 }
 
 impl OffscreenGpu {
     fn try_new() -> Option<Self> {
-        let (device, queue, adapter_info) = create_headless_gpu_opt()?;
+        let (device, queue, adapter_info, webgpu) = create_headless_gpu_full_opt()?;
         let renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         Some(Self {
             device,
             queue,
             renderer,
+            webgpu,
             adapter_info,
         })
     }
@@ -2360,6 +2434,7 @@ fn run_offscreen_server(
     let mut core = ShellCore::new(args, Some(bound_port), true);
     if let Some(ref g) = gpu {
         core.gpu_info = Some(g.adapter_info.clone());
+        core.webgpu_backend = Some(g.webgpu.clone());
     }
 
     let _watcher = if let Some(ref dir) = core.args.bundle_dir {
@@ -2386,8 +2461,10 @@ fn run_offscreen_server(
         let t = Instant::now();
         engine.sync_if_dirty();
         engine.finish_finite_animations();
+        engine.pump_for_offscreen();
         engine.finish_pending_fonts_for_offscreen();
         if let Some(g) = gpu.as_mut() {
+            sync_webgpu_external_textures(&mut g.renderer, &g.webgpu);
             let scene = g.renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
             let w = engine.width.round().max(1.0) as u32;
             let h = engine.height.round().max(1.0) as u32;
@@ -2427,6 +2504,9 @@ fn run_offscreen_server(
                 render_offscreen(&mut core, &mut gpu, &mut offscreen_saved);
             }
             Ok(ShellEvent::Devtools(req)) => {
+                if let Some(g) = gpu.as_mut() {
+                    sync_webgpu_external_textures(&mut g.renderer, &g.webgpu);
+                }
                 let gpu_ref = gpu
                     .as_mut()
                     .map(|g| (&g.device, &g.queue, &mut g.renderer));
@@ -2798,6 +2878,12 @@ fn spawn_engine_thread_with_config(
                     Ok(EngineMsg::SetGpuInfo(info)) => {
                         core.gpu_info = Some(info);
                     }
+                    Ok(EngineMsg::SetWebGpuBackend(backend)) => {
+                        core.webgpu_backend = Some(backend.clone());
+                        if let Some(engine) = core.engine.as_mut() {
+                            engine.js.set_webgpu_backend(backend);
+                        }
+                    }
                     Ok(EngineMsg::MarkPresented { frame_ms }) => {
                         core.stamp_presented();
                         core.metrics.record_frame(frame_ms);
@@ -3057,6 +3143,7 @@ impl WindowedApp {
         );
 
         let _ = engine_tx.send(EngineMsg::SetGpuInfo(gpu.adapter_info.clone()));
+        let _ = engine_tx.send(EngineMsg::SetWebGpuBackend(gpu.webgpu.clone()));
         let _ = engine_tx.send(EngineMsg::Resize {
             width: logical_w,
             height: logical_h,
@@ -3075,6 +3162,7 @@ impl WindowedApp {
             surface,
             config,
             renderer,
+            last_ext_tex_gen: 0,
             compositor: CompositorState::new(logical_w, logical_h, dpr),
             ime: ImeState::new(),
             a11y_active,
@@ -3187,6 +3275,9 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
         let _ = seed
             .engine_tx
             .send(EngineMsg::SetGpuInfo(gpu.adapter_info.clone()));
+        let _ = seed
+            .engine_tx
+            .send(EngineMsg::SetWebGpuBackend(gpu.webgpu.clone()));
         let _ = seed.engine_tx.send(EngineMsg::Resize {
             width: logical_w,
             height: logical_h,
@@ -3207,6 +3298,7 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
             surface,
             config,
             renderer,
+            last_ext_tex_gen: 0,
             compositor: CompositorState::new(logical_w, logical_h, dpr),
             ime: ImeState::new(),
             a11y_active: seed.a11y_active,
@@ -3309,6 +3401,7 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
                     if let Some(ref upd) = atlas_update {
                         slot.renderer.apply_atlas_update(&gpu.queue, upd);
                     }
+                    slot.sync_external_textures(&gpu.webgpu);
                     if !slot.compositor.active_layers.is_empty()
                         && slot.compositor.active_layers.len() == display_list.layers.len()
                     {
@@ -3631,6 +3724,7 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
                     if !commits.is_empty() {
                         let _ = slot.engine_tx.send(EngineMsg::ScrollSync(commits));
                     }
+                    slot.sync_external_textures(&gpu.webgpu);
                     if let Some(scene) = &slot.compositor.latest_scene {
                         let frame = match slot.surface.get_current_texture() {
                             wgpu::CurrentSurfaceTexture::Success(tex)

@@ -176,6 +176,7 @@ pub fn external_references() -> &'static [ExternalReference] {
             crate::web_apis::push_web_api_external_references(&mut v);
             crate::html_parser::push_html_parser_external_references(&mut v);
             crate::canvas2d::push_canvas2d_external_references(&mut v);
+            crate::webgpu::push_webgpu_external_references(&mut v);
 
             // Null terminator so CreateParams::external_references can borrow zero-copy.
             v.push(ExternalReference {
