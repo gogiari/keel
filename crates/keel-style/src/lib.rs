@@ -221,6 +221,7 @@ pub struct StyleEngine {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub dpr: f32,
+    dark_mode: bool,
     bundle_sheet: Option<DocumentStyleSheet>,
 }
 
@@ -258,6 +259,7 @@ impl StyleEngine {
             viewport_width: width,
             viewport_height: height,
             dpr,
+            dark_mode: false,
             bundle_sheet: None,
         };
         engine.add_stylesheet(UA_CSS, Origin::UserAgent);
@@ -331,6 +333,32 @@ impl StyleEngine {
         self.stylist
             .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
         self.stylist.flush(&StylesheetGuards::same(&guard));
+        true
+    }
+
+    pub fn is_dark_mode(&self) -> bool {
+        self.dark_mode
+    }
+
+    /// Updates Stylo's `prefers-color-scheme` media feature (`Light` / `Dark`), flushes
+    /// affected stylesheets, and marks the DOM dirty for restyling.
+    /// Returns `true` if the color scheme actually changed.
+    pub fn set_color_scheme(&mut self, dom: &mut Dom, dark: bool) -> bool {
+        if self.dark_mode == dark {
+            return false;
+        }
+        self.dark_mode = dark;
+        let scheme = if dark {
+            PrefersColorScheme::Dark
+        } else {
+            PrefersColorScheme::Light
+        };
+        let guard = self.shared_lock.read();
+        self.stylist.device_mut().set_color_scheme(scheme);
+        self.stylist
+            .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
+        self.stylist.flush(&StylesheetGuards::same(&guard));
+        dom.mark_all_dirty();
         true
     }
 
@@ -745,5 +773,73 @@ mod tests {
         let op_end = dom.node(toast).unwrap().computed_values().unwrap().get_effects().opacity;
         assert!((op_end - 1.0).abs() < 0.01, "expected settled opacity 1.0, got {op_end}");
         assert!(!engine.has_active_animations());
+    }
+
+    #[test]
+    fn set_color_scheme_switches_prefers_color_scheme_media_queries() {
+        let mut dom = Dom::new();
+        let mut engine = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        assert!(!engine.is_dark_mode());
+
+        engine.add_author_stylesheet(
+            r#"
+            .surface {
+                background-color: rgb(255, 255, 255);
+                color: rgb(15, 23, 42);
+            }
+            @media (prefers-color-scheme: dark) {
+                .surface {
+                    background-color: rgb(15, 23, 42);
+                    color: rgb(248, 250, 252);
+                }
+            }
+            "#,
+        );
+
+        let surface = dom.create_element("div");
+        dom.set_attribute(surface, "class", "surface");
+        dom.append_child(dom.body_id, surface);
+
+        engine.resolve(&mut dom);
+        assert_eq!(
+            dom.get_computed_style_property(surface, "background-color"),
+            "rgb(255, 255, 255)"
+        );
+        assert_eq!(
+            dom.get_computed_style_property(surface, "color"),
+            "rgb(15, 23, 42)"
+        );
+
+        // No-op when already Light
+        assert!(!engine.set_color_scheme(&mut dom, false));
+
+        // Flip to Dark
+        assert!(engine.set_color_scheme(&mut dom, true));
+        assert!(engine.is_dark_mode());
+        engine.resolve(&mut dom);
+        assert_eq!(
+            dom.get_computed_style_property(surface, "background-color"),
+            "rgb(15, 23, 42)"
+        );
+        assert_eq!(
+            dom.get_computed_style_property(surface, "color"),
+            "rgb(248, 250, 252)"
+        );
+
+        // No-op when already Dark
+        assert!(!engine.set_color_scheme(&mut dom, true));
+
+        // Flip back to Light
+        assert!(engine.set_color_scheme(&mut dom, false));
+        assert!(!engine.is_dark_mode());
+        engine.resolve(&mut dom);
+        assert_eq!(
+            dom.get_computed_style_property(surface, "background-color"),
+            "rgb(255, 255, 255)"
+        );
+        assert_eq!(
+            dom.get_computed_style_property(surface, "color"),
+            "rgb(15, 23, 42)"
+        );
     }
 }
