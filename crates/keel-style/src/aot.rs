@@ -33,6 +33,7 @@ pub struct PrecompiledStyleEntry {
     pub tag: String,
     pub class_name: String,
     pub computed: ServoArc<ComputedValues>,
+    pub pseudos: style::data::EagerPseudoStyles,
     pub taffy_style_block: taffy::Style<stylo_taffy::Atom>,
     pub taffy_style_flex_item: taffy::Style<stylo_taffy::Atom>,
     pub is_flex_or_grid: bool,
@@ -50,6 +51,7 @@ impl PrecompiledStyleEntry {
         tag: String,
         class_name: String,
         computed: ServoArc<ComputedValues>,
+        pseudos: style::data::EagerPseudoStyles,
         has_animations: bool,
         stylesheet_generation: u64,
     ) -> Self {
@@ -67,6 +69,7 @@ impl PrecompiledStyleEntry {
             tag,
             class_name,
             computed,
+            pseudos,
             taffy_style_block,
             taffy_style_flex_item,
             is_flex_or_grid,
@@ -206,6 +209,7 @@ where
     }
 
     data.styles.primary = Some(ServoArc::clone(&entry.computed));
+    data.styles.pseudos = entry.pseudos.clone();
     data.hint = RestyleHint::empty();
     aot_hits.fetch_add(1, Ordering::Relaxed);
     unsafe {
@@ -354,7 +358,10 @@ impl StyleEngine {
                 let mut sets = self.animations.sets.write();
                 sets.remove(&anim_key).is_some()
             };
-            if let Some(cv) = dom.node(probe_id).and_then(|n| n.computed_values()) {
+            if let Some(node) = dom.node(probe_id)
+                && let Some(cv) = node.computed_values()
+            {
+                let pseudos = node.stylo_data.borrow().styles.pseudos.clone();
                 let idx = sid as usize;
                 if self.aot_cache.entries.len() <= idx {
                     self.aot_cache.entries.resize(idx + 1, None);
@@ -363,6 +370,7 @@ impl StyleEngine {
                     tag,
                     class_name,
                     cv,
+                    pseudos,
                     has_animations,
                     current_gen,
                 ));

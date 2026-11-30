@@ -100,6 +100,18 @@ ul, ol {
     margin: 1em 0;
     padding-left: 40px;
 }
+ul {
+    list-style-type: disc;
+}
+ul ul {
+    list-style-type: circle;
+}
+ul ul ul {
+    list-style-type: square;
+}
+ol {
+    list-style-type: decimal;
+}
 strong, b {
     font-weight: 700;
 }
@@ -111,6 +123,10 @@ small {
 }
 code, kbd, samp, pre {
     font-family: monospace;
+}
+pre {
+    white-space: pre;
+    margin: 1em 0;
 }
 a, u, ins {
     text-decoration: underline;
@@ -146,6 +162,7 @@ input, textarea, select {
     font-size: 13.3333px;
 }
 input[type="checkbox"], input[type="radio"] {
+    appearance: auto;
     width: 13px;
     height: 13px;
     padding: 0;
@@ -233,8 +250,20 @@ pub struct StyleEngine {
     pub(crate) aot_cache: AotStyleCache,
 }
 
+fn init_stylo_prefs() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-variations.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.word-break.break-word.enabled", true);
+    });
+}
+
 impl StyleEngine {
     pub fn new(shared_lock: SharedRwLock, width: f32, height: f32, dpr: f32) -> Self {
+        init_stylo_prefs();
         let media_data = MediaData {
             media_type: MediaType::screen(),
             viewport_size: Size2D::new(width, height),
@@ -895,5 +924,52 @@ mod tests {
             dom.get_computed_style_property(surface, "color"),
             "rgb(15, 23, 42)"
         );
+    }
+
+    #[test]
+    fn ua_pre_list_style_and_pseudo_elements_resolve_via_stylo() {
+        let mut dom = Dom::new();
+        let mut engine = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        engine.add_author_stylesheet(
+            r#"
+            .score::after { content: "SCORE"; font-size: 13px; color: #eee4da; }
+            .chevron::before { content: "❯"; font-size: 22px; }
+            "#,
+        );
+        let pre = dom.create_element("pre");
+        let ul = dom.create_element("ul");
+        let ul_nested = dom.create_element("ul");
+        let ol = dom.create_element("ol");
+        let score = dom.create_element("div");
+        dom.set_attribute(score, "class", "score");
+        let chevron = dom.create_element("label");
+        dom.set_attribute(chevron, "class", "chevron");
+
+        dom.append_child(ul, ul_nested);
+        for el in [pre, ul, ol, score, chevron] {
+            dom.append_child(dom.body_id, el);
+        }
+
+        engine.resolve(&mut dom);
+
+        assert_eq!(dom.get_computed_style_property(pre, "white-space-collapse"), "preserve");
+        assert_eq!(dom.get_computed_style_property(pre, "text-wrap-mode"), "nowrap");
+        assert_eq!(dom.get_computed_style_property(ul, "list-style-type"), "disc");
+        assert_eq!(dom.get_computed_style_property(ul_nested, "list-style-type"), "circle");
+        assert_eq!(dom.get_computed_style_property(ol, "list-style-type"), "decimal");
+
+        let after_cv = dom
+            .node(score)
+            .unwrap()
+            .pseudo_computed_values(&style::selector_parser::PseudoElement::After)
+            .expect("::after pseudo style must resolve");
+        assert_eq!(after_cv.get_font().font_size.computed_size().px(), 13.0);
+
+        let before_cv = dom
+            .node(chevron)
+            .unwrap()
+            .pseudo_computed_values(&style::selector_parser::PseudoElement::Before)
+            .expect("::before pseudo style must resolve");
+        assert_eq!(before_cv.get_font().font_size.computed_size().px(), 22.0);
     }
 }
