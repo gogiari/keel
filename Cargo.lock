@@ -2156,19 +2156,28 @@ dependencies = [
 name = "keel-js"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cssparser",
  "flate2",
  "getrandom",
+ "image",
  "keel-dom",
  "keel-layout",
+ "keel-render",
  "keel-style",
+ "parley",
+ "png 0.18.1",
+ "pollster 1.0.3",
  "serde",
  "serde_json",
  "stylo",
  "stylo_dom",
  "stylo_traits",
+ "swash",
+ "tiny-skia",
  "url",
  "v8",
+ "wgpu",
 ]
 
 [[package]]

@@ -3392,9 +3392,744 @@
     }
   }
   class HTMLAnchorElement extends HTMLElement {}
+  // ---- Canvas 2D Web APIs (backed by Rust `tiny-skia` + `parley`/`swash` via `__keelCanvas`) ----
+  function _normalizeRoundRectRadii(radii) {
+    const parseOne = (r) => {
+      if (typeof r === 'number') {
+        if (!Number.isFinite(r) || r < 0) throw new RangeError('roundRect radius must be non-negative');
+        return [r, r];
+      }
+      if (r && typeof r === 'object') {
+        const x = Number(r.x ?? 0);
+        const y = Number(r.y ?? 0);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) {
+          throw new RangeError('roundRect radius must be non-negative');
+        }
+        return [x, y];
+      }
+      return [0, 0];
+    };
+    if (radii === undefined || radii === null) return [0, 0, 0, 0, 0, 0, 0, 0];
+    if (!Array.isArray(radii)) {
+      const [rx, ry] = parseOne(radii);
+      return [rx, ry, rx, ry, rx, ry, rx, ry];
+    }
+    const len = radii.length;
+    if (len === 0) return [0, 0, 0, 0, 0, 0, 0, 0];
+    if (len === 1) {
+      const a = parseOne(radii[0]);
+      return [a[0], a[1], a[0], a[1], a[0], a[1], a[0], a[1]];
+    }
+    if (len === 2) {
+      const a = parseOne(radii[0]);
+      const b = parseOne(radii[1]);
+      return [a[0], a[1], b[0], b[1], a[0], a[1], b[0], b[1]];
+    }
+    if (len === 3) {
+      const a = parseOne(radii[0]);
+      const b = parseOne(radii[1]);
+      const c = parseOne(radii[2]);
+      return [a[0], a[1], b[0], b[1], c[0], c[1], b[0], b[1]];
+    }
+    const a = parseOne(radii[0]);
+    const b = parseOne(radii[1]);
+    const c = parseOne(radii[2]);
+    const d = parseOne(radii[3]);
+    return [a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]];
+  }
+
+  class ImageData {
+    constructor(a, b, c, d) {
+      if (a instanceof Uint8ClampedArray) {
+        const sw = Math.trunc(Number(b));
+        if (!Number.isFinite(sw) || sw <= 0) {
+          throw new DOMException('ImageData width must be a positive integer', 'IndexSizeError');
+        }
+        if (a.length === 0 || a.length % 4 !== 0 || (a.length / 4) % sw !== 0) {
+          throw new DOMException('Invalid ImageData buffer length', 'IndexSizeError');
+        }
+        const computedH = (a.length / 4) / sw;
+        const sh = c !== undefined && typeof c !== 'object' ? Math.trunc(Number(c)) : computedH;
+        if (sh !== computedH) {
+          throw new DOMException('ImageData height does not match buffer length', 'IndexSizeError');
+        }
+        this.data = a;
+        this.width = sw;
+        this.height = sh;
+        const settings = typeof c === 'object' ? c : d;
+        this.colorSpace = (settings && settings.colorSpace) || 'srgb';
+      } else {
+        const sw = Math.trunc(Number(a));
+        const sh = Math.trunc(Number(b));
+        if (!Number.isFinite(sw) || sw <= 0 || !Number.isFinite(sh) || sh <= 0) {
+          throw new DOMException('ImageData dimensions must be positive integers', 'IndexSizeError');
+        }
+        this.width = sw;
+        this.height = sh;
+        this.data = new Uint8ClampedArray(sw * sh * 4);
+        this.colorSpace = (c && c.colorSpace) || 'srgb';
+      }
+    }
+  }
+
+  class CanvasGradient {
+    constructor(id) {
+      this._id = id >>> 0;
+    }
+    addColorStop(offset, color) {
+      const code = g.__keelCanvas.addColorStop(this._id, Number(offset), String(color));
+      if (code === -1) {
+        throw new DOMException('addColorStop offset must be between 0.0 and 1.0', 'IndexSizeError');
+      }
+      if (code === -2) {
+        throw new DOMException(`addColorStop invalid CSS color: ${color}`, 'SyntaxError');
+      }
+    }
+  }
+
+  class CanvasPattern {
+    setTransform() {}
+  }
+
+  class TextMetrics {
+    constructor(raw) {
+      this.width = raw[0] || 0;
+      this.actualBoundingBoxLeft = raw[1] || 0;
+      this.actualBoundingBoxRight = raw[2] || 0;
+      this.actualBoundingBoxAscent = raw[3] || 0;
+      this.actualBoundingBoxDescent = raw[4] || 0;
+      this.fontBoundingBoxAscent = raw[5] || 0;
+      this.fontBoundingBoxDescent = raw[6] || 0;
+      this.alphabeticBaseline = 0;
+      this.hangingBaseline = (raw[5] || 0) * 0.8;
+      this.ideographicBaseline = -(raw[6] || 0);
+      this.emHeightAscent = raw[5] || 0;
+      this.emHeightDescent = raw[6] || 0;
+    }
+  }
+
+  function _parseSvgPathIntoPath2D(path2d, d) {
+    const tokens = String(d).match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
+    if (!tokens) return;
+    let i = 0;
+    let cmd = '';
+    let cx = 0;
+    let cy = 0;
+    let sx = 0;
+    let sy = 0;
+    const nextNum = () => (i < tokens.length ? parseFloat(tokens[i++]) : 0);
+    while (i < tokens.length) {
+      if (/^[a-zA-Z]$/.test(tokens[i])) {
+        cmd = tokens[i++];
+      }
+      switch (cmd) {
+        case 'M': {
+          cx = nextNum(); cy = nextNum(); sx = cx; sy = cy;
+          path2d.moveTo(cx, cy);
+          cmd = 'L';
+          break;
+        }
+        case 'm': {
+          cx += nextNum(); cy += nextNum(); sx = cx; sy = cy;
+          path2d.moveTo(cx, cy);
+          cmd = 'l';
+          break;
+        }
+        case 'L': cx = nextNum(); cy = nextNum(); path2d.lineTo(cx, cy); break;
+        case 'l': cx += nextNum(); cy += nextNum(); path2d.lineTo(cx, cy); break;
+        case 'H': cx = nextNum(); path2d.lineTo(cx, cy); break;
+        case 'h': cx += nextNum(); path2d.lineTo(cx, cy); break;
+        case 'V': cy = nextNum(); path2d.lineTo(cx, cy); break;
+        case 'v': cy += nextNum(); path2d.lineTo(cx, cy); break;
+        case 'Q': {
+          const x1 = nextNum(), y1 = nextNum();
+          cx = nextNum(); cy = nextNum();
+          path2d.quadraticCurveTo(x1, y1, cx, cy);
+          break;
+        }
+        case 'q': {
+          const x1 = cx + nextNum(), y1 = cy + nextNum();
+          cx += nextNum(); cy += nextNum();
+          path2d.quadraticCurveTo(x1, y1, cx, cy);
+          break;
+        }
+        case 'C': {
+          const x1 = nextNum(), y1 = nextNum(), x2 = nextNum(), y2 = nextNum();
+          cx = nextNum(); cy = nextNum();
+          path2d.bezierCurveTo(x1, y1, x2, y2, cx, cy);
+          break;
+        }
+        case 'c': {
+          const x1 = cx + nextNum(), y1 = cy + nextNum(), x2 = cx + nextNum(), y2 = cy + nextNum();
+          cx += nextNum(); cy += nextNum();
+          path2d.bezierCurveTo(x1, y1, x2, y2, cx, cy);
+          break;
+        }
+        case 'Z':
+        case 'z':
+          path2d.closePath();
+          cx = sx; cy = sy;
+          cmd = '';
+          break;
+        default:
+          i++;
+          break;
+      }
+    }
+  }
+
+  class Path2D {
+    constructor(init) {
+      if (init instanceof Path2D) {
+        this._id = g.__keelCanvas.createPath2D(init._id);
+      } else {
+        this._id = g.__keelCanvas.createPath2D(0);
+        if (typeof init === 'string' && init.trim()) {
+          _parseSvgPathIntoPath2D(this, init);
+        }
+      }
+    }
+    closePath() { g.__keelCanvas.path2dOp(this._id, 0); }
+    moveTo(x, y) { g.__keelCanvas.path2dOp(this._id, 1, Number(x), Number(y)); }
+    lineTo(x, y) { g.__keelCanvas.path2dOp(this._id, 2, Number(x), Number(y)); }
+    quadraticCurveTo(cpx, cpy, x, y) {
+      g.__keelCanvas.path2dOp(this._id, 3, Number(cpx), Number(cpy), Number(x), Number(y));
+    }
+    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) {
+      g.__keelCanvas.path2dOp(
+        this._id, 4, Number(cp1x), Number(cp1y), Number(cp2x), Number(cp2y), Number(x), Number(y)
+      );
+    }
+    arc(x, y, r, startAngle, endAngle, counterclockwise = false) {
+      const rad = Number(r);
+      if (rad < 0) throw new DOMException('arc radius must be non-negative', 'IndexSizeError');
+      g.__keelCanvas.path2dOp(
+        this._id, 5, Number(x), Number(y), rad, Number(startAngle), Number(endAngle), !!counterclockwise
+      );
+    }
+    arcTo(x1, y1, x2, y2, r) {
+      const rad = Number(r);
+      if (rad < 0) throw new DOMException('arcTo radius must be non-negative', 'IndexSizeError');
+      g.__keelCanvas.path2dOp(this._id, 6, Number(x1), Number(y1), Number(x2), Number(y2), rad);
+    }
+    ellipse(x, y, rx, ry, rotation, startAngle, endAngle, counterclockwise = false) {
+      const nrx = Number(rx);
+      const nry = Number(ry);
+      if (nrx < 0 || nry < 0) throw new DOMException('ellipse radii must be non-negative', 'IndexSizeError');
+      g.__keelCanvas.path2dOp(
+        this._id, 7, Number(x), Number(y), nrx, nry, Number(rotation),
+        Number(startAngle), Number(endAngle), !!counterclockwise
+      );
+    }
+    rect(x, y, w, h) {
+      g.__keelCanvas.path2dOp(this._id, 8, Number(x), Number(y), Number(w), Number(h));
+    }
+    roundRect(x, y, w, h, radii = 0) {
+      const r = _normalizeRoundRectRadii(radii);
+      g.__keelCanvas.path2dOp(
+        this._id, 9, Number(x), Number(y), Number(w), Number(h),
+        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+      );
+    }
+    addPath(path, transform) {
+      if (!(path instanceof Path2D)) return;
+      const a = transform ? Number(transform.a ?? transform.m11 ?? 1) : 1;
+      const b = transform ? Number(transform.b ?? transform.m12 ?? 0) : 0;
+      const c = transform ? Number(transform.c ?? transform.m21 ?? 0) : 0;
+      const d = transform ? Number(transform.d ?? transform.m22 ?? 1) : 1;
+      const e = transform ? Number(transform.e ?? transform.m41 ?? 0) : 0;
+      const f = transform ? Number(transform.f ?? transform.m42 ?? 0) : 0;
+      g.__keelCanvas.path2dOp(this._id, 10, path._id, a, b, c, d, e, f);
+    }
+  }
+
+  function _defaultCanvas2dState() {
+    return {
+      fillStyle: '#000000',
+      strokeStyle: '#000000',
+      lineWidth: 1,
+      lineCap: 'butt',
+      lineJoin: 'miter',
+      miterLimit: 10,
+      lineDashOffset: 0,
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      font: '10px sans-serif',
+      textAlign: 'start',
+      textBaseline: 'alphabetic',
+      direction: 'ltr',
+      shadowColor: 'rgba(0, 0, 0, 0)',
+      shadowBlur: 0,
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'low',
+    };
+  }
+
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      this._canvas = canvas;
+      this._id = canvas._id;
+      this._state = _defaultCanvas2dState();
+      this._stack = [];
+    }
+    get canvas() { return this._canvas; }
+    getContextAttributes() {
+      return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false };
+    }
+    _onCanvasResize(w, h) {
+      this._state = _defaultCanvas2dState();
+      this._stack = [];
+      g.__keelCanvas.resize(this._id, w, h);
+    }
+
+    // ---- State stack ----
+    save() {
+      this._stack.push({ ...this._state });
+      g.__keelCanvas.save(this._id);
+    }
+    restore() {
+      if (this._stack.length > 0) {
+        this._state = this._stack.pop();
+        g.__keelCanvas.restore(this._id);
+      }
+    }
+    reset() {
+      this._state = _defaultCanvas2dState();
+      this._stack = [];
+      g.__keelCanvas.reset(this._id);
+    }
+
+    // ---- Transforms ----
+    translate(x, y) { g.__keelCanvas.translate(this._id, Number(x), Number(y)); }
+    rotate(angle) { g.__keelCanvas.rotate(this._id, Number(angle)); }
+    scale(sx, sy) { g.__keelCanvas.scale(this._id, Number(sx), Number(sy)); }
+    transform(a, b, c, d, e, f) {
+      g.__keelCanvas.transform(this._id, Number(a), Number(b), Number(c), Number(d), Number(e), Number(f));
+    }
+    setTransform(a, b, c, d, e, f) {
+      if (a && typeof a === 'object') {
+        const ma = Number(a.a ?? a.m11 ?? 1);
+        const mb = Number(a.b ?? a.m12 ?? 0);
+        const mc = Number(a.c ?? a.m21 ?? 0);
+        const md = Number(a.d ?? a.m22 ?? 1);
+        const me = Number(a.e ?? a.m41 ?? 0);
+        const mf = Number(a.f ?? a.m42 ?? 0);
+        g.__keelCanvas.setTransform(this._id, ma, mb, mc, md, me, mf);
+      } else if (arguments.length === 0) {
+        g.__keelCanvas.resetTransform(this._id);
+      } else {
+        g.__keelCanvas.setTransform(this._id, Number(a), Number(b), Number(c), Number(d), Number(e), Number(f));
+      }
+    }
+    resetTransform() { g.__keelCanvas.resetTransform(this._id); }
+    getTransform() {
+      const m = g.__keelCanvas.getTransform(this._id);
+      return new DOMMatrix(m);
+    }
+
+    // ---- Style properties ----
+    get fillStyle() { return this._state.fillStyle; }
+    set fillStyle(v) {
+      if (v instanceof CanvasGradient) {
+        if (g.__keelCanvas.setState(this._id, 1, v._id)) this._state.fillStyle = v;
+      } else if (typeof v === 'string' || (v !== null && v !== undefined)) {
+        const norm = g.__keelCanvas.setState(this._id, 0, String(v));
+        if (norm !== null) this._state.fillStyle = norm;
+      }
+    }
+    get strokeStyle() { return this._state.strokeStyle; }
+    set strokeStyle(v) {
+      if (v instanceof CanvasGradient) {
+        if (g.__keelCanvas.setState(this._id, 3, v._id)) this._state.strokeStyle = v;
+      } else if (typeof v === 'string' || (v !== null && v !== undefined)) {
+        const norm = g.__keelCanvas.setState(this._id, 2, String(v));
+        if (norm !== null) this._state.strokeStyle = norm;
+      }
+    }
+    get lineWidth() { return this._state.lineWidth; }
+    set lineWidth(v) {
+      const n = Number(v);
+      if (g.__keelCanvas.setState(this._id, 4, n)) this._state.lineWidth = n;
+    }
+    get lineCap() { return this._state.lineCap; }
+    set lineCap(v) {
+      const s = String(v);
+      if (g.__keelCanvas.setState(this._id, 5, s)) this._state.lineCap = s;
+    }
+    get lineJoin() { return this._state.lineJoin; }
+    set lineJoin(v) {
+      const s = String(v);
+      if (g.__keelCanvas.setState(this._id, 6, s)) this._state.lineJoin = s;
+    }
+    get miterLimit() { return this._state.miterLimit; }
+    set miterLimit(v) {
+      const n = Number(v);
+      if (g.__keelCanvas.setState(this._id, 7, n)) this._state.miterLimit = n;
+    }
+    get lineDashOffset() { return this._state.lineDashOffset; }
+    set lineDashOffset(v) {
+      const n = Number(v);
+      if (g.__keelCanvas.setState(this._id, 8, n)) this._state.lineDashOffset = n;
+    }
+    setLineDash(segments) {
+      if (!segments || typeof segments[Symbol.iterator] !== 'function') return;
+      g.__keelCanvas.setLineDash(this._id, Array.from(segments, Number));
+    }
+    getLineDash() {
+      return g.__keelCanvas.getLineDash(this._id);
+    }
+    get globalAlpha() { return this._state.globalAlpha; }
+    set globalAlpha(v) {
+      const n = Number(v);
+      if (g.__keelCanvas.setState(this._id, 9, n)) this._state.globalAlpha = n;
+    }
+    get globalCompositeOperation() { return this._state.globalCompositeOperation; }
+    set globalCompositeOperation(v) {
+      const s = String(v);
+      if (g.__keelCanvas.setState(this._id, 10, s)) this._state.globalCompositeOperation = s;
+    }
+    get font() { return this._state.font; }
+    set font(v) {
+      const s = String(v);
+      if (g.__keelCanvas.setState(this._id, 11, s)) this._state.font = s;
+    }
+    get textAlign() { return this._state.textAlign; }
+    set textAlign(v) {
+      const s = String(v);
+      if (g.__keelCanvas.setState(this._id, 12, s)) this._state.textAlign = s;
+    }
+    get textBaseline() { return this._state.textBaseline; }
+    set textBaseline(v) {
+      const s = String(v);
+      if (g.__keelCanvas.setState(this._id, 13, s)) this._state.textBaseline = s;
+    }
+    get direction() { return this._state.direction; }
+    set direction(v) {
+      const s = String(v);
+      if (s === 'ltr' || s === 'rtl' || s === 'inherit') this._state.direction = s;
+    }
+    get shadowColor() { return this._state.shadowColor; }
+    set shadowColor(v) {
+      const norm = g.__keelCanvas.setState(this._id, 14, String(v));
+      if (norm !== null) this._state.shadowColor = norm;
+    }
+    get shadowBlur() { return this._state.shadowBlur; }
+    set shadowBlur(v) {
+      const n = Number(v);
+      if (g.__keelCanvas.setState(this._id, 15, n)) this._state.shadowBlur = n;
+    }
+    get shadowOffsetX() { return this._state.shadowOffsetX; }
+    set shadowOffsetX(v) {
+      const n = Number(v);
+      if (g.__keelCanvas.setState(this._id, 16, n)) this._state.shadowOffsetX = n;
+    }
+    get shadowOffsetY() { return this._state.shadowOffsetY; }
+    set shadowOffsetY(v) {
+      const n = Number(v);
+      if (g.__keelCanvas.setState(this._id, 17, n)) this._state.shadowOffsetY = n;
+    }
+    get imageSmoothingEnabled() { return this._state.imageSmoothingEnabled; }
+    set imageSmoothingEnabled(v) {
+      const b = !!v;
+      if (g.__keelCanvas.setState(this._id, 18, b)) this._state.imageSmoothingEnabled = b;
+    }
+    get imageSmoothingQuality() { return this._state.imageSmoothingQuality; }
+    set imageSmoothingQuality(v) {
+      const s = String(v);
+      if (s === 'low' || s === 'medium' || s === 'high') this._state.imageSmoothingQuality = s;
+    }
+
+    // ---- Gradients & Patterns ----
+    createLinearGradient(x0, y0, x1, y1) {
+      const vals = [Number(x0), Number(y0), Number(x1), Number(y1)];
+      if (!vals.every(Number.isFinite)) {
+        throw new TypeError('createLinearGradient coordinates must be finite numbers');
+      }
+      return new CanvasGradient(g.__keelCanvas.createLinearGradient(vals[0], vals[1], vals[2], vals[3]));
+    }
+    createRadialGradient(x0, y0, r0, x1, y1, r1) {
+      const vals = [Number(x0), Number(y0), Number(r0), Number(x1), Number(y1), Number(r1)];
+      if (!vals.every(Number.isFinite)) {
+        throw new TypeError('createRadialGradient arguments must be finite numbers');
+      }
+      if (vals[2] < 0 || vals[5] < 0) {
+        throw new DOMException('createRadialGradient radii must be non-negative', 'IndexSizeError');
+      }
+      return new CanvasGradient(
+        g.__keelCanvas.createRadialGradient(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+      );
+    }
+    createPattern() {
+      return new CanvasPattern();
+    }
+
+    // ---- Rectangles ----
+    clearRect(x, y, w, h) { g.__keelCanvas.clearRect(this._id, Number(x), Number(y), Number(w), Number(h)); }
+    fillRect(x, y, w, h) { g.__keelCanvas.fillRect(this._id, Number(x), Number(y), Number(w), Number(h)); }
+    strokeRect(x, y, w, h) { g.__keelCanvas.strokeRect(this._id, Number(x), Number(y), Number(w), Number(h)); }
+
+    // ---- Paths ----
+    beginPath() { g.__keelCanvas.beginPath(this._id); }
+    closePath() { g.__keelCanvas.closePath(this._id); }
+    moveTo(x, y) { g.__keelCanvas.moveTo(this._id, Number(x), Number(y)); }
+    lineTo(x, y) { g.__keelCanvas.lineTo(this._id, Number(x), Number(y)); }
+    quadraticCurveTo(cpx, cpy, x, y) {
+      g.__keelCanvas.quadraticCurveTo(this._id, Number(cpx), Number(cpy), Number(x), Number(y));
+    }
+    bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y) {
+      g.__keelCanvas.bezierCurveTo(
+        this._id, Number(cp1x), Number(cp1y), Number(cp2x), Number(cp2y), Number(x), Number(y)
+      );
+    }
+    arc(x, y, r, startAngle, endAngle, counterclockwise = false) {
+      const rad = Number(r);
+      if (rad < 0) throw new DOMException('arc radius must be non-negative', 'IndexSizeError');
+      g.__keelCanvas.arc(
+        this._id, Number(x), Number(y), rad, Number(startAngle), Number(endAngle), !!counterclockwise
+      );
+    }
+    arcTo(x1, y1, x2, y2, r) {
+      const rad = Number(r);
+      if (rad < 0) throw new DOMException('arcTo radius must be non-negative', 'IndexSizeError');
+      g.__keelCanvas.arcTo(this._id, Number(x1), Number(y1), Number(x2), Number(y2), rad);
+    }
+    ellipse(x, y, rx, ry, rotation, startAngle, endAngle, counterclockwise = false) {
+      const nrx = Number(rx);
+      const nry = Number(ry);
+      if (nrx < 0 || nry < 0) throw new DOMException('ellipse radii must be non-negative', 'IndexSizeError');
+      g.__keelCanvas.ellipse(
+        this._id, Number(x), Number(y), nrx, nry, Number(rotation),
+        Number(startAngle), Number(endAngle), !!counterclockwise
+      );
+    }
+    rect(x, y, w, h) { g.__keelCanvas.rect(this._id, Number(x), Number(y), Number(w), Number(h)); }
+    roundRect(x, y, w, h, radii = 0) {
+      const r = _normalizeRoundRectRadii(radii);
+      g.__keelCanvas.roundRect(
+        this._id, Number(x), Number(y), Number(w), Number(h),
+        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+      );
+    }
+    fill(pathOrRule, maybeRule) {
+      let pathId = 0;
+      let rule = 'nonzero';
+      if (pathOrRule instanceof Path2D) {
+        pathId = pathOrRule._id;
+        if (maybeRule !== undefined) rule = String(maybeRule);
+      } else if (pathOrRule !== undefined) {
+        rule = String(pathOrRule);
+      }
+      g.__keelCanvas.fill(this._id, rule === 'evenodd', pathId);
+    }
+    stroke(path) {
+      const pathId = path instanceof Path2D ? path._id : 0;
+      g.__keelCanvas.stroke(this._id, pathId);
+    }
+    clip(pathOrRule, maybeRule) {
+      let pathId = 0;
+      let rule = 'nonzero';
+      if (pathOrRule instanceof Path2D) {
+        pathId = pathOrRule._id;
+        if (maybeRule !== undefined) rule = String(maybeRule);
+      } else if (pathOrRule !== undefined) {
+        rule = String(pathOrRule);
+      }
+      g.__keelCanvas.clip(this._id, rule === 'evenodd', pathId);
+    }
+    isPointInPath(a, b, c, d) {
+      if (a instanceof Path2D) {
+        const rule = d !== undefined ? String(d) : 'nonzero';
+        return g.__keelCanvas.isPointInPath(this._id, Number(b), Number(c), rule === 'evenodd', a._id);
+      }
+      const rule = c !== undefined ? String(c) : 'nonzero';
+      return g.__keelCanvas.isPointInPath(this._id, Number(a), Number(b), rule === 'evenodd', 0);
+    }
+
+    // ---- Text ----
+    measureText(text) {
+      const raw = g.__keelCanvas.measureText(this._id, String(text));
+      return new TextMetrics(raw);
+    }
+    fillText(text, x, y, maxWidth) {
+      if (maxWidth === undefined) {
+        g.__keelCanvas.fillText(this._id, String(text), Number(x), Number(y));
+      } else {
+        g.__keelCanvas.fillText(this._id, String(text), Number(x), Number(y), Number(maxWidth));
+      }
+    }
+    strokeText(text, x, y, maxWidth) {
+      if (maxWidth === undefined) {
+        g.__keelCanvas.strokeText(this._id, String(text), Number(x), Number(y));
+      } else {
+        g.__keelCanvas.strokeText(this._id, String(text), Number(x), Number(y), Number(maxWidth));
+      }
+    }
+
+    // ---- Pixel manipulation ----
+    createImageData(swOrData, sh) {
+      if (swOrData instanceof ImageData) {
+        return new ImageData(swOrData.width, swOrData.height);
+      }
+      return new ImageData(Math.abs(Math.trunc(Number(swOrData))), Math.abs(Math.trunc(Number(sh))));
+    }
+    getImageData(sx, sy, sw, sh) {
+      let x = Math.trunc(Number(sx));
+      let y = Math.trunc(Number(sy));
+      let w = Math.trunc(Number(sw));
+      let h = Math.trunc(Number(sh));
+      if (w === 0 || h === 0) {
+        throw new DOMException('getImageData width and height must be non-zero', 'IndexSizeError');
+      }
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+      const imgData = new ImageData(w, h);
+      g.__keelCanvas.getImageData(this._id, x, y, w, h, imgData.data);
+      return imgData;
+    }
+    putImageData(imageData, dx, dy, dirtyX, dirtyY, dirtyWidth, dirtyHeight) {
+      if (!(imageData instanceof ImageData)) {
+        throw new TypeError('putImageData expects an ImageData instance');
+      }
+      const x = Math.trunc(Number(dx));
+      const y = Math.trunc(Number(dy));
+      const rx = dirtyX !== undefined ? Math.trunc(Number(dirtyX)) : 0;
+      const ry = dirtyY !== undefined ? Math.trunc(Number(dirtyY)) : 0;
+      const rw = dirtyWidth !== undefined ? Math.trunc(Number(dirtyWidth)) : imageData.width;
+      const rh = dirtyHeight !== undefined ? Math.trunc(Number(dirtyHeight)) : imageData.height;
+      g.__keelCanvas.putImageData(
+        this._id, imageData.data, imageData.width, imageData.height, x, y, rx, ry, rw, rh
+      );
+    }
+
+    // ---- drawImage (3 / 5 / 9-arg overloads for HTMLCanvasElement & HTMLImageElement) ----
+    drawImage(source, ...args) {
+      if (!source) return;
+      let isCanvas = false;
+      let srcW = 0;
+      let srcH = 0;
+      if (source instanceof HTMLCanvasElement) {
+        isCanvas = true;
+        srcW = source.width;
+        srcH = source.height;
+      } else if (source instanceof HTMLImageElement) {
+        srcW = source.naturalWidth;
+        srcH = source.naturalHeight;
+      } else {
+        return;
+      }
+      if (srcW <= 0 || srcH <= 0) return;
+
+      let sx = 0, sy = 0, sw = srcW, sh = srcH;
+      let dx = 0, dy = 0, dw = srcW, dh = srcH;
+      if (args.length === 2) {
+        dx = Number(args[0]);
+        dy = Number(args[1]);
+      } else if (args.length === 4) {
+        dx = Number(args[0]);
+        dy = Number(args[1]);
+        dw = Number(args[2]);
+        dh = Number(args[3]);
+      } else if (args.length >= 8) {
+        sx = Number(args[0]);
+        sy = Number(args[1]);
+        sw = Number(args[2]);
+        sh = Number(args[3]);
+        dx = Number(args[4]);
+        dy = Number(args[5]);
+        dw = Number(args[6]);
+        dh = Number(args[7]);
+      } else {
+        throw new TypeError('drawImage requires 3, 5, or 9 arguments');
+      }
+
+      if (isCanvas) {
+        g.__keelCanvas.drawImageCanvas(this._id, source._id, sx, sy, sw, sh, dx, dy, dw, dh);
+      } else {
+        g.__keelCanvas.drawImageSrc(this._id, source.src, sx, sy, sw, sh, dx, dy, dw, dh);
+      }
+    }
+  }
+
   class HTMLImageElement extends HTMLElement {
+    constructor(id, tag) {
+      super(id, tag);
+      this._naturalWidth = 0;
+      this._naturalHeight = 0;
+      this._complete = true;
+      this._probedSrc = '';
+      this._loadGen = 0;
+      this._loadSucceeded = false;
+    }
+    _probeSrc(src, dispatchEvents) {
+      const s = String(src ?? '');
+      this._probedSrc = s;
+      this._loadGen++;
+      const gen = this._loadGen;
+      if (!s.trim()) {
+        this._naturalWidth = 0;
+        this._naturalHeight = 0;
+        this._complete = true;
+        this._loadSucceeded = false;
+        return;
+      }
+      const dims = g.__keelCanvas && this._id >= 0 ? g.__keelCanvas.probeImage(this._id, s) : null;
+      if (dims && dims[0] > 0 && dims[1] > 0) {
+        this._naturalWidth = dims[0];
+        this._naturalHeight = dims[1];
+        this._complete = true;
+        this._loadSucceeded = true;
+        if (dispatchEvents) {
+          g.queueMicrotask(() => {
+            if (this._loadGen === gen) {
+              this.dispatchEvent(new Event('load'));
+            }
+          });
+        }
+      } else {
+        this._naturalWidth = 0;
+        this._naturalHeight = 0;
+        this._complete = true;
+        this._loadSucceeded = false;
+        if (dispatchEvents) {
+          g.queueMicrotask(() => {
+            if (this._loadGen === gen) {
+              this.dispatchEvent(new Event('error'));
+            }
+          });
+        }
+      }
+    }
+    _ensureProbed() {
+      const attrSrc = this.getAttribute('src') || '';
+      if (attrSrc !== this._probedSrc) {
+        this._probeSrc(attrSrc, false);
+      }
+    }
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      if (String(name).toLowerCase() === 'src') {
+        this._probeSrc(String(value ?? ''), true);
+      }
+    }
+    removeAttribute(name) {
+      super.removeAttribute(name);
+      if (String(name).toLowerCase() === 'src') {
+        this._naturalWidth = 0;
+        this._naturalHeight = 0;
+        this._complete = true;
+        this._probedSrc = '';
+        this._loadSucceeded = false;
+        this._loadGen++;
+      }
+    }
     get src() { return this.getAttribute('src') || ''; }
     set src(v) { this.setAttribute('src', String(v ?? '')); }
+    get currentSrc() {
+      this._ensureProbed();
+      return this._loadSucceeded ? this.src : '';
+    }
     get alt() { return this.getAttribute('alt') || ''; }
     set alt(v) { this.setAttribute('alt', String(v ?? '')); }
     get crossOrigin() { return this.getAttribute('crossorigin'); }
@@ -3412,7 +4147,8 @@
         const n = parseInt(a, 10);
         if (Number.isFinite(n) && n >= 0) return n;
       }
-      return this._id >= 0 ? Math.round(g.__keel.getRectW(this._id)) : 0;
+      const rw = this._id >= 0 ? Math.round(g.__keel.getRectW(this._id)) : 0;
+      return rw > 0 ? rw : this.naturalWidth;
     }
     set width(v) {
       const n = Math.max(0, Math.trunc(Number(v) || 0));
@@ -3424,33 +4160,31 @@
         const n = parseInt(a, 10);
         if (Number.isFinite(n) && n >= 0) return n;
       }
-      return this._id >= 0 ? Math.round(g.__keel.getRectH(this._id)) : 0;
+      const rh = this._id >= 0 ? Math.round(g.__keel.getRectH(this._id)) : 0;
+      return rh > 0 ? rh : this.naturalHeight;
     }
     set height(v) {
       const n = Math.max(0, Math.trunc(Number(v) || 0));
       this.setAttribute('height', String(n));
     }
     get naturalWidth() {
-      const a = this.getAttribute('width');
-      if (a !== null) {
-        const n = parseInt(a, 10);
-        if (Number.isFinite(n) && n >= 0) return n;
-      }
-      return 0;
+      this._ensureProbed();
+      return this._naturalWidth;
     }
     get naturalHeight() {
-      const a = this.getAttribute('height');
-      if (a !== null) {
-        const n = parseInt(a, 10);
-        if (Number.isFinite(n) && n >= 0) return n;
-      }
-      return 0;
+      this._ensureProbed();
+      return this._naturalHeight;
     }
     get complete() {
-      return true;
+      this._ensureProbed();
+      return this._complete;
     }
     decode() {
-      return Promise.resolve();
+      this._ensureProbed();
+      if (this._loadSucceeded || !this.src.trim()) {
+        return Promise.resolve();
+      }
+      return Promise.reject(new DOMException('The source image cannot be decoded.', 'EncodingError'));
     }
   }
   function Image(width, height) {
@@ -3460,6 +4194,17 @@
     return img;
   }
   class HTMLCanvasElement extends HTMLElement {
+    constructor(id, tag) {
+      super(id, tag);
+      this._ctx2d = null;
+    }
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      const k = String(name).toLowerCase();
+      if ((k === 'width' || k === 'height') && this._ctx2d) {
+        this._ctx2d._onCanvasResize(this.width, this.height);
+      }
+    }
     get width() {
       const a = this.getAttribute('width');
       if (a !== null) {
@@ -3484,8 +4229,29 @@
       const n = Math.max(0, Math.trunc(Number(v) || 0));
       this.setAttribute('height', String(n));
     }
-    getContext() { return null; }
-    toDataURL() { return 'data:,'; }
+    getContext(contextType, options) {
+      const t = String(contextType || '').toLowerCase();
+      if (t === '2d') {
+        if (!this._ctx2d) {
+          g.__keelCanvas.ensureSurface(this._id, this.width, this.height);
+          this._ctx2d = new CanvasRenderingContext2D(this);
+        }
+        return this._ctx2d;
+      }
+      if (t === 'webgpu') {
+        return typeof g.__keelGetWebGpuContext === 'function'
+          ? g.__keelGetWebGpuContext(this, options)
+          : null;
+      }
+      return null;
+    }
+    toDataURL(type = 'image/png', quality) {
+      const w = this.width;
+      const h = this.height;
+      if (w <= 0 || h <= 0) return 'data:,';
+      g.__keelCanvas.ensureSurface(this._id, w, h);
+      return g.__keelCanvas.toDataURL(this._id, String(type || 'image/png'), quality);
+    }
   }
   class HTMLStyleElement extends HTMLElement {}
   class HTMLIFrameElement extends HTMLElement {}
@@ -5912,6 +6678,12 @@
   g.HTMLImageElement = HTMLImageElement;
   g.Image = Image;
   g.HTMLCanvasElement = HTMLCanvasElement;
+  g.CanvasRenderingContext2D = CanvasRenderingContext2D;
+  g.Path2D = Path2D;
+  g.ImageData = ImageData;
+  g.CanvasGradient = CanvasGradient;
+  g.CanvasPattern = CanvasPattern;
+  g.TextMetrics = TextMetrics;
   g.HTMLStyleElement = HTMLStyleElement;
   g.HTMLIFrameElement = HTMLIFrameElement;
   g.HTMLDialogElement = HTMLDialogElement;
