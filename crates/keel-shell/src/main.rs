@@ -1,36 +1,38 @@
 mod a11y;
+mod compositor_loop;
 mod devtools;
 mod hmr;
+mod ime;
 mod inspect;
 mod platform;
 mod scroll_physics;
 
+use crate::a11y::A11yAction;
+use crate::compositor_loop::{CompositorState, EngineMsg, SceneFrame, ShellEvent, ShellSink};
 use crate::devtools::{DevRequest, DevtoolsSink};
 use crate::hmr::{HmrRecord, Manifest, now_ms, refresh_error_message};
-use keel_dom::Dom;
+use crate::ime::{ImeAction, ImeState};
+use accesskit::{Action as AkAction, ActionData as AkActionData, ActionRequest as AkActionRequest, TreeId as AkTreeId};
+use keel_dom::{Dom, NodeId};
 use keel_js::{JsRuntime, KeyEventInit, V8Runtime};
-use keel_layout::{TextContext, hit_test, layout_document};
-use keel_render::{GpuRenderer, write_png};
+use keel_layout::{
+    ImeVisualMetrics, TextContext, hit_test, hit_test_nearest_scroll_container,
+    hit_test_scroll_container, layout_document,
+};
+use keel_render::{AtlasUpdate, CompositorLayer, DisplayList, GpuRenderer, SceneBuilder, write_png};
 use keel_style::StyleEngine;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Modifiers, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
-
-pub enum UserEvent {
-    ManifestChanged,
-    Devtools(DevRequest),
-    OffscreenFrame,
-    #[allow(dead_code)]
-    Shutdown,
-}
 
 enum HeadlessAction {
     ClickId(String),
@@ -50,6 +52,7 @@ struct CliArgs {
     title: Option<String>,
     actions: Vec<HeadlessAction>,
     bench: bool,
+    bench_present: Option<usize>,
     width: u32,
     height: u32,
     width_set: bool,
@@ -75,6 +78,7 @@ impl Default for CliArgs {
             title: None,
             actions: Vec::new(),
             bench: false,
+            bench_present: None,
             width: 1120,
             height: 740,
             width_set: false,
@@ -115,6 +119,13 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--bench" => out.bench = true,
+            "--bench-present" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                    out.bench_present = Some(v.max(1));
+                } else {
+                    out.bench_present = Some(60);
+                }
+            }
             "--width" => {
                 if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
                     out.width = v;
@@ -512,6 +523,166 @@ impl KeelEngine {
         self.sync_if_dirty();
         res
     }
+
+    fn resize(&mut self, width: f32, height: f32, dpr: f32) {
+        self.width = width.max(1.0);
+        self.height = height.max(1.0);
+        self.dpr = dpr.max(0.5);
+        self.style.set_viewport(self.width, self.height, self.dpr);
+        self.style.resolve(&mut self.dom);
+        layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+        self.last_gen = self.dom.generation;
+        let w = self.width;
+        let h = self.height;
+        let scale = self.dpr;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let _ = self.js.with_layout_context(style, text, w, h, |rt| {
+            rt.notify_viewport_resize(dom, w, h, scale)
+        });
+        self.sync_if_dirty();
+    }
+
+    fn ime_allowed(&self) -> bool {
+        self.dom
+            .active_element
+            .is_some_and(|id| self.dom.is_ime_editable(id))
+    }
+
+    fn ime_metrics(&self) -> Option<ImeVisualMetrics> {
+        self.text.ime_visual_metrics()
+    }
+
+    fn focus_node(&mut self, id: NodeId) -> bool {
+        let script = format!(
+            "(function(tid){{var s=[document.body];while(s.length){{var n=s.pop();if(n&&n._id===tid){{if(typeof n.focus==='function')n.focus();return true;}}for(var c=n&&n.firstElementChild;c;c=c.nextElementSibling)s.push(c);}}return false;}})({id})"
+        );
+        let _ = self.eval_string(&script, "keel://focus");
+        self.dom.set_focus(Some(id));
+        self.dom.mark_dirty_up(id);
+        self.dom.bump();
+        self.sync_if_dirty()
+    }
+
+    fn dispatch_ime(&mut self, action: &ImeAction) -> Result<bool, String> {
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let res = self.js.with_layout_context(style, text, w, h, |rt| match action {
+            ImeAction::Preedit { text, cursor_bytes } => {
+                rt.dispatch_ime_preedit(dom, text, *cursor_bytes)
+            }
+            ImeAction::Commit(text) => rt.dispatch_ime_commit(dom, text),
+            ImeAction::Cancel => rt.dispatch_ime_cancel(dom),
+        });
+        let dirty = self.sync_if_dirty();
+        res.map(|()| dirty)
+    }
+
+    /// Applies clamped scroll offset `(left, top)` to `target_id`, refreshes layout rects,
+    /// and optionally dispatches a DOM `scroll` event.
+    /// Returns `(clamped_offset, scroll_changed, js_mutated_dom)`.
+    fn apply_scroll_offset(
+        &mut self,
+        target_id: NodeId,
+        left: f32,
+        top: f32,
+        dispatch_event: bool,
+    ) -> ([f32; 2], bool, bool) {
+        let (clamped, scroll_changed) = self.dom.set_scroll_offset(target_id, left, top);
+        if scroll_changed {
+            layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+            self.last_gen = self.dom.generation;
+            self.js.mark_layout_generation(self.dom.generation);
+        }
+        let gen_before_js = self.dom.generation;
+        if dispatch_event {
+            let w = self.width;
+            let h = self.height;
+            let dom = &mut self.dom;
+            let style = &mut self.style;
+            let text = &mut self.text;
+            let _ = self.js.with_layout_context(style, text, w, h, |rt| {
+                rt.dispatch_scroll(dom, target_id, clamped[0], clamped[1])
+            });
+            self.sync_if_dirty();
+        }
+        let js_mutated = self.dom.generation != gen_before_js;
+        (clamped, scroll_changed, js_mutated)
+    }
+
+    /// Executes an AccessKit `A11yAction` on the DOM/JS runtime.
+    /// Returns `(scene_changed, scroll_overrides)`.
+    fn apply_a11y_action(&mut self, action: &A11yAction) -> (bool, Vec<(NodeId, [f32; 2])>) {
+        match action {
+            A11yAction::Click(node_id) => {
+                let r = self.dom.get_bounding_client_rect(*node_id);
+                let cx = r.x + r.width * 0.5;
+                let cy = r.y + r.height * 0.5;
+                let w = self.width;
+                let h = self.height;
+                let dom = &mut self.dom;
+                let style = &mut self.style;
+                let text = &mut self.text;
+                let _ = self.js.with_layout_context(style, text, w, h, |rt| {
+                    rt.dispatch_click_sequence(dom, *node_id, cx, cy, 0)
+                });
+                let dirty = self.sync_if_dirty();
+                (dirty || true, Vec::new())
+            }
+            A11yAction::Focus(node_id) => {
+                self.focus_node(*node_id);
+                (true, Vec::new())
+            }
+            A11yAction::SetValue { node_id, value } => {
+                self.dom.set_input_value(*node_id, value);
+                let val_json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
+                let script = format!(
+                    "(function(tid,val){{var s=[document.body];while(s.length){{var n=s.pop();if(n&&n._id===tid){{n.value=val;n.dispatchEvent(new InputEvent('input',{{bubbles:true,data:val,inputType:'insertReplacementText'}}));return true;}}for(var c=n&&n.firstElementChild;c;c=c.nextElementSibling)s.push(c);}}return false;}})({node_id},{val_json})"
+                );
+                let _ = self.eval_string(&script, "keel://a11y-set-value");
+                self.sync_if_dirty();
+                (true, Vec::new())
+            }
+            A11yAction::ScrollIntoView(node_id) => {
+                let target_rect = self.dom.get_bounding_client_rect(*node_id);
+                let mut cur = self.dom.parent_of(*node_id);
+                let mut overrides = Vec::new();
+                while let Some(anc) = cur {
+                    if self.dom.is_scrollable(anc) {
+                        let view = self
+                            .dom
+                            .node(anc)
+                            .map(|n| n.padding_box_rect())
+                            .unwrap_or_default();
+                        let off = self.dom.scroll_offset(anc);
+                        let mut new_x = off[0];
+                        let mut new_y = off[1];
+                        if target_rect.y < view.y {
+                            new_y -= view.y - target_rect.y;
+                        } else if target_rect.y + target_rect.height > view.y + view.height {
+                            new_y += (target_rect.y + target_rect.height) - (view.y + view.height);
+                        }
+                        if target_rect.x < view.x {
+                            new_x -= view.x - target_rect.x;
+                        } else if target_rect.x + target_rect.width > view.x + view.width {
+                            new_x += (target_rect.x + target_rect.width) - (view.x + view.width);
+                        }
+                        let (clamped, changed, _) = self.apply_scroll_offset(anc, new_x, new_y, true);
+                        if changed {
+                            overrides.push((anc, clamped));
+                        }
+                        break;
+                    }
+                    cur = self.dom.parent_of(anc);
+                }
+                (!overrides.is_empty(), overrides)
+            }
+        }
+    }
 }
 
 struct BootMetrics {
@@ -593,6 +764,9 @@ fn percentile(values: &VecDeque<f64>, p: f64) -> f64 {
 struct ShellCore {
     args: CliArgs,
     engine: Option<KeelEngine>,
+    scene_builder: SceneBuilder,
+    last_synced_scroll: HashMap<NodeId, [f32; 2]>,
+    pending_scroll_overrides: Vec<(NodeId, [f32; 2])>,
     build_id: Option<String>,
     css_hash: String,
     js_hash: String,
@@ -613,6 +787,9 @@ impl ShellCore {
         Self {
             args,
             engine: None,
+            scene_builder: SceneBuilder::new(),
+            last_synced_scroll: HashMap::new(),
+            pending_scroll_overrides: Vec::new(),
             build_id: None,
             css_hash: String::new(),
             js_hash: String::new(),
@@ -627,6 +804,65 @@ impl ShellCore {
             gpu_info: None,
             offscreen,
         }
+    }
+
+    fn window_title(&self) -> String {
+        self.args
+            .title
+            .clone()
+            .unwrap_or_else(|| "Keel Native Web Engine".to_string())
+    }
+
+    /// Builds an immutable `SceneFrame` on the Engine Thread (including incremental glyph atlas
+    /// rows, IME visual metrics, programmatic scroll overrides, and optional AccessKit tree when
+    /// an OS assistive technology is active).
+    fn build_scene_frame(&mut self, include_a11y: bool) -> Option<SceneFrame> {
+        let title = self.window_title();
+        let engine = self.engine.as_mut()?;
+        engine.sync_if_dirty();
+        let display_list = self
+            .scene_builder
+            .build_scene(&engine.dom, &engine.text, engine.dpr);
+        let atlas_update = self.scene_builder.take_atlas_update();
+
+        let mut scroll_overrides = std::mem::take(&mut self.pending_scroll_overrides);
+        for layer in &display_list.layers {
+            let cur = layer.scroll_offset;
+            let prev = self.last_synced_scroll.get(&layer.node_id).copied();
+            if let Some(p) = prev {
+                if (p[0] - cur[0]).abs() > 1e-3 || (p[1] - cur[1]).abs() > 1e-3 {
+                    if !scroll_overrides.iter().any(|(nid, _)| *nid == layer.node_id) {
+                        scroll_overrides.push((layer.node_id, cur));
+                    }
+                    self.last_synced_scroll.insert(layer.node_id, cur);
+                }
+            } else {
+                self.last_synced_scroll.insert(layer.node_id, cur);
+            }
+        }
+
+        let a11y_tree = if include_a11y {
+            Some(a11y::build_tree_update(
+                &engine.dom,
+                &title,
+                engine.dpr as f64,
+            ))
+        } else {
+            None
+        };
+
+        Some(SceneFrame {
+            display_list: Arc::new(display_list),
+            atlas_update,
+            width: engine.width,
+            height: engine.height,
+            dpr: engine.dpr,
+            ime_allowed: engine.ime_allowed(),
+            ime_metrics: engine.ime_metrics(),
+            a11y_tree,
+            scroll_overrides,
+            has_pending_present: !self.pending_present.is_empty(),
+        })
     }
 
     fn drain_engine_logs(&mut self) {
@@ -1264,15 +1500,14 @@ impl ShellCore {
                 let Some(id) = inspect::resolve_node_id(&engine.dom, args.get("id")) else {
                     return (json!({ "ok": false, "error": "node not found" }), false);
                 };
-                let script = format!(
-                    "(function(tid){{var s=[document.body];while(s.length){{var n=s.pop();if(n&&n._id===tid){{if(typeof n.focus==='function')n.focus();return true;}}for(var c=n&&n.firstElementChild;c;c=c.nextElementSibling)s.push(c);}}return false;}})({id})"
-                );
-                let _ = engine.eval_string(&script, "keel://devtools-focus");
-                engine.dom.set_focus(Some(id));
-                let _ = engine.sync_if_dirty();
+                engine.focus_node(id);
                 let focused = engine.dom.active_element;
+                let ime_allowed = engine.ime_allowed();
                 self.drain_engine_logs();
-                (json!({ "ok": true, "focused": focused }), true)
+                (
+                    json!({ "ok": true, "focused": focused, "imeAllowed": ime_allowed }),
+                    true,
+                )
             }
             "blur" => {
                 let Some(engine) = self.engine.as_mut() else {
@@ -1357,12 +1592,199 @@ impl ShellCore {
                 self.drain_engine_logs();
                 (json!({ "ok": true, "typed": text, "focused": focused }), true)
             }
+            "scroll" => {
+                let Some(engine) = self.engine.as_mut() else {
+                    return (json!({ "ok": false, "error": "no app loaded" }), false);
+                };
+                engine.sync_if_dirty();
+                let dx = args.get("dx").and_then(|v| v.as_f64()).map(|v| v as f32);
+                let dy = args.get("dy").and_then(|v| v.as_f64()).map(|v| v as f32);
+                let left = args.get("left").and_then(|v| v.as_f64()).map(|v| v as f32);
+                let top = args.get("top").and_then(|v| v.as_f64()).map(|v| v as f32);
+
+                let target_id = if args.get("id").is_some() {
+                    inspect::resolve_node_id(&engine.dom, args.get("id"))
+                } else if let (Some(x), Some(y)) = (
+                    args.get("x").and_then(|v| v.as_f64()),
+                    args.get("y").and_then(|v| v.as_f64()),
+                ) {
+                    let probe_dx = dx.unwrap_or(0.0);
+                    let probe_dy = dy.unwrap_or(0.0);
+                    hit_test_scroll_container(&engine.dom, x as f32, y as f32, probe_dx, probe_dy)
+                        .or_else(|| hit_test_nearest_scroll_container(&engine.dom, x as f32, y as f32))
+                } else {
+                    find_first_scrollable(&engine.dom, engine.dom.body_id)
+                        .or(Some(engine.dom.body_id))
+                };
+
+                let Some(target_id) = target_id else {
+                    return (
+                        json!({ "ok": false, "error": "scroll target not found" }),
+                        false,
+                    );
+                };
+
+                let cur = engine.dom.scroll_offset(target_id);
+                let next_left = left.unwrap_or(cur[0] + dx.unwrap_or(0.0));
+                let next_top = top.unwrap_or(cur[1] + dy.unwrap_or(0.0));
+                let (clamped, changed, _) =
+                    engine.apply_scroll_offset(target_id, next_left, next_top, true);
+                let max = engine.dom.max_scroll_offset(target_id);
+                let scroll_size = engine.dom.scroll_size(target_id);
+                let client_size = engine.dom.client_size(target_id);
+
+                self.last_synced_scroll.insert(target_id, clamped);
+                self.pending_scroll_overrides
+                    .retain(|(nid, _)| *nid != target_id);
+                self.pending_scroll_overrides.push((target_id, clamped));
+                self.drain_engine_logs();
+                (
+                    json!({
+                        "ok": true,
+                        "target": target_id,
+                        "changed": changed,
+                        "scrollLeft": clamped[0],
+                        "scrollTop": clamped[1],
+                        "maxScrollLeft": max[0],
+                        "maxScrollTop": max[1],
+                        "scrollWidth": scroll_size[0],
+                        "scrollHeight": scroll_size[1],
+                        "clientWidth": client_size[0],
+                        "clientHeight": client_size[1],
+                    }),
+                    true,
+                )
+            }
+            "ime" => {
+                let Some(engine) = self.engine.as_mut() else {
+                    return (json!({ "ok": false, "error": "no app loaded" }), false);
+                };
+                engine.sync_if_dirty();
+                if args.get("id").is_some() {
+                    if let Some(id) = inspect::resolve_node_id(&engine.dom, args.get("id")) {
+                        engine.focus_node(id);
+                    } else {
+                        return (json!({ "ok": false, "error": "node not found" }), false);
+                    }
+                }
+                let action = match ime::parse_devtools_ime(args) {
+                    Ok(a) => a,
+                    Err(e) => return (json!({ "ok": false, "error": e }), false),
+                };
+                if let Err(e) = engine.dispatch_ime(&action) {
+                    self.diagnostics.push_js_error("devtools.ime", &e);
+                    self.drain_engine_logs();
+                    return (json!({ "ok": false, "error": e }), true);
+                }
+                let focused = engine.dom.active_element;
+                let ime_allowed = engine.ime_allowed();
+                let value = focused.map(|id| {
+                    if engine.dom.is_form_text_control(id) {
+                        engine.dom.input_value(id).to_string()
+                    } else {
+                        engine.dom.collect_text(id)
+                    }
+                });
+                let preedit = engine.dom.preedit.as_ref().map(|p| p.text.clone());
+                let metrics = engine.ime_metrics();
+                let caret_rect = metrics.map(|m| inspect::rect_json(m.caret_rect));
+                let preedit_rect = metrics.and_then(|m| m.preedit_rect.map(inspect::rect_json));
+                let action_name = match action {
+                    ImeAction::Preedit { .. } => "preedit",
+                    ImeAction::Commit(_) => "commit",
+                    ImeAction::Cancel => "cancel",
+                };
+                self.drain_engine_logs();
+                (
+                    json!({
+                        "ok": true,
+                        "action": action_name,
+                        "focused": focused,
+                        "imeAllowed": ime_allowed,
+                        "value": value,
+                        "preedit": preedit,
+                        "caretRect": caret_rect,
+                        "preeditRect": preedit_rect,
+                    }),
+                    true,
+                )
+            }
+            "a11y" => {
+                let title = self.window_title();
+                let Some(engine) = self.engine.as_mut() else {
+                    return (json!({ "ok": false, "error": "no app loaded" }), false);
+                };
+                engine.sync_if_dirty();
+
+                let mut dirty = false;
+                if let Some(action_str) = args.get("action").and_then(|v| v.as_str()) {
+                    let Some(target_id) = inspect::resolve_node_id(&engine.dom, args.get("id")) else {
+                        return (
+                            json!({ "ok": false, "error": "a11y action target not found" }),
+                            false,
+                        );
+                    };
+                    let ak_action = match action_str {
+                        "click" => AkAction::Click,
+                        "focus" => AkAction::Focus,
+                        "setValue" => AkAction::SetValue,
+                        "scrollIntoView" => AkAction::ScrollIntoView,
+                        other => {
+                            return (
+                                json!({ "ok": false, "error": format!("unsupported a11y action `{other}`") }),
+                                false,
+                            );
+                        }
+                    };
+                    let data = if ak_action == AkAction::SetValue {
+                        args.get("value")
+                            .and_then(|v| v.as_str())
+                            .map(|s| AkActionData::Value(s.to_string().into_boxed_str()))
+                    } else {
+                        None
+                    };
+                    let req = AkActionRequest {
+                        action: ak_action,
+                        target_tree: AkTreeId::ROOT,
+                        target_node: a11y::dom_to_a11y_id(target_id),
+                        data,
+                    };
+                    if let Some(translated) = a11y::translate_action_request(&req) {
+                        let (changed, scroll_ov) = engine.apply_a11y_action(&translated);
+                        dirty = changed;
+                        for (nid, off) in scroll_ov {
+                            self.last_synced_scroll.insert(nid, off);
+                            self.pending_scroll_overrides.retain(|(id, _)| *id != nid);
+                            self.pending_scroll_overrides.push((nid, off));
+                        }
+                    }
+                }
+
+                let update = a11y::build_tree_update(&engine.dom, &title, engine.dpr as f64);
+                self.drain_engine_logs();
+                let mut summary = a11y::tree_update_to_json(&update);
+                summary["ok"] = json!(true);
+                (summary, dirty)
+            }
             other => (
                 json!({ "ok": false, "error": format!("unknown command `{other}`") }),
                 false,
             ),
         }
     }
+}
+
+fn find_first_scrollable(dom: &Dom, id: NodeId) -> Option<NodeId> {
+    if dom.is_scrollable(id) {
+        return Some(id);
+    }
+    let node = dom.node(id)?;
+    for &c in &node.children {
+        if let Some(found) = find_first_scrollable(dom, c) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn create_headless_gpu_opt() -> Option<(wgpu::Device, wgpu::Queue, String)> {
@@ -1392,12 +1814,15 @@ fn spawn_stdin_watcher(sink: DevtoolsSink) {
         .spawn(move || {
             use std::io::BufRead;
             for line in std::io::stdin().lock().lines() {
-                if line.is_err() || !matches!(&sink, DevtoolsSink::EventLoop(_) | DevtoolsSink::Channel(_)) {
+                if line.is_err() {
                     break;
                 }
                 let ok = match &sink {
-                    DevtoolsSink::EventLoop(p) => p.send_event(UserEvent::ManifestChanged).is_ok(),
-                    DevtoolsSink::Channel(tx) => tx.send(UserEvent::ManifestChanged).is_ok(),
+                    DevtoolsSink::EventLoop(p) => {
+                        p.send_event(ShellEvent::ManifestChanged).is_ok()
+                    }
+                    DevtoolsSink::Channel(tx) => tx.send(ShellEvent::ManifestChanged).is_ok(),
+                    DevtoolsSink::Engine(tx) => tx.send(EngineMsg::ManifestChanged).is_ok(),
                 };
                 if !ok {
                     break;
@@ -1565,8 +1990,8 @@ impl OffscreenGpu {
 /// Runs headless/offscreen + DevTools TCP server without needing a GUI window.
 fn run_offscreen_server(
     args: CliArgs,
-    tx: mpsc::Sender<UserEvent>,
-    rx: mpsc::Receiver<UserEvent>,
+    tx: mpsc::Sender<ShellEvent>,
+    rx: mpsc::Receiver<ShellEvent>,
     bound_port: u16,
 ) -> Result<(), String> {
     let mut gpu = OffscreenGpu::try_new();
@@ -1579,7 +2004,7 @@ fn run_offscreen_server(
         let _ = std::fs::create_dir_all(dir);
         let watch_tx = tx.clone();
         platform::watch_manifest(dir, move || {
-            let _ = watch_tx.send(UserEvent::ManifestChanged);
+            let _ = watch_tx.send(ShellEvent::ManifestChanged);
         })
     } else {
         None
@@ -1629,15 +2054,15 @@ fn run_offscreen_server(
 
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(UserEvent::ManifestChanged) => {
+            Ok(ShellEvent::ManifestChanged) => {
                 if core.load_manifest() {
                     render_offscreen(&mut core, &mut gpu, &mut offscreen_saved);
                 }
             }
-            Ok(UserEvent::OffscreenFrame) => {
+            Ok(ShellEvent::OffscreenFrame) => {
                 render_offscreen(&mut core, &mut gpu, &mut offscreen_saved);
             }
-            Ok(UserEvent::Devtools(req)) => {
+            Ok(ShellEvent::Devtools(req)) => {
                 let gpu_ref = gpu
                     .as_mut()
                     .map(|g| (&g.device, &g.queue, &mut g.renderer));
@@ -1647,7 +2072,8 @@ fn run_offscreen_server(
                     render_offscreen(&mut core, &mut gpu, &mut offscreen_saved);
                 }
             }
-            Ok(UserEvent::Shutdown) => break,
+            Ok(ShellEvent::Shutdown) => break,
+            Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(engine) = core.engine.as_mut()
                     && engine.sync_if_dirty()
@@ -1661,6 +2087,237 @@ fn run_offscreen_server(
     }
 
     Ok(())
+}
+
+/// Spawns the independent Engine Thread (`keel-engine`) owning `KeelEngine` (V8 + Dom + Stylo +
+/// Taffy + Parley) and `SceneBuilder`. Produces immutable `Arc<DisplayList>` frames and wakes
+/// the Main/Compositor Thread via `ShellSink` without ever blocking GPU presentation.
+fn spawn_engine_thread(
+    args: CliArgs,
+    devtools_port: Option<u16>,
+    offscreen: bool,
+    rx: mpsc::Receiver<EngineMsg>,
+    sink: ShellSink,
+    a11y_active: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("keel-engine".into())
+        .spawn(move || {
+            let mut core = ShellCore::new(args, devtools_port, offscreen);
+            let publish_scene = |core: &mut ShellCore| {
+                let include_a11y = a11y_active.load(Ordering::Acquire);
+                if let Some(frame) = core.build_scene_frame(include_a11y) {
+                    let _ = sink.send(ShellEvent::SceneReady(frame));
+                }
+            };
+
+            loop {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(EngineMsg::BootInitial) => match core.boot_initial() {
+                        Ok(changed) => {
+                            if changed {
+                                publish_scene(&mut core);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[keel] initial boot error: {e}");
+                            let _ = sink.send(ShellEvent::EngineError(e));
+                        }
+                    },
+                    Ok(EngineMsg::ManifestChanged) => {
+                        if core.load_manifest() {
+                            publish_scene(&mut core);
+                        }
+                    }
+                    Ok(EngineMsg::Resize { width, height, dpr }) => {
+                        core.args.width = width.round().max(1.0) as u32;
+                        core.args.height = height.round().max(1.0) as u32;
+                        core.args.dpr = dpr;
+                        if let Some(engine) = core.engine.as_mut() {
+                            engine.resize(width, height, dpr);
+                            core.drain_engine_logs();
+                            publish_scene(&mut core);
+                        }
+                    }
+                    Ok(EngineMsg::PointerDown { x, y, button }) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            let prev_focus = engine.dom.active_element;
+                            let dirty = engine.pointer_down_at(x, y, button);
+                            let focus_changed = engine.dom.active_element != prev_focus;
+                            core.drain_engine_logs();
+                            if dirty || focus_changed {
+                                publish_scene(&mut core);
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::PointerUp { x, y, button }) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            let prev_focus = engine.dom.active_element;
+                            let dirty = engine.pointer_up_at(x, y, button);
+                            let focus_changed = engine.dom.active_element != prev_focus;
+                            core.drain_engine_logs();
+                            if dirty || focus_changed {
+                                publish_scene(&mut core);
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::Key {
+                        event_type,
+                        key,
+                        code,
+                        shift,
+                        ctrl,
+                        alt,
+                        meta,
+                        repeat,
+                    }) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            let prev_focus = engine.dom.active_element;
+                            let init = KeyEventInit {
+                                key: &key,
+                                code: &code,
+                                shift,
+                                ctrl,
+                                alt,
+                                meta,
+                                repeat,
+                            };
+                            match engine.dispatch_key(event_type, &init) {
+                                Ok(dirty) => {
+                                    let focus_changed = engine.dom.active_element != prev_focus;
+                                    core.drain_engine_logs();
+                                    if dirty || focus_changed {
+                                        publish_scene(&mut core);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[keel] key handler error: {e}");
+                                    core.diagnostics.push_js_error("key", &e);
+                                    core.drain_engine_logs();
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::Ime(action)) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            match engine.dispatch_ime(&action) {
+                                Ok(_) => {
+                                    core.drain_engine_logs();
+                                    publish_scene(&mut core);
+                                }
+                                Err(e) => {
+                                    eprintln!("[keel] ime error: {e}");
+                                    core.diagnostics.push_js_error("ime", &e);
+                                    core.drain_engine_logs();
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::ScrollSync(commits)) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            let mut js_mutated = false;
+                            for (node_id, [left, top]) in commits {
+                                let (clamped, _, mutated) =
+                                    engine.apply_scroll_offset(node_id, left, top, true);
+                                core.last_synced_scroll.insert(node_id, clamped);
+                                js_mutated |= mutated;
+                            }
+                            core.drain_engine_logs();
+                            // Compositor GPU layer shader already moved scrolled content at 120-240Hz.
+                            // Only rebuild DisplayList when a JS `scroll` listener mutated DOM/layout.
+                            if js_mutated {
+                                publish_scene(&mut core);
+                            } else if a11y_active.load(Ordering::Acquire) {
+                                let title = core.window_title();
+                                if let Some(engine) = core.engine.as_ref() {
+                                    let tree = a11y::build_tree_update(
+                                        &engine.dom,
+                                        &title,
+                                        engine.dpr as f64,
+                                    );
+                                    let _ = sink.send(ShellEvent::A11yTreeReady(tree));
+                                }
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::A11yAction(action)) => {
+                        if let Some(engine) = core.engine.as_mut() {
+                            let (changed, scroll_ov) = engine.apply_a11y_action(&action);
+                            for (nid, off) in scroll_ov {
+                                core.last_synced_scroll.insert(nid, off);
+                                core.pending_scroll_overrides.retain(|(id, _)| *id != nid);
+                                core.pending_scroll_overrides.push((nid, off));
+                            }
+                            core.drain_engine_logs();
+                            if changed {
+                                publish_scene(&mut core);
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::RequestA11yTree) => {
+                        let title = core.window_title();
+                        if let Some(engine) = core.engine.as_mut() {
+                            engine.sync_if_dirty();
+                            let tree = a11y::build_tree_update(
+                                &engine.dom,
+                                &title,
+                                engine.dpr as f64,
+                            );
+                            let _ = sink.send(ShellEvent::A11yTreeReady(tree));
+                        }
+                    }
+                    Ok(EngineMsg::Devtools(req)) => {
+                        if req.cmd == "screenshot" {
+                            let path = req
+                                .args
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("screenshot.png")
+                                .to_string();
+                            if let Some(frame) = core.build_scene_frame(false) {
+                                let _ = sink.send(ShellEvent::CaptureScreenshot {
+                                    display_list: frame.display_list,
+                                    atlas_update: frame.atlas_update,
+                                    width: frame.width.round().max(1.0) as u32,
+                                    height: frame.height.round().max(1.0) as u32,
+                                    dpr: frame.dpr,
+                                    path,
+                                    reply: req.reply,
+                                });
+                            } else {
+                                let _ = req
+                                    .reply
+                                    .send(json!({ "ok": false, "error": "no app loaded" }));
+                            }
+                        } else {
+                            let (response, dirty) = core.handle_devtools(&req, None);
+                            let _ = req.reply.send(response);
+                            if dirty {
+                                publish_scene(&mut core);
+                            }
+                        }
+                    }
+                    Ok(EngineMsg::SetGpuInfo(info)) => {
+                        core.gpu_info = Some(info);
+                    }
+                    Ok(EngineMsg::MarkPresented { frame_ms }) => {
+                        core.stamp_presented();
+                        core.metrics.record_frame(frame_ms);
+                    }
+                    Ok(EngineMsg::Shutdown) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(engine) = core.engine.as_mut()
+                            && engine.sync_if_dirty()
+                        {
+                            core.drain_engine_logs();
+                            publish_scene(&mut core);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .expect("spawn keel-engine thread")
 }
 
 fn map_winit_key(logical: &Key, physical: &PhysicalKey) -> (String, String) {
@@ -1689,8 +2346,22 @@ fn map_winit_key(logical: &Key, physical: &PhysicalKey) -> (String, String) {
     (key, code)
 }
 
+/// Main/Compositor Thread `winit` application.
+/// Owns ONLY `Window`, `wgpu::Surface`/`Device`/`Queue`, `GpuRenderer`, `CompositorState`,
+/// `ImeState`, and `accesskit_winit::Adapter`. Never blocks on V8/Stylo/Taffy/Parley!
 struct WindowedApp {
-    core: ShellCore,
+    title: String,
+    init_width: u32,
+    init_height: u32,
+    init_dpr: f32,
+    dpr_set: bool,
+    proxy: EventLoopProxy<ShellEvent>,
+    engine_tx: mpsc::Sender<EngineMsg>,
+    a11y_active: Arc<AtomicBool>,
+    a11y_adapter: Option<accesskit_winit::Adapter>,
+    latest_a11y_tree: Option<accesskit::TreeUpdate>,
+    compositor: CompositorState,
+    ime: ImeState,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
     device: Option<wgpu::Device>,
@@ -1709,31 +2380,38 @@ impl WindowedApp {
     }
 }
 
-impl ApplicationHandler<UserEvent> for WindowedApp {
+impl ApplicationHandler<ShellEvent> for WindowedApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
-        let title = self
-            .core
-            .args
-            .title
-            .clone()
-            .unwrap_or_else(|| "Keel Native Web Engine".to_string());
+        // Mandatory AccessKit + winit 0.30 init order:
+        // 1. Create window with `.with_visible(false)`
+        // 2. Attach `accesskit_winit::Adapter::with_event_loop_proxy`
+        // 3. Call `window.set_visible(true)`
         let attrs = Window::default_attributes()
-            .with_title(title)
-            .with_inner_size(LogicalSize::new(
-                self.core.args.width,
-                self.core.args.height,
-            ));
+            .with_title(self.title.clone())
+            .with_inner_size(LogicalSize::new(self.init_width, self.init_height))
+            .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        let dpr = if self.core.args.dpr_set {
-            self.core.args.dpr
+        let a11y_adapter = accesskit_winit::Adapter::with_event_loop_proxy(
+            event_loop,
+            &window,
+            self.proxy.clone(),
+        );
+        window.set_visible(true);
+
+        let dpr = if self.dpr_set {
+            self.init_dpr
         } else {
             window.scale_factor() as f32
         };
         let phys = window.inner_size();
-        self.core.args.dpr = dpr;
+        let logical_w = (phys.width as f32 / dpr).max(1.0);
+        let logical_h = (phys.height as f32 / dpr).max(1.0);
+        self.compositor.viewport_w = logical_w;
+        self.compositor.viewport_h = logical_h;
+        self.compositor.dpr = dpr;
 
         let instance = wgpu::Instance::default();
         let surface = instance
@@ -1747,7 +2425,9 @@ impl ApplicationHandler<UserEvent> for WindowedApp {
         }))
         .expect("adapter");
         let info = adapter.get_info();
-        self.core.gpu_info = Some(format!("{} ({:?})", info.name, info.backend));
+        let _ = self
+            .engine_tx
+            .send(EngineMsg::SetGpuInfo(format!("{} ({:?})", info.name, info.backend)));
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("device");
@@ -1758,85 +2438,182 @@ impl ApplicationHandler<UserEvent> for WindowedApp {
         if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
             config.format = f;
         }
+        config.desired_maximum_frame_latency = 1;
         let format = config.format;
         surface.configure(&device, &config);
 
         let renderer = GpuRenderer::new(&device, format);
         self.window = Some(window);
+        self.a11y_adapter = Some(a11y_adapter);
         self.surface = Some(surface);
         self.device = Some(device);
         self.queue = Some(queue);
         self.config = Some(config);
         self.renderer = Some(renderer);
 
-        if let Err(e) = self.core.boot_initial() {
-            eprintln!("[keel] initial boot error: {e}");
-        }
-        self.request_redraw();
+        // Kick off non-blocking initial boot on the Engine Thread with the monitor's real DPR.
+        let _ = self.engine_tx.send(EngineMsg::Resize {
+            width: logical_w,
+            height: logical_h,
+            dpr,
+        });
+        let _ = self.engine_tx.send(EngineMsg::BootInitial);
+        event_loop.set_control_flow(ControlFlow::Wait);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellEvent) {
         match event {
-            UserEvent::ManifestChanged => {
-                if self.core.load_manifest() {
-                    self.request_redraw();
+            ShellEvent::ManifestChanged => {
+                let _ = self.engine_tx.send(EngineMsg::ManifestChanged);
+            }
+            ShellEvent::Devtools(req) => {
+                let _ = self.engine_tx.send(EngineMsg::Devtools(req));
+            }
+            ShellEvent::AccessKit(ev) => match ev.window_event {
+                accesskit_winit::WindowEvent::InitialTreeRequested => {
+                    self.a11y_active.store(true, Ordering::Release);
+                    if let (Some(adapter), Some(tree)) =
+                        (self.a11y_adapter.as_mut(), self.latest_a11y_tree.clone())
+                    {
+                        adapter.update_if_active(|| tree);
+                    }
+                    let _ = self.engine_tx.send(EngineMsg::RequestA11yTree);
+                }
+                accesskit_winit::WindowEvent::ActionRequested(req) => {
+                    if let Some(action) = a11y::translate_action_request(&req) {
+                        let _ = self.engine_tx.send(EngineMsg::A11yAction(action));
+                    }
+                }
+                accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                    self.a11y_active.store(false, Ordering::Release);
+                }
+            },
+            ShellEvent::SceneReady(frame) => {
+                if let (Some(queue), Some(renderer), Some(upd)) =
+                    (&self.queue, &mut self.renderer, &frame.atlas_update)
+                {
+                    renderer.apply_atlas_update(queue, upd);
+                }
+                self.compositor.apply_scene_frame(&frame);
+                if let Some(win) = &self.window {
+                    self.ime
+                        .sync_window(win, frame.ime_allowed, frame.ime_metrics);
+                }
+                if let Some(tree) = frame.a11y_tree {
+                    self.latest_a11y_tree = Some(tree.clone());
+                    if let Some(adapter) = &mut self.a11y_adapter {
+                        adapter.update_if_active(|| tree);
+                    }
+                }
+                self.request_redraw();
+            }
+            ShellEvent::A11yTreeReady(tree) => {
+                self.latest_a11y_tree = Some(tree.clone());
+                if let Some(adapter) = &mut self.a11y_adapter {
+                    adapter.update_if_active(|| tree);
                 }
             }
-            UserEvent::Devtools(req) => {
-                let gpu_ref = match (&self.device, &self.queue, &mut self.renderer) {
-                    (Some(d), Some(q), Some(r)) => Some((d, q, r)),
-                    _ => None,
+            ShellEvent::CaptureScreenshot {
+                display_list,
+                atlas_update,
+                width,
+                height,
+                dpr,
+                path,
+                reply,
+            } => {
+                let resp = if let (Some(device), Some(queue), Some(renderer)) =
+                    (&self.device, &self.queue, &mut self.renderer)
+                {
+                    if let Some(ref upd) = atlas_update {
+                        renderer.apply_atlas_update(queue, upd);
+                    }
+                    if !self.compositor.active_layers.is_empty()
+                        && self.compositor.active_layers.len() == display_list.layers.len()
+                    {
+                        renderer.update_layers(queue, &self.compositor.active_layers);
+                    }
+                    match renderer
+                        .capture_rgba(device, queue, &display_list, width, height, dpr)
+                        .and_then(|(pw, ph, rgba)| {
+                            write_png(Path::new(&path), pw, ph, &rgba).map(|()| (pw, ph))
+                        }) {
+                        Ok((pw, ph)) => json!({
+                            "ok": true,
+                            "path": path,
+                            "width": pw,
+                            "height": ph,
+                            "scale": dpr,
+                        }),
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    }
+                } else {
+                    json!({ "ok": false, "error": "no GPU available" })
                 };
-                let (response, dirty) = self.core.handle_devtools(&req, gpu_ref);
-                let _ = req.reply.send(response);
-                if dirty {
-                    self.request_redraw();
-                }
+                let _ = reply.send(resp);
             }
-            UserEvent::OffscreenFrame | UserEvent::Shutdown => {}
+            ShellEvent::EngineError(err) => {
+                eprintln!("[keel] engine error: {err}");
+            }
+            ShellEvent::OffscreenFrame | ShellEvent::Shutdown => {}
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Mandatory AccessKit hook before handling any window event.
+        if let (Some(adapter), Some(win)) = (self.a11y_adapter.as_mut(), self.window.as_ref()) {
+            adapter.process_event(win, &event);
+        }
+
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                let _ = self.engine_tx.send(EngineMsg::Shutdown);
+                event_loop.exit();
+            }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods;
             }
             WindowEvent::Resized(size) => {
-                if let (Some(surface), Some(device), Some(config), Some(engine), Some(win)) = (
-                    &self.surface,
-                    &self.device,
-                    &mut self.config,
-                    &mut self.core.engine,
-                    &self.window,
-                ) {
+                if let (Some(surface), Some(device), Some(config), Some(win)) =
+                    (&self.surface, &self.device, &mut self.config, &self.window)
+                {
                     config.width = size.width.max(1);
                     config.height = size.height.max(1);
                     surface.configure(device, config);
-                    let dpr = win.scale_factor() as f32;
-                    engine.width = size.width as f32 / dpr;
-                    engine.height = size.height as f32 / dpr;
-                    engine.dpr = dpr;
-                    engine.style.set_viewport(engine.width, engine.height, dpr);
-                    engine.style.resolve(&mut engine.dom);
-                    layout_document(
-                        &mut engine.dom,
-                        &mut engine.text,
-                        engine.width,
-                        engine.height,
-                    );
-                    let _ = engine
-                        .js
-                        .notify_viewport_resize(&mut engine.dom, engine.width, engine.height, dpr);
-                    engine.sync_if_dirty();
+                    let dpr = if self.dpr_set {
+                        self.init_dpr
+                    } else {
+                        win.scale_factor() as f32
+                    };
+                    let width = (size.width as f32 / dpr).max(1.0);
+                    let height = (size.height as f32 / dpr).max(1.0);
+                    self.compositor.viewport_w = width;
+                    self.compositor.viewport_h = height;
+                    self.compositor.dpr = dpr;
+                    let _ = self.engine_tx.send(EngineMsg::Resize { width, height, dpr });
                     win.request_redraw();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(win) = &self.window {
-                    let dpr = win.scale_factor() as f32;
+                    let dpr = if self.dpr_set {
+                        self.init_dpr
+                    } else {
+                        win.scale_factor() as f32
+                    };
                     self.cursor = (position.x as f32 / dpr, position.y as f32 / dpr);
+                }
+            }
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                // Instant 120-240Hz compositor-thread scroll: never touches V8 or blocks on Engine!
+                let (dirty, commits) =
+                    self.compositor
+                        .handle_mouse_wheel(self.cursor, delta, phase);
+                if !commits.is_empty() {
+                    let _ = self.engine_tx.send(EngineMsg::ScrollSync(commits));
+                }
+                if dirty {
+                    self.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1846,106 +2623,627 @@ impl ApplicationHandler<UserEvent> for WindowedApp {
                     MouseButton::Right => 2,
                     _ => 0,
                 };
-                if let Some(engine) = &mut self.core.engine {
-                    let dirty = match state {
-                        ElementState::Pressed => {
-                            engine.pointer_down_at(self.cursor.0, self.cursor.1, btn)
-                        }
-                        ElementState::Released => {
-                            engine.pointer_up_at(self.cursor.0, self.cursor.1, btn)
-                        }
-                    };
-                    self.core.drain_engine_logs();
-                    if dirty {
-                        self.request_redraw();
-                    }
+                let msg = match state {
+                    ElementState::Pressed => EngineMsg::PointerDown {
+                        x: self.cursor.0,
+                        y: self.cursor.1,
+                        button: btn,
+                    },
+                    ElementState::Released => EngineMsg::PointerUp {
+                        x: self.cursor.0,
+                        y: self.cursor.1,
+                        button: btn,
+                    },
+                };
+                let _ = self.engine_tx.send(msg);
+            }
+            WindowEvent::Ime(ime_ev) => {
+                if let Some(action) = self.ime.translate_winit_ime(ime_ev) {
+                    let _ = self.engine_tx.send(EngineMsg::Ime(action));
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // While an OS IME composition is active (e.g. Korean Hangul), do not duplicate
+                // raw character keys into DOM text controls.
+                if self.ime.is_composing() {
+                    return;
+                }
                 let (key, code) = map_winit_key(&event.logical_key, &event.physical_key);
                 if !key.is_empty() {
-                    let ev_type = match event.state {
+                    let event_type = match event.state {
                         ElementState::Pressed => "keydown",
                         ElementState::Released => "keyup",
                     };
                     let state = self.modifiers.state();
-                    let init = KeyEventInit {
-                        key: &key,
-                        code: &code,
+                    let _ = self.engine_tx.send(EngineMsg::Key {
+                        event_type,
+                        key,
+                        code,
                         shift: state.shift_key(),
                         ctrl: state.control_key(),
                         alt: state.alt_key(),
                         meta: state.super_key(),
                         repeat: event.repeat,
-                    };
-                    if let Some(engine) = &mut self.core.engine {
-                        match engine.dispatch_key(ev_type, &init) {
-                            Ok(dirty) => {
-                                self.core.drain_engine_logs();
-                                if dirty {
-                                    self.request_redraw();
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[keel] key handler error: {e}");
-                                self.core.diagnostics.push_js_error("key", &e);
-                                self.core.drain_engine_logs();
-                            }
-                        }
-                    }
+                    });
                 }
             }
             WindowEvent::RedrawRequested => {
                 let t = Instant::now();
+                let (_, commits) = self.compositor.step_animations();
+                if !commits.is_empty() {
+                    let _ = self.engine_tx.send(EngineMsg::ScrollSync(commits));
+                }
+
                 if let (
                     Some(surface),
                     Some(device),
                     Some(queue),
+                    Some(config),
                     Some(renderer),
-                    Some(engine),
+                    Some(scene),
                 ) = (
                     &self.surface,
                     &self.device,
                     &self.queue,
+                    &self.config,
                     &mut self.renderer,
-                    &mut self.core.engine,
+                    &self.compositor.latest_scene,
                 ) {
                     let frame = match surface.get_current_texture() {
-                        wgpu::CurrentSurfaceTexture::Success(tex) => tex,
+                        wgpu::CurrentSurfaceTexture::Success(tex)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                        wgpu::CurrentSurfaceTexture::Outdated
+                        | wgpu::CurrentSurfaceTexture::Lost => {
+                            surface.configure(device, config);
+                            return;
+                        }
                         _ => return,
                     };
                     let view = frame
                         .texture
                         .create_view(&wgpu::TextureViewDescriptor::default());
-                    let scene = renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
+                    if !self.compositor.active_layers.is_empty() {
+                        renderer.update_layers(queue, &self.compositor.active_layers);
+                    }
                     renderer.render_to_view(
                         device,
                         queue,
                         &view,
-                        &scene,
-                        engine.width,
-                        engine.height,
+                        scene,
+                        self.compositor.viewport_w,
+                        self.compositor.viewport_h,
                     );
                     queue.present(frame);
-                    self.core.stamp_presented();
-                    self.core
-                        .metrics
-                        .record_frame(t.elapsed().as_secs_f64() * 1000.0);
+                    self.compositor.layers_dirty = false;
+                    self.compositor.has_pending_present = false;
+                    let frame_ms = t.elapsed().as_secs_f64() * 1000.0;
+                    let _ = self.engine_tx.send(EngineMsg::MarkPresented { frame_ms });
                 }
             }
             _ => {}
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.compositor.is_animating() {
+            self.request_redraw();
+            // High-rate compositor pacing (up to 240Hz) only while scroll inertia / transitions run.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(4),
+            ));
+        } else {
+            // 0% idle CPU/GPU when no animations are active.
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+fn vec_percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn print_bench_metric(label: &str, samples: &mut [f64]) {
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "  {label:<20}: p50={:.3} ms | p95={:.3} ms | p99={:.3} ms | min={:.3} ms",
+        vec_percentile(samples, 0.50),
+        vec_percentile(samples, 0.95),
+        vec_percentile(samples, 0.99),
+        samples.first().copied().unwrap_or(0.0),
+    );
+}
+
+struct PresentBenchStats {
+    mode: String,
+    adapter_info: String,
+    present_mode: String,
+    quads: usize,
+    glyphs: usize,
+    layers: usize,
+    get_tex_ms: Vec<f64>,
+    update_layers_ms: Vec<f64>,
+    render_ms: Vec<f64>,
+    present_ms: Vec<f64>,
+    total_ms: Vec<f64>,
+    frame_delta_ms: Vec<f64>,
+}
+
+impl PresentBenchStats {
+    fn print(&mut self, target_frames: usize) {
+        println!("=== Keel Compositor-Only Present Benchmark (n={target_frames}) ===");
+        println!("  Mode                : {}", self.mode);
+        println!("  GPU                 : {}", self.adapter_info);
+        println!("  PresentMode         : {}", self.present_mode);
+        println!(
+            "  Static Scene        : {} quads, {} glyphs, {} layers (0 V8/Stylo/Taffy calls per frame)",
+            self.quads, self.glyphs, self.layers
+        );
+        print_bench_metric("get_current_texture", &mut self.get_tex_ms);
+        print_bench_metric("update_layers", &mut self.update_layers_ms);
+        print_bench_metric("render_to_view", &mut self.render_ms);
+        print_bench_metric("queue.present", &mut self.present_ms);
+        print_bench_metric("total frame", &mut self.total_ms);
+        if !self.frame_delta_ms.is_empty() {
+            print_bench_metric("frame-to-frame dt", &mut self.frame_delta_ms);
+            let p50_dt = vec_percentile(&self.frame_delta_ms, 0.50);
+            if p50_dt > 0.0 {
+                println!("  Effective cadence   : {:.1} Hz (p50 dt={:.2} ms)", 1000.0 / p50_dt, p50_dt);
+            }
+        }
+    }
+}
+
+struct BenchPresentApp {
+    scene: DisplayList,
+    atlas_update: Option<AtlasUpdate>,
+    layers: Vec<CompositorLayer>,
+    scroll_layer_idx: usize,
+    width: u32,
+    height: u32,
+    logical_w: f32,
+    logical_h: f32,
+    target_frames: usize,
+    warmup_frames: usize,
+    frame_idx: usize,
+    last_present: Option<Instant>,
+    started_at: Instant,
+    surface_failures: usize,
+    fallback_reason: Option<String>,
+    window: Option<Arc<Window>>,
+    surface: Option<wgpu::Surface<'static>>,
+    device: Option<wgpu::Device>,
+    queue: Option<wgpu::Queue>,
+    config: Option<wgpu::SurfaceConfiguration>,
+    renderer: Option<GpuRenderer>,
+    stats: PresentBenchStats,
+}
+
+impl ApplicationHandler for BenchPresentApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Keel --bench-present")
+            .with_inner_size(LogicalSize::new(self.width, self.height))
+            .with_visible(true);
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.fallback_reason = Some(format!("window creation failed: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let phys = window.inner_size();
+        let instance = wgpu::Instance::default();
+        let surface = match instance.create_surface(Arc::clone(&window)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.fallback_reason = Some(format!("surface creation failed: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+            .ok()
+        else {
+            self.fallback_reason = Some("no compatible GPU adapter".into());
+            event_loop.exit();
+            return;
+        };
+        let info = adapter.get_info();
+        self.stats.adapter_info = format!("{} ({:?})", info.name, info.backend);
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            self.fallback_reason = Some("GPU device request failed".into());
+            event_loop.exit();
+            return;
+        };
+        let Some(mut config) =
+            surface.get_default_config(&adapter, phys.width.max(1), phys.height.max(1))
+        else {
+            self.fallback_reason = Some("no default surface config".into());
+            event_loop.exit();
+            return;
+        };
+        let caps = surface.get_capabilities(&adapter);
+        if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
+            config.format = f;
+        }
+        config.desired_maximum_frame_latency = 1;
+        self.stats.present_mode = format!("{:?}", config.present_mode);
+        let format = config.format;
+        surface.configure(&device, &config);
+
+        let mut renderer = GpuRenderer::new(&device, format);
+        if let Some(ref upd) = self.atlas_update {
+            renderer.apply_atlas_update(&queue, upd);
+        }
+
+        self.window = Some(window);
+        self.surface = Some(surface);
+        self.device = Some(device);
+        self.queue = Some(queue);
+        self.config = Some(config);
+        self.renderer = Some(renderer);
+        self.started_at = Instant::now();
+        if let Some(win) = &self.window {
+            win.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(4),
+        ));
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let (Some(surface), Some(device), Some(config)) =
+                    (&self.surface, &self.device, &mut self.config)
+                {
+                    config.width = size.width.max(1);
+                    config.height = size.height.max(1);
+                    surface.configure(device, config);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let (Some(surface), Some(device), Some(queue), Some(config), Some(renderer)) = (
+                    &self.surface,
+                    &self.device,
+                    &self.queue,
+                    &self.config,
+                    &mut self.renderer,
+                ) else {
+                    return;
+                };
+
+                // Drive compositor-only scroll/layer motion without touching V8/Stylo/Taffy.
+                let step = (self.frame_idx as f32) * 3.5;
+                if let Some(layer) = self.layers.get_mut(self.scroll_layer_idx) {
+                    if layer.max_scroll[1] > 1.0 {
+                        layer.scroll_offset[1] = step % layer.max_scroll[1];
+                    } else {
+                        layer.translate[1] = -((step % 120.0) - 60.0);
+                    }
+                }
+
+                let t_total = Instant::now();
+
+                let t_tex = Instant::now();
+                let frame = match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                    wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                        surface.configure(device, config);
+                        self.surface_failures += 1;
+                        if self.surface_failures >= 5 {
+                            self.fallback_reason =
+                                Some("surface repeatedly outdated/lost".into());
+                            event_loop.exit();
+                        }
+                        return;
+                    }
+                    other => {
+                        self.surface_failures += 1;
+                        if self.surface_failures >= 3 {
+                            self.fallback_reason =
+                                Some(format!("surface unavailable ({other:?})"));
+                            event_loop.exit();
+                        }
+                        return;
+                    }
+                };
+                let tex_ms = t_tex.elapsed().as_secs_f64() * 1000.0;
+
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+
+                let t_layers = Instant::now();
+                renderer.update_layers(queue, &self.layers);
+                let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
+
+                let t_render = Instant::now();
+                renderer.render_to_view(
+                    device,
+                    queue,
+                    &view,
+                    &self.scene,
+                    self.logical_w,
+                    self.logical_h,
+                );
+                let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+
+                let t_present = Instant::now();
+                queue.present(frame);
+                let present_ms = t_present.elapsed().as_secs_f64() * 1000.0;
+
+                let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+                let now = Instant::now();
+
+                if self.frame_idx >= self.warmup_frames {
+                    if let Some(prev) = self.last_present {
+                        self.stats
+                            .frame_delta_ms
+                            .push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                    }
+                    self.stats.get_tex_ms.push(tex_ms);
+                    self.stats.update_layers_ms.push(layers_ms);
+                    self.stats.render_ms.push(render_ms);
+                    self.stats.present_ms.push(present_ms);
+                    self.stats.total_ms.push(total_ms);
+                }
+                self.last_present = Some(now);
+                self.frame_idx += 1;
+
+                if self.frame_idx >= self.warmup_frames + self.target_frames {
+                    event_loop.exit();
+                } else if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.stats.total_ms.is_empty() && self.started_at.elapsed() > Duration::from_secs(4) {
+            self.fallback_reason =
+                Some("windowed present stalled >4s (display occluded/asleep)".into());
+            event_loop.exit();
+            return;
+        }
+        if let Some(win) = &self.window {
+            win.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(4),
+        ));
+    }
+}
+
+fn boot_bench_engine(args: &CliArgs) -> Result<KeelEngine, String> {
+    if args.bundle_dir.is_some() || args.bundle_js.is_some() {
+        let (engine, _) = KeelEngine::boot(args)?;
+        return Ok(engine);
+    }
+    let demo_css = r#"
+        body { margin: 0; padding: 24px; background: #0f172a; color: #f8fafc; font-family: sans-serif; }
+        .scroller { height: 540px; overflow-y: auto; border: 1px solid #334155; border-radius: 12px; padding: 16px; background: #1e293b; }
+        .card { padding: 16px; margin-bottom: 12px; border-radius: 10px; background: #334155; }
+    "#;
+    let demo_js = r#"
+        const box = document.createElement('div');
+        box.id = 'bench-scroller';
+        box.className = 'scroller';
+        for (let i = 0; i < 24; i++) {
+            const card = document.createElement('div');
+            card.className = 'card';
+            card.textContent = 'Keel 120-240Hz Compositor Layer Card #' + (i + 1) + ' · 한글 GPU 렌더링';
+            box.appendChild(card);
+        }
+        document.body.appendChild(box);
+    "#;
+    let (engine, _) = KeelEngine::boot_from_sources(
+        None,
+        Some(demo_js),
+        "bench-present.js",
+        Some(demo_css),
+        args.width as f32,
+        args.height as f32,
+        args.dpr,
+        None,
+    )?;
+    Ok(engine)
+}
+
+fn run_bench_present(args: &CliArgs, n_frames: usize) -> Result<(), String> {
+    let engine = boot_bench_engine(args)?;
+    let mut builder = SceneBuilder::new();
+    let scene = builder.build_scene(&engine.dom, &engine.text, engine.dpr);
+    let atlas_update = builder.take_atlas_update();
+    let layers = scene.layers.clone();
+    let scroll_layer_idx = layers
+        .iter()
+        .position(|l| l.max_scroll[1] > 1.0)
+        .unwrap_or(0);
+
+    let quads = scene.quads.len();
+    let glyphs = scene.glyphs.len();
+    let layer_count = scene.layers.len();
+
+    let (scene, atlas_update, layers) = if !args.headless
+        && args.offscreen.is_none()
+        && let Ok(event_loop) = EventLoop::new()
+    {
+        let mut app = BenchPresentApp {
+            scene,
+            atlas_update,
+            layers,
+            scroll_layer_idx,
+            width: args.width,
+            height: args.height,
+            logical_w: engine.width,
+            logical_h: engine.height,
+            target_frames: n_frames,
+            warmup_frames: 3,
+            frame_idx: 0,
+            last_present: None,
+            started_at: Instant::now(),
+            surface_failures: 0,
+            fallback_reason: None,
+            window: None,
+            surface: None,
+            device: None,
+            queue: None,
+            config: None,
+            renderer: None,
+            stats: PresentBenchStats {
+                mode: "windowed (real wgpu::Surface + queue.present)".into(),
+                adapter_info: String::new(),
+                present_mode: String::new(),
+                quads,
+                glyphs,
+                layers: layer_count,
+                get_tex_ms: Vec::with_capacity(n_frames),
+                update_layers_ms: Vec::with_capacity(n_frames),
+                render_ms: Vec::with_capacity(n_frames),
+                present_ms: Vec::with_capacity(n_frames),
+                total_ms: Vec::with_capacity(n_frames),
+                frame_delta_ms: Vec::with_capacity(n_frames),
+            },
+        };
+        let _ = event_loop.run_app(&mut app);
+        if app.stats.total_ms.len() >= n_frames {
+            app.stats.print(n_frames);
+            return Ok(());
+        }
+        if let Some(reason) = app.fallback_reason {
+            eprintln!("[keel] --bench-present falling back to offscreen GPU: {reason}");
+        }
+        (app.scene, app.atlas_update, app.layers)
+    } else {
+        (scene, atlas_update, layers)
+    };
+
+    // Offscreen fallback when display server is unavailable or `--headless` / `--offscreen` passed.
+    let (device, queue, adapter_info) =
+        create_headless_gpu_opt().ok_or_else(|| "no headless GPU adapter available".to_string())?;
+    let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    if let Some(ref upd) = atlas_update {
+        renderer.apply_atlas_update(&queue, upd);
+    }
+    let phys_w = ((args.width as f32) * engine.dpr).round().max(1.0) as u32;
+    let phys_h = ((args.height as f32) * engine.dpr).round().max(1.0) as u32;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("keel-bench-offscreen"),
+        size: wgpu::Extent3d {
+            width: phys_w,
+            height: phys_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut bench_layers = layers;
+    let mut stats = PresentBenchStats {
+        mode: "offscreen-fallback (headless GPU render target)".into(),
+        adapter_info,
+        present_mode: "Offscreen".into(),
+        quads,
+        glyphs,
+        layers: layer_count,
+        get_tex_ms: Vec::with_capacity(n_frames),
+        update_layers_ms: Vec::with_capacity(n_frames),
+        render_ms: Vec::with_capacity(n_frames),
+        present_ms: Vec::with_capacity(n_frames),
+        total_ms: Vec::with_capacity(n_frames),
+        frame_delta_ms: Vec::with_capacity(n_frames),
+    };
+
+    let warmup = 3usize;
+    let mut last_frame: Option<Instant> = None;
+    for i in 0..(warmup + n_frames) {
+        let step = (i as f32) * 3.5;
+        if let Some(layer) = bench_layers.get_mut(scroll_layer_idx) {
+            if layer.max_scroll[1] > 1.0 {
+                layer.scroll_offset[1] = step % layer.max_scroll[1];
+            } else {
+                layer.translate[1] = -((step % 120.0) - 60.0);
+            }
+        }
+        let t_total = Instant::now();
+        let t_layers = Instant::now();
+        renderer.update_layers(&queue, &bench_layers);
+        let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
+
+        let t_render = Instant::now();
+        renderer.render_to_view(&device, &queue, &view, &scene, engine.width, engine.height);
+        let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+
+        let t_wait = Instant::now();
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let present_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let now = Instant::now();
+
+        if i >= warmup {
+            if let Some(prev) = last_frame {
+                stats
+                    .frame_delta_ms
+                    .push(now.duration_since(prev).as_secs_f64() * 1000.0);
+            }
+            stats.get_tex_ms.push(0.0);
+            stats.update_layers_ms.push(layers_ms);
+            stats.render_ms.push(render_ms);
+            stats.present_ms.push(present_ms);
+            stats.total_ms.push(total_ms);
+        }
+        last_frame = Some(now);
+    }
+    stats.print(n_frames);
+    Ok(())
 }
 
 fn main() {
     let args = parse_args();
 
+    // Real window / offscreen-fallback compositor `queue.present()` benchmark mode.
+    if let Some(n_frames) = args.bench_present {
+        if let Err(e) = run_bench_present(&args, n_frames) {
+            eprintln!("[keel] bench-present error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Offscreen/Headless + DevTools TCP server mode (no GUI window required).
     if let Some(port) = args.devtools_port
         && (args.offscreen.is_some() || args.headless)
     {
-        let (tx, rx) = mpsc::channel::<UserEvent>();
+        let (tx, rx) = mpsc::channel::<ShellEvent>();
         let bound = devtools::spawn(port, DevtoolsSink::Channel(tx.clone()))
             .expect("bind devtools port");
         println!("[keel] devtools listening on 127.0.0.1:{bound}");
@@ -1965,34 +3263,66 @@ fn main() {
         return;
     }
 
-    let event_loop = EventLoop::<UserEvent>::with_user_event()
+    let event_loop = EventLoop::<ShellEvent>::with_user_event()
         .build()
         .expect("event loop");
     let proxy = event_loop.create_proxy();
 
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let a11y_active = Arc::new(AtomicBool::new(false));
+
     let _watcher = if let Some(ref dir) = args.bundle_dir {
         let _ = std::fs::create_dir_all(dir);
-        let watch_proxy = proxy.clone();
+        let watch_tx = engine_tx.clone();
         platform::watch_manifest(dir, move || {
-            let _ = watch_proxy.send_event(UserEvent::ManifestChanged);
+            let _ = watch_tx.send(EngineMsg::ManifestChanged);
         })
     } else {
         None
     };
 
     if args.watch_stdin {
-        spawn_stdin_watcher(DevtoolsSink::EventLoop(proxy.clone()));
+        spawn_stdin_watcher(DevtoolsSink::Engine(engine_tx.clone()));
     }
 
     let devtools_port = args.devtools_port.map(|port| {
-        let bound = devtools::spawn(port, DevtoolsSink::EventLoop(proxy.clone()))
+        let bound = devtools::spawn(port, DevtoolsSink::Engine(engine_tx.clone()))
             .expect("bind devtools port");
         println!("[keel] devtools listening on 127.0.0.1:{bound}");
         bound
     });
 
+    let title = args
+        .title
+        .clone()
+        .unwrap_or_else(|| "Keel Native Web Engine".to_string());
+    let init_width = args.width;
+    let init_height = args.height;
+    let init_dpr = args.dpr;
+    let dpr_set = args.dpr_set;
+
+    let _engine_thread = spawn_engine_thread(
+        args,
+        devtools_port,
+        false,
+        engine_rx,
+        ShellSink::EventLoop(proxy.clone()),
+        Arc::clone(&a11y_active),
+    );
+
     let mut app = WindowedApp {
-        core: ShellCore::new(args, devtools_port, false),
+        title,
+        init_width,
+        init_height,
+        init_dpr,
+        dpr_set,
+        proxy,
+        engine_tx: engine_tx.clone(),
+        a11y_active,
+        a11y_adapter: None,
+        latest_a11y_tree: None,
+        compositor: CompositorState::new(init_width as f32, init_height as f32, init_dpr),
+        ime: ImeState::new(),
         window: None,
         surface: None,
         device: None,
@@ -2003,6 +3333,7 @@ fn main() {
         modifiers: Modifiers::default(),
     };
     event_loop.run_app(&mut app).expect("run app");
+    let _ = engine_tx.send(EngineMsg::Shutdown);
 }
 
 #[cfg(test)]
@@ -2093,7 +3424,7 @@ mod tests {
         )
         .unwrap();
 
-        let (tx, rx) = mpsc::channel::<UserEvent>();
+        let (tx, rx) = mpsc::channel::<ShellEvent>();
         let port = devtools::spawn(0, DevtoolsSink::Channel(tx.clone())).unwrap();
         let initial_png = dir.join("initial.png");
         let shot_png = dir.join("shot.png");
@@ -2211,7 +3542,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        tx.send(UserEvent::ManifestChanged).unwrap();
+        tx.send(ShellEvent::ManifestChanged).unwrap();
 
         let st2 = send_dt(port, json!({ "cmd": "style", "id": "root" }));
         assert_eq!(st2["style"]["display"], "block");
@@ -2243,7 +3574,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        tx.send(UserEvent::ManifestChanged).unwrap();
+        tx.send(ShellEvent::ManifestChanged).unwrap();
 
         let after_js = send_dt(
             port,
@@ -2275,7 +3606,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        tx.send(UserEvent::ManifestChanged).unwrap();
+        tx.send(ShellEvent::ManifestChanged).unwrap();
 
         let after_rollback = send_dt(
             port,
@@ -2305,8 +3636,608 @@ mod tests {
         assert_eq!(diags["ok"], true);
         assert!(!diags["jsErrors"].as_array().unwrap().is_empty());
 
-        let _ = tx.send(UserEvent::Shutdown);
+        let _ = tx.send(ShellEvent::Shutdown);
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoupled_engine_thread_delivers_scenes_scroll_ime_and_a11y() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-shell-engine-thread-test-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let css = r#"
+            body { margin: 0; padding: 16px; background: #ffffff; font-family: sans-serif; }
+            #scroller { width: 320px; height: 140px; overflow-y: auto; border: 1px solid #cbd5e1; }
+            .row { height: 60px; padding: 8px; }
+            #kr-input { width: 260px; height: 36px; padding: 6px; border: 1px solid #334155; font-size: 16px; }
+            #action-btn { width: 120px; height: 34px; }
+        "#;
+        let js = r#"
+            globalThis.__scrollEvents = 0;
+            globalThis.__clicks = 0;
+            const scroller = document.createElement('div');
+            scroller.id = 'scroller';
+            scroller.addEventListener('scroll', () => { globalThis.__scrollEvents += 1; });
+            for (let i = 0; i < 8; i++) {
+                const row = document.createElement('div');
+                row.className = 'row';
+                row.textContent = 'Item ' + i;
+                scroller.appendChild(row);
+            }
+            const input = document.createElement('input');
+            input.id = 'kr-input';
+            input.setAttribute('aria-label', 'Korean Search');
+            const btn = document.createElement('button');
+            btn.id = 'action-btn';
+            btn.textContent = 'Run Action';
+            btn.addEventListener('click', () => {
+                globalThis.__clicks += 1;
+                btn.textContent = 'Clicked ' + globalThis.__clicks;
+            });
+            document.body.appendChild(scroller);
+            document.body.appendChild(input);
+            document.body.appendChild(btn);
+        "#;
+        std::fs::write(dir.join("bundle.js"), js).unwrap();
+        std::fs::write(dir.join("bundle.css"), css).unwrap();
+
+        let args = CliArgs {
+            bundle_js: Some(dir.join("bundle.js")),
+            bundle_css: Some(dir.join("bundle.css")),
+            no_snapshot: true,
+            width: 500,
+            height: 400,
+            width_set: true,
+            height_set: true,
+            dpr: 1.0,
+            dpr_set: true,
+            ..Default::default()
+        };
+
+        let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+        let (ev_tx, ev_rx) = mpsc::channel::<ShellEvent>();
+        let a11y_active = Arc::new(AtomicBool::new(false));
+
+        let handle = spawn_engine_thread(
+            args,
+            None,
+            true,
+            engine_rx,
+            ShellSink::Channel(ev_tx),
+            Arc::clone(&a11y_active),
+        );
+
+        let recv_scene = |ev_rx: &mpsc::Receiver<ShellEvent>| -> SceneFrame {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Ok(ShellEvent::SceneReady(frame)) =
+                    ev_rx.recv_timeout(Duration::from_millis(200))
+                {
+                    return frame;
+                }
+            }
+            panic!("timed out waiting for SceneReady from Engine Thread");
+        };
+
+        // 1. Boot on Engine Thread -> SceneReady arrives with zero AccessKit cost while inactive.
+        engine_tx.send(EngineMsg::BootInitial).unwrap();
+        let initial = recv_scene(&ev_rx);
+        assert!(initial.a11y_tree.is_none(), "a11y tree must be skipped while inactive");
+        assert!(!initial.ime_allowed);
+        assert!(
+            initial.display_list.layers.len() >= 2,
+            "expected root + scrollable container layer"
+        );
+
+        // 2. Apply scene to Main-Thread CompositorState and perform instant compositor scroll.
+        let mut compositor = CompositorState::new(500.0, 400.0, 1.0);
+        compositor.apply_scene_frame(&initial);
+        let scroller_layer = compositor
+            .active_layers
+            .iter()
+            .find(|l| l.max_scroll[1] > 100.0)
+            .expect("scrollable layer present");
+        let scroller_node_id = scroller_layer.node_id;
+        let hit_x = scroller_layer.viewport_rect.x + 20.0;
+        let hit_y = scroller_layer.viewport_rect.y + 20.0;
+
+        let (dirty, commits) = compositor.handle_mouse_wheel(
+            (hit_x, hit_y),
+            winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
+                0.0, -90.0,
+            )),
+            winit::event::TouchPhase::Moved,
+        );
+        assert!(dirty);
+        assert_eq!(commits, vec![(scroller_node_id, [0.0, 90.0])]);
+
+        // Send throttled ScrollSync to Engine Thread -> JS `scroll` listener runs without blocking compositor.
+        engine_tx.send(EngineMsg::ScrollSync(commits)).unwrap();
+
+        // 3. Activate AccessKit -> RequestA11yTree returns full TreeUpdate with nodes.
+        a11y_active.store(true, Ordering::Release);
+        engine_tx.send(EngineMsg::RequestA11yTree).unwrap();
+        let tree = loop {
+            match ev_rx.recv_timeout(Duration::from_secs(5)).expect("a11y tree") {
+                ShellEvent::A11yTreeReady(t) => break t,
+                _ => continue,
+            }
+        };
+        let input_dom_id = tree
+            .nodes
+            .iter()
+            .find_map(|(aid, n)| {
+                (n.author_id() == Some("kr-input")).then(|| a11y::a11y_to_dom_id(*aid).unwrap())
+            })
+            .expect("kr-input in a11y tree");
+        let btn_dom_id = tree
+            .nodes
+            .iter()
+            .find_map(|(aid, n)| {
+                (n.author_id() == Some("action-btn")).then(|| a11y::a11y_to_dom_id(*aid).unwrap())
+            })
+            .expect("action-btn in a11y tree");
+
+        // 4. AccessKit Focus -> enables IME & returns caret metrics + updated a11y tree.
+        engine_tx
+            .send(EngineMsg::A11yAction(A11yAction::Focus(input_dom_id)))
+            .unwrap();
+        let focused_frame = recv_scene(&ev_rx);
+        assert!(focused_frame.ime_allowed);
+        assert!(focused_frame.ime_metrics.is_some());
+        assert_eq!(
+            focused_frame.a11y_tree.as_ref().map(|t| t.focus),
+            Some(a11y::dom_to_a11y_id(input_dom_id))
+        );
+
+        // 5. Korean IME Preedit -> empty Preedit -> Commit on Engine Thread.
+        engine_tx
+            .send(EngineMsg::Ime(ImeAction::Preedit {
+                text: "한".into(),
+                cursor_bytes: Some((0, 3)),
+            }))
+            .unwrap();
+        let preedit_frame = recv_scene(&ev_rx);
+        assert!(
+            preedit_frame
+                .ime_metrics
+                .and_then(|m| m.preedit_rect)
+                .is_some(),
+            "active Hangul preedit must report preedit_rect"
+        );
+
+        engine_tx
+            .send(EngineMsg::Ime(ImeAction::Preedit {
+                text: String::new(),
+                cursor_bytes: None,
+            }))
+            .unwrap();
+        let _ = recv_scene(&ev_rx);
+
+        engine_tx
+            .send(EngineMsg::Ime(ImeAction::Commit("한글".into())))
+            .unwrap();
+        let commit_frame = recv_scene(&ev_rx);
+        assert!(commit_frame.ime_metrics.and_then(|m| m.preedit_rect).is_none());
+
+        // 6. AccessKit Click action on button mutates DOM via JS click handler.
+        engine_tx
+            .send(EngineMsg::A11yAction(A11yAction::Click(btn_dom_id)))
+            .unwrap();
+        let clicked_frame = recv_scene(&ev_rx);
+        let clicked_btn_label = clicked_frame
+            .a11y_tree
+            .as_ref()
+            .and_then(|t| {
+                t.nodes
+                    .iter()
+                    .find(|(aid, _)| *aid == a11y::dom_to_a11y_id(btn_dom_id))
+                    .and_then(|(_, n)| n.label().map(str::to_string))
+            });
+        assert_eq!(clicked_btn_label.as_deref(), Some("Clicked 1"));
+
+        // Verify JS scroll event fired asynchronously from ScrollSync via DevTools eval.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        engine_tx
+            .send(EngineMsg::Devtools(DevRequest {
+                cmd: "eval".into(),
+                args: json!({ "cmd": "eval", "code": "globalThis.__scrollEvents" }),
+                reply: reply_tx,
+            }))
+            .unwrap();
+        let scroll_ev_resp = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(scroll_ev_resp["value"], "1");
+
+        engine_tx.send(EngineMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devtools_scroll_korean_ime_and_a11y_commands_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-shell-wave42-dt-test-{}-{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let css = r#"
+            body { margin: 0; padding: 20px; background: #0f172a; color: #f8fafc; font-family: sans-serif; }
+            #list { width: 340px; height: 150px; overflow-y: auto; border: 2px solid #334155; background: #1e293b; }
+            .item { height: 50px; padding: 10px; border-bottom: 1px solid #334155; }
+            #kr-box { width: 320px; height: 38px; padding: 8px; margin-top: 12px; background: #ffffff; color: #0f172a; border: 1px solid #64748b; }
+        "#;
+        let js = r#"
+            globalThis.__events = [];
+            globalThis.__scrollTopLog = [];
+            globalThis.__btnClicks = 0;
+
+            const list = document.createElement('div');
+            list.id = 'list';
+            list.addEventListener('scroll', () => {
+                globalThis.__scrollTopLog.push(Math.round(list.scrollTop));
+            });
+            for (let i = 0; i < 10; i++) {
+                const it = document.createElement('div');
+                it.id = 'item-' + i;
+                it.className = 'item';
+                it.textContent = 'Row #' + i + ' 한글 스크롤';
+                list.appendChild(it);
+            }
+
+            const input = document.createElement('input');
+            input.id = 'kr-box';
+            input.setAttribute('aria-label', '한글 입력');
+            for (const evName of ['compositionstart', 'compositionupdate', 'compositionend', 'input']) {
+                input.addEventListener(evName, (e) => {
+                    globalThis.__events.push(evName + ':' + (e.data ?? '') + ':' + Boolean(e.isComposing));
+                });
+            }
+
+            const dlg = document.createElement('div');
+            dlg.id = 'radix-dlg';
+            dlg.setAttribute('role', 'dialog');
+            dlg.setAttribute('aria-modal', 'true');
+            dlg.setAttribute('aria-labelledby', 'dlg-heading');
+            const heading = document.createElement('h2');
+            heading.id = 'dlg-heading';
+            heading.textContent = 'Settings Dialog';
+            const btn = document.createElement('button');
+            btn.id = 'dlg-save';
+            btn.textContent = 'Save Changes';
+            btn.addEventListener('click', () => { globalThis.__btnClicks += 1; });
+            dlg.appendChild(heading);
+            dlg.appendChild(btn);
+
+            document.body.appendChild(list);
+            document.body.appendChild(input);
+            document.body.appendChild(dlg);
+        "#;
+
+        std::fs::write(dir.join("bundle.js"), js).unwrap();
+        std::fs::write(dir.join("bundle.css"), css).unwrap();
+
+        let (tx, rx) = mpsc::channel::<ShellEvent>();
+        let port = devtools::spawn(0, DevtoolsSink::Channel(tx.clone())).unwrap();
+        let args = CliArgs {
+            bundle_js: Some(dir.join("bundle.js")),
+            bundle_css: Some(dir.join("bundle.css")),
+            no_snapshot: true,
+            headless: true,
+            devtools_port: Some(port),
+            width: 500,
+            height: 450,
+            width_set: true,
+            height_set: true,
+            dpr: 1.0,
+            dpr_set: true,
+            ..Default::default()
+        };
+
+        let server_tx = tx.clone();
+        let handle = std::thread::spawn(move || {
+            run_offscreen_server(args, server_tx, rx, port).unwrap();
+        });
+
+        // 1. Scroll command by id (relative dy) and by coordinates (x/y) + absolute top
+        let box_before = send_dt(port, json!({ "cmd": "box", "id": "item-0" }));
+        let y_before = box_before["rect"]["y"].as_f64().unwrap();
+
+        let sc1 = send_dt(port, json!({ "cmd": "scroll", "id": "list", "dy": 100.0 }));
+        assert_eq!(sc1["ok"], true);
+        assert_eq!(sc1["scrollTop"], 100.0);
+        assert!(sc1["maxScrollTop"].as_f64().unwrap() > 200.0);
+
+        let box_after = send_dt(port, json!({ "cmd": "box", "id": "item-0" }));
+        let y_after = box_after["rect"]["y"].as_f64().unwrap();
+        assert!(
+            ((y_before - y_after) - 100.0).abs() < 1.5,
+            "child rect y should shift by -scrollTop (before={y_before}, after={y_after})"
+        );
+
+        let sc2 = send_dt(
+            port,
+            json!({ "cmd": "scroll", "x": 60.0, "y": 60.0, "dy": 45.0 }),
+        );
+        assert_eq!(sc2["ok"], true);
+        assert_eq!(sc2["scrollTop"], 145.0);
+
+        let sc3 = send_dt(port, json!({ "cmd": "scroll", "id": "list", "top": 200.0 }));
+        assert_eq!(sc3["ok"], true);
+        assert_eq!(sc3["scrollTop"], 200.0);
+
+        let scroll_log = send_dt(
+            port,
+            json!({ "cmd": "eval", "code": "JSON.stringify(globalThis.__scrollTopLog)" }),
+        );
+        assert_eq!(scroll_log["value"], "[100,145,200]");
+
+        // 2. Korean Hangul IME composition sequence (ㅎ -> 하 -> 한 -> "" -> commit "한글")
+        let foc = send_dt(port, json!({ "cmd": "focus", "id": "kr-box" }));
+        assert_eq!(foc["ok"], true);
+        assert_eq!(foc["imeAllowed"], true);
+
+        let p1 = send_dt(
+            port,
+            json!({ "cmd": "ime", "action": "preedit", "text": "ㅎ" }),
+        );
+        assert_eq!(p1["ok"], true);
+        assert_eq!(p1["preedit"], "ㅎ");
+        assert!(p1["preeditRect"]["w"].as_f64().unwrap() > 0.0);
+
+        let p2 = send_dt(
+            port,
+            json!({ "cmd": "ime", "action": "preedit", "text": "한" }),
+        );
+        assert_eq!(p2["ok"], true);
+        assert_eq!(p2["preedit"], "한");
+
+        // winit emits empty preedit before Commit -> must NOT fire compositionend prematurely!
+        let p_empty = send_dt(
+            port,
+            json!({ "cmd": "ime", "action": "preedit", "text": "" }),
+        );
+        assert_eq!(p_empty["ok"], true);
+        assert!(p_empty["preedit"].is_null());
+
+        let committed = send_dt(
+            port,
+            json!({ "cmd": "ime", "action": "commit", "text": "한글" }),
+        );
+        assert_eq!(committed["ok"], true);
+        assert_eq!(committed["value"], "한글");
+        assert!(committed["preedit"].is_null());
+
+        let ev_log = send_dt(
+            port,
+            json!({ "cmd": "eval", "code": "JSON.stringify(globalThis.__events)" }),
+        );
+        let events: Vec<String> =
+            serde_json::from_str(ev_log["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("compositionstart:"))
+                .count(),
+            1,
+            "compositionstart must fire exactly once: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("compositionend:"))
+                .count(),
+            1,
+            "compositionend must fire exactly once (no double-end on empty preedit): {events:?}"
+        );
+        assert!(events.iter().any(|e| e == "compositionend:한글:false"));
+        assert!(events.iter().any(|e| e == "input:한글:false"));
+
+        // 3. AccessKit `a11y` tree summary & ActionRequested dispatch (Click + SetValue)
+        let a11y_resp = send_dt(port, json!({ "cmd": "a11y" }));
+        assert_eq!(a11y_resp["ok"], true);
+        assert_eq!(a11y_resp["root"], 0);
+        let nodes = a11y_resp["nodes"].as_array().unwrap();
+        assert!(
+            nodes.iter().any(|n| n["role"] == "Dialog"
+                && n["label"] == "Settings Dialog"
+                && n["states"]["modal"] == true),
+            "Radix Dialog missing from a11y tree: {a11y_resp}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n["authorId"] == "kr-box" && n["value"] == "한글"),
+            "kr-box with Korean value missing from a11y tree"
+        );
+
+        let a11y_click = send_dt(
+            port,
+            json!({ "cmd": "a11y", "action": "click", "id": "dlg-save" }),
+        );
+        assert_eq!(a11y_click["ok"], true);
+        let clicks = send_dt(
+            port,
+            json!({ "cmd": "eval", "code": "globalThis.__btnClicks" }),
+        );
+        assert_eq!(clicks["value"], "1");
+
+        let a11y_set = send_dt(
+            port,
+            json!({ "cmd": "a11y", "action": "setValue", "id": "kr-box", "value": "키엘 엔진" }),
+        );
+        assert_eq!(a11y_set["ok"], true);
+        let val_after = send_dt(
+            port,
+            json!({ "cmd": "eval", "code": "document.getElementById('kr-box').value" }),
+        );
+        assert_eq!(val_after["value"], "키엘 엔진");
+
+        let _ = tx.send(ShellEvent::Shutdown);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_renders_korean_ime_preedit_underline_caret_and_clipped_scroll() {
+        let Some((device, queue, _)) = create_headless_gpu_opt() else {
+            return;
+        };
+
+        let css = r#"
+            body { margin: 0; padding: 24px; background: #0f172a; color: #f8fafc; font-family: sans-serif; }
+            .title { font-size: 20px; font-weight: 700; margin-bottom: 12px; color: #f8fafc; }
+            #kr-input {
+                width: 420px;
+                height: 44px;
+                padding: 10px 14px;
+                background: #ffffff;
+                color: #0f172a;
+                border: 2px solid #3b82f6;
+                border-radius: 8px;
+                font-size: 18px;
+                margin-bottom: 18px;
+            }
+            #clip-scroller {
+                width: 420px;
+                height: 160px;
+                overflow-y: auto;
+                background: #1e293b;
+                border: 2px solid #475569;
+                border-radius: 10px;
+                padding: 10px;
+            }
+            .row-top { height: 70px; background: #ef4444; border-radius: 6px; padding: 12px; margin-bottom: 10px; color: #ffffff; }
+            .row-mid { height: 70px; background: #10b981; border-radius: 6px; padding: 12px; margin-bottom: 10px; color: #ffffff; }
+            .row-bot { height: 120px; background: #f59e0b; border-radius: 6px; padding: 12px; color: #0f172a; }
+        "#;
+        let js = r#"
+            const title = document.createElement('div');
+            title.className = 'title';
+            title.textContent = 'Keel Korean IME + Clipped Compositor Scroll';
+
+            const input = document.createElement('input');
+            input.id = 'kr-input';
+
+            const scroller = document.createElement('div');
+            scroller.id = 'clip-scroller';
+
+            const r0 = document.createElement('div');
+            r0.className = 'row-top';
+            r0.textContent = 'Row 1 (Scrolled Above Clip)';
+            const r1 = document.createElement('div');
+            r1.className = 'row-mid';
+            r1.textContent = 'Row 2 (Visible Inside Clip) · 한글 렌더링';
+            const r2 = document.createElement('div');
+            r2.className = 'row-bot';
+            r2.textContent = 'Row 3 (Clipped Below Container)';
+
+            scroller.appendChild(r0);
+            scroller.appendChild(r1);
+            scroller.appendChild(r2);
+
+            document.body.appendChild(title);
+            document.body.appendChild(input);
+            document.body.appendChild(scroller);
+        "#;
+
+        let (mut engine, _) = KeelEngine::boot_from_sources(
+            None,
+            Some(js),
+            "ime-scroll-render.js",
+            Some(css),
+            500.0,
+            340.0,
+            1.0,
+            None,
+        )
+        .unwrap();
+
+        // Focus input, commit "안녕 ", then leave active Korean Hangul preedit "한글" for underline + caret!
+        let input_id = engine.dom.get_element_by_id("kr-input").unwrap();
+        engine.focus_node(input_id);
+        engine
+            .dispatch_ime(&ImeAction::Commit("안녕 ".into()))
+            .unwrap();
+        engine
+            .dispatch_ime(&ImeAction::Preedit {
+                text: "한글".into(),
+                cursor_bytes: Some((0, "한글".len())),
+            })
+            .unwrap();
+
+        // Scroll container down by 80px so red Row 1 scrolls above clip, green Row 2 is visible,
+        // and amber Row 3 overflows below the clip boundary (must be discarded by fragment shader!).
+        let scroller_id = engine.dom.get_element_by_id("clip-scroller").unwrap();
+        let (clamped, changed, _) = engine.apply_scroll_offset(scroller_id, 0.0, 80.0, true);
+        assert!(changed);
+        assert_eq!(clamped[1], 80.0);
+
+        let metrics = engine
+            .ime_metrics()
+            .expect("IME visual metrics present for active Hangul preedit");
+        let pre_rect = metrics
+            .preedit_rect
+            .expect("preedit_rect present for active Hangul preedit");
+
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let scene = renderer.build_scene(&engine.dom, &engine.text, 1.0);
+        let (pw, ph, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 500, 340, 1.0)
+            .expect("offscreen capture");
+        assert_eq!((pw, ph), (500, 340));
+
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * pw + x) * 4) as usize;
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+        };
+
+        // 1. Check Korean IME preedit blue underline (~#2563eb) along the bottom of pre_rect.
+        let ux = (pre_rect.x + pre_rect.width * 0.5).round() as u32;
+        let uy_start = (pre_rect.y + pre_rect.height - 3.0).max(0.0) as u32;
+        let uy_end = ((pre_rect.y + pre_rect.height + 2.0) as u32).min(ph - 1);
+        let found_underline = (uy_start..=uy_end).any(|y| {
+            let c = px(ux.min(pw - 1), y);
+            c[2] > 180 && c[0] < 90
+        });
+        assert!(
+            found_underline,
+            "expected blue Korean IME preedit underline near x={ux}, y={uy_start}..={uy_end}"
+        );
+
+        // 2. Check IME caret quad (dark slate) inside caret_rect.
+        let cx = (metrics.caret_rect.x + 0.5).round() as u32;
+        let cy = (metrics.caret_rect.y + metrics.caret_rect.height * 0.5).round() as u32;
+        let found_caret = (cx.saturating_sub(1)..=(cx + 1).min(pw - 1)).any(|x| {
+            let c = px(x, cy.min(ph - 1));
+            c[0] < 60 && c[1] < 65 && c[2] < 80
+        });
+        assert!(
+            found_caret,
+            "expected dark IME caret near ({cx}, {cy})"
+        );
+
+        // 3. Check scroll clipping: below #clip-scroller bottom edge must be dark slate body bg (#0f172a), NOT amber Row 3!
+        let scroller_rect = engine.dom.get_bounding_client_rect(scroller_id);
+        let below_y = ((scroller_rect.y + scroller_rect.height + 12.0) as u32).min(ph - 1);
+        let below_px = px(120, below_y);
+        assert!(
+            below_px[0] < 35 && below_px[1] < 45 && below_px[2] < 70,
+            "overflowing child below #clip-scroller must be clipped to body bg, got {below_px:?} at y={below_y}"
+        );
+
+        // Optionally export verification screenshot when requested by env var.
+        if let Ok(out_path) = std::env::var("KEEL_TEST_IME_SCROLL_PNG") {
+            let hi_scene = renderer.build_scene(&engine.dom, &engine.text, 2.0);
+            renderer
+                .render_offscreen_png(&device, &queue, &hi_scene, 500, 340, 2.0, Path::new(&out_path))
+                .expect("write verification screenshot");
+        }
     }
 }

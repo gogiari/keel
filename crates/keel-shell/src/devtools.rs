@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use winit::event_loop::EventLoopProxy;
 
-use crate::UserEvent;
+use crate::compositor_loop::{EngineMsg, ShellEvent};
 
 pub struct DevRequest {
     pub cmd: String,
@@ -19,15 +19,18 @@ pub struct DevRequest {
 
 #[derive(Clone)]
 pub enum DevtoolsSink {
-    EventLoop(EventLoopProxy<UserEvent>),
-    Channel(mpsc::Sender<UserEvent>),
+    #[allow(dead_code)]
+    EventLoop(EventLoopProxy<ShellEvent>),
+    Channel(mpsc::Sender<ShellEvent>),
+    Engine(mpsc::Sender<EngineMsg>),
 }
 
 impl DevtoolsSink {
-    fn send(&self, event: UserEvent) -> bool {
+    fn send(&self, req: DevRequest) -> bool {
         match self {
-            Self::EventLoop(proxy) => proxy.send_event(event).is_ok(),
-            Self::Channel(tx) => tx.send(event).is_ok(),
+            Self::EventLoop(proxy) => proxy.send_event(ShellEvent::Devtools(req)).is_ok(),
+            Self::Channel(tx) => tx.send(ShellEvent::Devtools(req)).is_ok(),
+            Self::Engine(tx) => tx.send(EngineMsg::Devtools(req)).is_ok(),
         }
     }
 }
@@ -63,12 +66,12 @@ fn serve(stream: TcpStream, sink: DevtoolsSink) -> std::io::Result<()> {
                     .unwrap_or("")
                     .to_string();
                 let (tx, rx) = mpsc::channel();
-                let ev = UserEvent::Devtools(DevRequest {
+                let req = DevRequest {
                     cmd,
                     args: req,
                     reply: tx,
-                });
-                if !sink.send(ev) {
+                };
+                if !sink.send(req) {
                     serde_json::json!({ "ok": false, "error": "app is shutting down" })
                 } else {
                     rx.recv_timeout(Duration::from_secs(30))

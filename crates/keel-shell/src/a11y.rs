@@ -1,10 +1,9 @@
-#![allow(dead_code)] // Wired into keel-shell event loop in Wave 4.2.
-
 use accesskit::{
     Action, ActionData, ActionRequest, Affine, Invalid, Live, Node as A11yNode, NodeId as A11yId,
     Orientation, Rect as A11yRect, Role, Toggled, Tree, TreeId, TreeUpdate,
 };
 use keel_dom::{Dom, ElementNode, NodeId as DomNodeId, NodeKind};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use style::values::specified::box_::Visibility;
 use style_dom::ElementState;
@@ -122,6 +121,99 @@ pub fn build_tree_update(dom: &Dom, window_title: &str, dpr: f64) -> TreeUpdate 
         tree_id: TreeId::ROOT,
         focus,
     }
+}
+
+/// Serializes an AccessKit `TreeUpdate` into a structured JSON summary for DevTools `a11y`.
+pub fn tree_update_to_json(update: &TreeUpdate) -> Value {
+    let root_id = update
+        .tree
+        .as_ref()
+        .map(|t| t.root.0)
+        .unwrap_or(ROOT_NODE_ID.0);
+    let nodes: Vec<Value> = update
+        .nodes
+        .iter()
+        .map(|(id, node)| {
+            let bounds = node.bounds().map(|b| {
+                json!({
+                    "x": b.x0,
+                    "y": b.y0,
+                    "w": (b.x1 - b.x0).max(0.0),
+                    "h": (b.y1 - b.y0).max(0.0),
+                })
+            });
+            let mut actions = Vec::new();
+            for (act, name) in [
+                (Action::Click, "click"),
+                (Action::Focus, "focus"),
+                (Action::SetValue, "setValue"),
+                (Action::ScrollIntoView, "scrollIntoView"),
+            ] {
+                if node.supports_action(act) {
+                    actions.push(name);
+                }
+            }
+            let children: Vec<u64> = node.children().iter().map(|c| c.0).collect();
+            let mut states = serde_json::Map::new();
+            if node.is_disabled() {
+                states.insert("disabled".into(), json!(true));
+            }
+            if node.is_read_only() {
+                states.insert("readOnly".into(), json!(true));
+            }
+            if node.is_required() {
+                states.insert("required".into(), json!(true));
+            }
+            if let Some(exp) = node.is_expanded() {
+                states.insert("expanded".into(), json!(exp));
+            }
+            if let Some(sel) = node.is_selected() {
+                states.insert("selected".into(), json!(sel));
+            }
+            if let Some(tog) = node.toggled() {
+                states.insert("toggled".into(), json!(format!("{tog:?}")));
+            }
+            if node.is_modal() {
+                states.insert("modal".into(), json!(true));
+            }
+            if let Some(live) = node.live() {
+                states.insert("live".into(), json!(format!("{live:?}")));
+            }
+            if let Some(level) = node.level() {
+                states.insert("level".into(), json!(level));
+            }
+            let mut obj = json!({
+                "id": id.0,
+                "domId": a11y_to_dom_id(*id),
+                "role": format!("{:?}", node.role()),
+                "label": node.label(),
+                "value": node.value(),
+                "htmlTag": node.html_tag(),
+                "authorId": node.author_id(),
+                "bounds": bounds,
+                "children": children,
+                "actions": actions,
+                "states": Value::Object(states),
+            });
+            if !node.labelled_by().is_empty() {
+                obj["labelledBy"] = json!(
+                    node.labelled_by()
+                        .iter()
+                        .map(|r| r.0)
+                        .collect::<Vec<u64>>()
+                );
+            }
+            obj
+        })
+        .collect();
+
+    json!({
+        "root": root_id,
+        "focus": update.focus.0,
+        "focusDomId": a11y_to_dom_id(update.focus),
+        "nodeCount": nodes.len(),
+        "nodes": nodes,
+    })
 }
 
 fn build_subtree(

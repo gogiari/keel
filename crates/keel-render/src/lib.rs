@@ -75,6 +75,14 @@ struct CachedGlyph {
     height: f32,
 }
 
+/// Dirty row band of the `R8Unorm` glyph atlas ready for GPU upload on the compositor thread.
+#[derive(Clone)]
+pub struct AtlasUpdate {
+    pub y_offset: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 struct GlyphAtlas {
     pixels: Vec<u8>,
     cursor_x: u32,
@@ -83,6 +91,8 @@ struct GlyphAtlas {
     cache: HashMap<GlyphKey, CachedGlyph>,
     scale_cx: ScaleContext,
     dirty: bool,
+    dirty_y_min: u32,
+    dirty_y_max: u32,
 }
 
 impl GlyphAtlas {
@@ -94,8 +104,31 @@ impl GlyphAtlas {
             row_height: 0,
             cache: HashMap::new(),
             scale_cx: ScaleContext::new(),
-            dirty: true,
+            dirty: false,
+            dirty_y_min: ATLAS_SIZE,
+            dirty_y_max: 0,
         }
+    }
+
+    fn take_update(&mut self) -> Option<AtlasUpdate> {
+        if !self.dirty || self.dirty_y_max <= self.dirty_y_min {
+            self.dirty = false;
+            return None;
+        }
+        let y_offset = self.dirty_y_min;
+        let y_end = self.dirty_y_max.min(ATLAS_SIZE);
+        let height = y_end - y_offset;
+        let start = (y_offset * ATLAS_SIZE) as usize;
+        let end = (y_end * ATLAS_SIZE) as usize;
+        let pixels = self.pixels[start..end].to_vec();
+        self.dirty = false;
+        self.dirty_y_min = ATLAS_SIZE;
+        self.dirty_y_max = 0;
+        Some(AtlasUpdate {
+            y_offset,
+            height,
+            pixels,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -165,6 +198,9 @@ impl GlyphAtlas {
             self.cursor_x = 1;
             self.cursor_y = 1;
             self.row_height = 0;
+            self.dirty = true;
+            self.dirty_y_min = 0;
+            self.dirty_y_max = ATLAS_SIZE;
         }
 
         let x0 = self.cursor_x;
@@ -180,6 +216,8 @@ impl GlyphAtlas {
         self.cursor_x += w + 1;
         self.row_height = self.row_height.max(h);
         self.dirty = true;
+        self.dirty_y_min = self.dirty_y_min.min(y0);
+        self.dirty_y_max = self.dirty_y_max.max((y0 + h).min(ATLAS_SIZE));
 
         let inv = 1.0 / ATLAS_SIZE as f32;
         let cached = CachedGlyph {
@@ -227,283 +265,29 @@ impl DisplayList {
 /// Backward-compatible alias for `DisplayList`.
 pub type SceneList = DisplayList;
 
-pub struct GpuRenderer {
-    format: wgpu::TextureFormat,
-    quad_pipeline: wgpu::RenderPipeline,
-    glyph_pipeline: wgpu::RenderPipeline,
-    uniform_buf: wgpu::Buffer,
-    layer_buf: wgpu::Buffer,
-    layers_overridden: Cell<bool>,
-    quad_bind_group: wgpu::BindGroup,
-    glyph_bind_group: wgpu::BindGroup,
-    atlas_tex: wgpu::Texture,
+/// CPU-only scene builder & glyph rasterizer that can run on the Engine thread independently
+/// of `wgpu::Device`/`Queue`/`Surface` on the Main/Compositor thread.
+pub struct SceneBuilder {
     atlas: GlyphAtlas,
 }
 
-impl GpuRenderer {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("keel-uniforms"),
-            contents: bytemuck::bytes_of(&Uniforms {
-                viewport: [1280.0, 800.0],
-                _pad: [0.0; 2],
-            }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+impl Default for SceneBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-        let initial_layers = vec![GpuLayer::IDENTITY; MAX_COMPOSITOR_LAYERS];
-        let layer_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("keel-compositor-layers"),
-            contents: bytemuck::cast_slice(&initial_layers),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("keel-quad-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let quad_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("keel-quad-bg"),
-            layout: &quad_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: layer_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("keel-quad-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("quad.wgsl").into()),
-        });
-
-        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("keel-quad-pl"),
-            bind_group_layouts: &[Some(&quad_bgl)],
-            immediate_size: 0,
-        });
-
-        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("keel-quad-pipeline"),
-            layout: Some(&quad_layout),
-            vertex: wgpu::VertexState {
-                module: &quad_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4,
-                        1 => Float32x4,
-                        2 => Float32x4,
-                        3 => Float32x4,
-                        4 => Float32x4,
-                        5 => Uint32,
-                    ],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &quad_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // Glyph atlas texture + pipeline
-        let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("keel-glyph-atlas"),
-            size: wgpu::Extent3d {
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let glyph_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("keel-glyph-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let glyph_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("keel-glyph-bg"),
-            layout: &glyph_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: layer_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let glyph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("keel-glyph-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("glyph.wgsl").into()),
-        });
-
-        let glyph_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("keel-glyph-pl"),
-            bind_group_layouts: &[Some(&glyph_bgl)],
-            immediate_size: 0,
-        });
-
-        let glyph_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("keel-glyph-pipeline"),
-            layout: Some(&glyph_layout),
-            vertex: wgpu::VertexState {
-                module: &glyph_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GlyphInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4,
-                        1 => Float32x4,
-                        2 => Float32x4,
-                        3 => Uint32,
-                    ],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &glyph_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
+impl SceneBuilder {
+    pub fn new() -> Self {
         Self {
-            format,
-            quad_pipeline,
-            glyph_pipeline,
-            uniform_buf,
-            layer_buf,
-            layers_overridden: Cell::new(false),
-            quad_bind_group,
-            glyph_bind_group,
-            atlas_tex,
             atlas: GlyphAtlas::new(),
         }
     }
 
-    pub fn format(&self) -> wgpu::TextureFormat {
-        self.format
-    }
-
-    /// Uploads updated `CompositorLayer` transforms, scroll offsets, opacity, and clip rects
-    /// into the GPU storage buffer without rebuilding quads/glyphs or touching V8.
-    pub fn update_layers(&self, queue: &wgpu::Queue, layers: &[CompositorLayer]) {
-        let packed = pack_gpu_layers(layers);
-        queue.write_buffer(&self.layer_buf, 0, bytemuck::cast_slice(&packed));
-        self.layers_overridden.set(true);
+    /// Returns any newly rasterized glyph atlas rows since the last upload, or `None` when
+    /// all glyphs were served from cache (zero-copy steady state).
+    pub fn take_atlas_update(&mut self) -> Option<AtlasUpdate> {
+        self.atlas.take_update()
     }
 
     pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> DisplayList {
@@ -858,6 +642,320 @@ impl GpuRenderer {
             }
         }
     }
+}
+
+pub struct GpuRenderer {
+    format: wgpu::TextureFormat,
+    quad_pipeline: wgpu::RenderPipeline,
+    glyph_pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    layer_buf: wgpu::Buffer,
+    layers_overridden: Cell<bool>,
+    quad_bind_group: wgpu::BindGroup,
+    glyph_bind_group: wgpu::BindGroup,
+    atlas_tex: wgpu::Texture,
+    scene_builder: SceneBuilder,
+}
+
+impl GpuRenderer {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("keel-uniforms"),
+            contents: bytemuck::bytes_of(&Uniforms {
+                viewport: [1280.0, 800.0],
+                _pad: [0.0; 2],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let initial_layers = vec![GpuLayer::IDENTITY; MAX_COMPOSITOR_LAYERS];
+        let layer_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("keel-compositor-layers"),
+            contents: bytemuck::cast_slice(&initial_layers),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("keel-quad-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let quad_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("keel-quad-bg"),
+            layout: &quad_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: layer_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("keel-quad-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("quad.wgsl").into()),
+        });
+
+        let quad_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("keel-quad-pl"),
+            bind_group_layouts: &[Some(&quad_bgl)],
+            immediate_size: 0,
+        });
+
+        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("keel-quad-pipeline"),
+            layout: Some(&quad_layout),
+            vertex: wgpu::VertexState {
+                module: &quad_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4,
+                        1 => Float32x4,
+                        2 => Float32x4,
+                        3 => Float32x4,
+                        4 => Float32x4,
+                        5 => Uint32,
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &quad_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Glyph atlas texture + pipeline
+        let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("keel-glyph-atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let glyph_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("keel-glyph-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let glyph_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("keel-glyph-bg"),
+            layout: &glyph_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: layer_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let glyph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("keel-glyph-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("glyph.wgsl").into()),
+        });
+
+        let glyph_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("keel-glyph-pl"),
+            bind_group_layouts: &[Some(&glyph_bgl)],
+            immediate_size: 0,
+        });
+
+        let glyph_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("keel-glyph-pipeline"),
+            layout: Some(&glyph_layout),
+            vertex: wgpu::VertexState {
+                module: &glyph_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GlyphInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4,
+                        1 => Float32x4,
+                        2 => Float32x4,
+                        3 => Uint32,
+                    ],
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &glyph_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            format,
+            quad_pipeline,
+            glyph_pipeline,
+            uniform_buf,
+            layer_buf,
+            layers_overridden: Cell::new(false),
+            quad_bind_group,
+            glyph_bind_group,
+            atlas_tex,
+            scene_builder: SceneBuilder::new(),
+        }
+    }
+
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// Uploads updated `CompositorLayer` transforms, scroll offsets, opacity, and clip rects
+    /// into the GPU storage buffer without rebuilding quads/glyphs or touching V8.
+    pub fn update_layers(&self, queue: &wgpu::Queue, layers: &[CompositorLayer]) {
+        let packed = pack_gpu_layers(layers);
+        queue.write_buffer(&self.layer_buf, 0, bytemuck::cast_slice(&packed));
+        self.layers_overridden.set(true);
+    }
+
+    /// Uploads an incremental glyph atlas band produced by an Engine-thread `SceneBuilder`.
+    pub fn apply_atlas_update(&mut self, queue: &wgpu::Queue, update: &AtlasUpdate) {
+        if update.height == 0 || update.pixels.is_empty() {
+            return;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: update.y_offset,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &update.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_SIZE),
+                rows_per_image: Some(update.height),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: update.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> DisplayList {
+        self.scene_builder.build_scene(dom, text, dpr)
+    }
 
     pub fn render_to_view(
         &mut self,
@@ -882,27 +980,8 @@ impl GpuRenderer {
             queue.write_buffer(&self.layer_buf, 0, bytemuck::cast_slice(&packed));
         }
 
-        if self.atlas.dirty {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &self.atlas.pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(ATLAS_SIZE),
-                    rows_per_image: Some(ATLAS_SIZE),
-                },
-                wgpu::Extent3d {
-                    width: ATLAS_SIZE,
-                    height: ATLAS_SIZE,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.atlas.dirty = false;
+        if let Some(update) = self.scene_builder.take_atlas_update() {
+            self.apply_atlas_update(queue, &update);
         }
 
         let quad_buf = if !scene.quads.is_empty() {
