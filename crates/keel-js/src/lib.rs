@@ -1,9 +1,11 @@
 pub mod aot_bindings;
 pub mod fast_api;
+pub mod html_parser;
 pub mod ime_events;
 pub mod native_bridge;
 pub mod native_escape;
 pub mod snapshot;
+pub mod web_apis;
 
 use crate::fast_api::*;
 use crate::native_bridge::{
@@ -28,7 +30,8 @@ pub use native_bridge::{
 };
 pub use native_escape::{NativePoolStats, sha256_bytes, sha256_hex};
 pub use snapshot::{
-    create_base_snapshot, create_snapshot_with_optional_vendor, extend_snapshot,
+    SNAPSHOT_HEADER_LEN, SNAPSHOT_HEADER_MAGIC, create_base_snapshot,
+    create_snapshot_with_optional_vendor, extend_snapshot, snapshot_abi_hash,
 };
 
 pub const DOM_PRELUDE_JS: &str = include_str!("../../../packages/runtime-js/src/dom-prelude.js");
@@ -272,7 +275,8 @@ impl V8Runtime {
         height: f32,
         dpr: f32,
     ) -> Result<Self, String> {
-        Self::from_startup_data(snapshot.into(), dom, width, height, dpr)
+        let raw = snapshot::unwrap_and_validate_snapshot_slice(snapshot)?;
+        Self::from_startup_data(raw.into(), dom, width, height, dpr)
     }
 
     /// Boots a `V8Runtime` from an owned snapshot byte vector (e.g., loaded from disk).
@@ -283,7 +287,8 @@ impl V8Runtime {
         height: f32,
         dpr: f32,
     ) -> Result<Self, String> {
-        Self::from_startup_data(snapshot.into(), dom, width, height, dpr)
+        let raw = snapshot::unwrap_and_validate_snapshot_owned(snapshot)?;
+        Self::from_startup_data(raw.into(), dom, width, height, dpr)
     }
 
     fn from_startup_data(
@@ -971,6 +976,7 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     global.set(scope, key.into(), host.into());
     crate::native_escape::install_escape_bindings(scope);
     crate::aot_bindings::install_aot_bindings(scope);
+    crate::web_apis::install_web_api_bindings(scope);
 }
 
 // ============================================================================

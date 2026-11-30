@@ -2068,13 +2068,18 @@ dependencies = [
 name = "keel-js"
 version = "0.1.0"
 dependencies = [
+ "cssparser",
  "flate2",
+ "getrandom",
  "keel-dom",
  "keel-layout",
  "keel-style",
  "serde",
  "serde_json",
+ "stylo",
  "stylo_dom",
+ "stylo_traits",
+ "url",
  "v8",
 ]
 

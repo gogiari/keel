@@ -238,7 +238,7 @@ fn boxed_slice_to_sab<'s>(
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
-enum InPlaceTransformOp {
+pub(crate) enum InPlaceTransformOp {
     Xor(u8),
     Invert,
     GrayscaleRgba,
@@ -259,7 +259,7 @@ impl InPlaceTransformOp {
     }
 }
 
-enum NativeJobTask {
+pub(crate) enum NativeJobTask {
     Sha256(SharedBackingSlice),
     Deflate {
         input: SharedBackingSlice,
@@ -277,6 +277,7 @@ enum NativeJobTask {
         slice: SharedBackingSlice,
         op: InPlaceTransformOp,
     },
+    Fetch(crate::web_apis::FetchJobRequest),
 }
 
 struct NativeJob {
@@ -284,10 +285,11 @@ struct NativeJob {
     task: NativeJobTask,
 }
 
-enum NativeJobValue {
+pub(crate) enum NativeJobValue {
     String(String),
     SharedBuffer(Box<[u8]>),
     Number(f64),
+    FetchResponse(crate::web_apis::FetchJobResponse),
 }
 
 struct NativeJobCompletion {
@@ -390,7 +392,7 @@ impl NativeWorkerPool {
         }
     }
 
-    fn submit(&self, task: NativeJobTask, counts_zero_copy_input: bool) -> u32 {
+    pub(crate) fn submit(&self, task: NativeJobTask, counts_zero_copy_input: bool) -> u32 {
         self.ensure_started();
         let id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
         self.shared.pending_jobs.fetch_add(1, Ordering::Release);
@@ -646,6 +648,7 @@ fn execute_job(task: NativeJobTask) -> (Result<NativeJobValue, String>, u64) {
             };
             (Ok(NativeJobValue::Number(result_num)), len)
         }
+        NativeJobTask::Fetch(req) => crate::web_apis::execute_fetch_job(req),
     }
 }
 
@@ -1076,6 +1079,45 @@ pub(crate) fn poll_native_jobs(rt: &mut V8Runtime, dom: &mut Dom) -> Result<usiz
                         v8::Boolean::new(tc, true).into(),
                         v8::Number::new(tc, n).into(),
                     ),
+                    Ok(NativeJobValue::FetchResponse(resp)) => {
+                        let obj = v8::Object::new(tc);
+                        let k_status = v8::String::new(tc, "status").unwrap();
+                        let v_status = v8::Integer::new_from_unsigned(tc, resp.status as u32);
+                        obj.set(tc, k_status.into(), v_status.into());
+
+                        let k_status_text = v8::String::new(tc, "statusText").unwrap();
+                        let v_status_text = v8::String::new(tc, &resp.status_text).unwrap();
+                        obj.set(tc, k_status_text.into(), v_status_text.into());
+
+                        let k_url = v8::String::new(tc, "url").unwrap();
+                        let v_url = v8::String::new(tc, &resp.url).unwrap();
+                        obj.set(tc, k_url.into(), v_url.into());
+
+                        let k_redirected = v8::String::new(tc, "redirected").unwrap();
+                        let v_redirected = v8::Boolean::new(tc, resp.redirected);
+                        obj.set(tc, k_redirected.into(), v_redirected.into());
+
+                        let hdrs = v8::Array::new(tc, resp.headers.len() as i32);
+                        for (i, (hk, hv)) in resp.headers.iter().enumerate() {
+                            let pair = v8::Array::new(tc, 2);
+                            let vk = v8::String::new(tc, hk).unwrap();
+                            let vv = v8::String::new(tc, hv).unwrap();
+                            pair.set_index(tc, 0, vk.into());
+                            pair.set_index(tc, 1, vv.into());
+                            hdrs.set_index(tc, i as u32, pair.into());
+                        }
+                        let k_headers = v8::String::new(tc, "headers").unwrap();
+                        obj.set(tc, k_headers.into(), hdrs.into());
+
+                        if let Some(slot) = tc.get_slot::<HostSlot>() {
+                            slot.native_pool.record_zero_copy_transfer();
+                        }
+                        let sab = boxed_slice_to_sab(tc, resp.body);
+                        let k_body = v8::String::new(tc, "body").unwrap();
+                        obj.set(tc, k_body.into(), sab.into());
+
+                        (v8::Boolean::new(tc, true).into(), obj.into())
+                    }
                     Err(err_msg) => (
                         v8::Boolean::new(tc, false).into(),
                         v8::String::new(tc, &err_msg).unwrap().into(),

@@ -16,6 +16,12 @@
   let _mediaQueries = null;    // Set<WeakRef<MediaQueryList>>
   let _mediaQueryPins = null;  // Set<MediaQueryList> for MQLs with active listeners
   let _windowProxies = null;   // Map<number, WindowProxy>
+  let _blobUrls = null;        // Map<string, Blob>
+  let _localStorageMap = null; // Map<string, string>
+  let _sessionStorageMap = null; // Map<string, string>
+  let _historyEntries = null;  // Array<{ url: string, state: any }>
+  let _historyIndex = 0;
+  let _locationParts = null;   // [href, origin, protocol, username, password, host, hostname, port, pathname, search, hash]
   let doc = null;
 
   function _registerWrapper(id, node) {
@@ -135,6 +141,451 @@
     }
   }
 
+  // ---- DOMMatrixReadOnly / DOMMatrix (2D & 3D CSS transform matrices) ----
+  function _matIdentity() {
+    return new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  }
+
+  function _matMultiply(a, b) {
+    const out = new Float64Array(16);
+    for (let col = 0; col < 4; col++) {
+      const b0 = b[col * 4];
+      const b1 = b[col * 4 + 1];
+      const b2 = b[col * 4 + 2];
+      const b3 = b[col * 4 + 3];
+      out[col * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+      out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+      out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+      out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    return out;
+  }
+
+  function _matCheck2D(m) {
+    return m[2] === 0 && m[3] === 0 && m[6] === 0 && m[7] === 0 &&
+      m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+      m[14] === 0 && m[15] === 1;
+  }
+
+  function _parseAngleRad(token) {
+    const s = String(token || '').trim().toLowerCase();
+    const n = parseFloat(s);
+    if (!Number.isFinite(n)) return 0;
+    if (s.endsWith('rad')) return n;
+    if (s.endsWith('grad')) return (n * Math.PI) / 200;
+    if (s.endsWith('turn')) return n * Math.PI * 2;
+    return (n * Math.PI) / 180;
+  }
+
+  function _parseLenPx(token) {
+    const s = String(token || '').trim().toLowerCase();
+    const n = parseFloat(s);
+    if (!Number.isFinite(n)) return 0;
+    if (s.endsWith('rem') || s.endsWith('em')) return n * 16;
+    return n;
+  }
+
+  function _parseTransformString(str) {
+    const trimmed = String(str ?? '').trim();
+    if (!trimmed || trimmed === 'none') {
+      return { m: _matIdentity(), is2D: true };
+    }
+    let m = _matIdentity();
+    let is2D = true;
+    const re = /([a-zA-Z0-9_-]+)\s*\(([^)]*)\)/g;
+    let match;
+    let matchedAny = false;
+    while ((match = re.exec(trimmed)) !== null) {
+      matchedAny = true;
+      const fn = match[1].toLowerCase();
+      const args = match[2].split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+      const t = _matIdentity();
+      if (fn === 'matrix' && args.length === 6) {
+        const vals = args.map(Number);
+        t[0] = vals[0]; t[1] = vals[1];
+        t[4] = vals[2]; t[5] = vals[3];
+        t[12] = vals[4]; t[13] = vals[5];
+      } else if (fn === 'matrix3d' && args.length === 16) {
+        for (let i = 0; i < 16; i++) t[i] = Number(args[i]);
+        is2D = false;
+      } else if (fn === 'translate') {
+        t[12] = _parseLenPx(args[0] || 0);
+        t[13] = _parseLenPx(args[1] || 0);
+      } else if (fn === 'translatex') {
+        t[12] = _parseLenPx(args[0] || 0);
+      } else if (fn === 'translatey') {
+        t[13] = _parseLenPx(args[0] || 0);
+      } else if (fn === 'translatez') {
+        t[14] = _parseLenPx(args[0] || 0);
+        is2D = false;
+      } else if (fn === 'translate3d') {
+        t[12] = _parseLenPx(args[0] || 0);
+        t[13] = _parseLenPx(args[1] || 0);
+        t[14] = _parseLenPx(args[2] || 0);
+        is2D = false;
+      } else if (fn === 'scale') {
+        const sx = args.length > 0 ? Number(args[0]) : 1;
+        const sy = args.length > 1 ? Number(args[1]) : sx;
+        t[0] = sx; t[5] = sy;
+      } else if (fn === 'scalex') {
+        t[0] = Number(args[0] ?? 1);
+      } else if (fn === 'scaley') {
+        t[5] = Number(args[0] ?? 1);
+      } else if (fn === 'scalez') {
+        t[10] = Number(args[0] ?? 1);
+        is2D = false;
+      } else if (fn === 'scale3d') {
+        t[0] = Number(args[0] ?? 1);
+        t[5] = Number(args[1] ?? 1);
+        t[10] = Number(args[2] ?? 1);
+        is2D = false;
+      } else if (fn === 'rotate' || fn === 'rotatez') {
+        const rad = _parseAngleRad(args[0] || 0);
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        t[0] = c; t[1] = s; t[4] = -s; t[5] = c;
+        if (fn === 'rotatez') is2D = false;
+      } else if (fn === 'rotatex') {
+        const rad = _parseAngleRad(args[0] || 0);
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        t[5] = c; t[6] = s; t[9] = -s; t[10] = c;
+        is2D = false;
+      } else if (fn === 'rotatey') {
+        const rad = _parseAngleRad(args[0] || 0);
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        t[0] = c; t[2] = -s; t[8] = s; t[10] = c;
+        is2D = false;
+      } else if (fn === 'skew') {
+        const ax = _parseAngleRad(args[0] || 0);
+        const ay = _parseAngleRad(args[1] || 0);
+        t[4] = Math.tan(ax);
+        t[1] = Math.tan(ay);
+      } else if (fn === 'skewx') {
+        t[4] = Math.tan(_parseAngleRad(args[0] || 0));
+      } else if (fn === 'skewy') {
+        t[1] = Math.tan(_parseAngleRad(args[0] || 0));
+      } else if (fn === 'perspective') {
+        const d = _parseLenPx(args[0] || 0);
+        if (d > 0) t[11] = -1 / d;
+        is2D = false;
+      } else {
+        throw new DOMException('Failed to parse transform string: ' + str, 'SyntaxError');
+      }
+      m = _matMultiply(m, t);
+    }
+    if (!matchedAny) {
+      throw new DOMException('Failed to parse transform string: ' + str, 'SyntaxError');
+    }
+    return { m, is2D };
+  }
+
+  function _matInvert(m) {
+    const inv = new Float64Array(16);
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+    const det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (!det || !Number.isFinite(det)) {
+      inv.fill(NaN);
+      return inv;
+    }
+    const r = 1 / det;
+    for (let i = 0; i < 16; i++) inv[i] *= r;
+    return inv;
+  }
+
+  class DOMMatrixReadOnly {
+    constructor(init) {
+      this._m = _matIdentity();
+      this._is2D = true;
+      if (init === undefined) return;
+      if (typeof init === 'string') {
+        const parsed = _parseTransformString(init);
+        this._m = parsed.m;
+        this._is2D = parsed.is2D;
+      } else if (Array.isArray(init) || ArrayBuffer.isView(init)) {
+        if (init.length === 6) {
+          this._m[0] = Number(init[0]); this._m[1] = Number(init[1]);
+          this._m[4] = Number(init[2]); this._m[5] = Number(init[3]);
+          this._m[12] = Number(init[4]); this._m[13] = Number(init[5]);
+          this._is2D = true;
+        } else if (init.length === 16) {
+          for (let i = 0; i < 16; i++) this._m[i] = Number(init[i]);
+          this._is2D = false;
+        } else {
+          throw new TypeError('DOMMatrix array must have length 6 or 16');
+        }
+      } else if (init && typeof init === 'object') {
+        if (init._m instanceof Float64Array) {
+          this._m.set(init._m);
+          this._is2D = Boolean(init._is2D);
+        } else {
+          this._m[0] = Number(init.m11 ?? init.a ?? 1);
+          this._m[1] = Number(init.m12 ?? init.b ?? 0);
+          this._m[2] = Number(init.m13 ?? 0);
+          this._m[3] = Number(init.m14 ?? 0);
+          this._m[4] = Number(init.m21 ?? init.c ?? 0);
+          this._m[5] = Number(init.m22 ?? init.d ?? 1);
+          this._m[6] = Number(init.m23 ?? 0);
+          this._m[7] = Number(init.m24 ?? 0);
+          this._m[8] = Number(init.m31 ?? 0);
+          this._m[9] = Number(init.m32 ?? 0);
+          this._m[10] = Number(init.m33 ?? 1);
+          this._m[11] = Number(init.m34 ?? 0);
+          this._m[12] = Number(init.m41 ?? init.e ?? 0);
+          this._m[13] = Number(init.m42 ?? init.f ?? 0);
+          this._m[14] = Number(init.m43 ?? 0);
+          this._m[15] = Number(init.m44 ?? 1);
+          this._is2D = init.is2D !== undefined ? Boolean(init.is2D) : _matCheck2D(this._m);
+        }
+      }
+    }
+    get a() { return this._m[0]; }
+    get b() { return this._m[1]; }
+    get c() { return this._m[4]; }
+    get d() { return this._m[5]; }
+    get e() { return this._m[12]; }
+    get f() { return this._m[13]; }
+    get m11() { return this._m[0]; }
+    get m12() { return this._m[1]; }
+    get m13() { return this._m[2]; }
+    get m14() { return this._m[3]; }
+    get m21() { return this._m[4]; }
+    get m22() { return this._m[5]; }
+    get m23() { return this._m[6]; }
+    get m24() { return this._m[7]; }
+    get m31() { return this._m[8]; }
+    get m32() { return this._m[9]; }
+    get m33() { return this._m[10]; }
+    get m34() { return this._m[11]; }
+    get m41() { return this._m[12]; }
+    get m42() { return this._m[13]; }
+    get m43() { return this._m[14]; }
+    get m44() { return this._m[15]; }
+    get is2D() { return this._is2D; }
+    get isIdentity() {
+      const m = this._m;
+      return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 &&
+        m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 &&
+        m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+        m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1;
+    }
+    translate(tx = 0, ty = 0, tz = 0) {
+      return new DOMMatrix(this).translateSelf(tx, ty, tz);
+    }
+    scale(sx = 1, sy, sz = 1, ox = 0, oy = 0, oz = 0) {
+      return new DOMMatrix(this).scaleSelf(sx, sy, sz, ox, oy, oz);
+    }
+    scale3d(scale = 1, ox = 0, oy = 0, oz = 0) {
+      return new DOMMatrix(this).scale3dSelf(scale, ox, oy, oz);
+    }
+    rotate(rotX = 0, rotY, rotZ) {
+      return new DOMMatrix(this).rotateSelf(rotX, rotY, rotZ);
+    }
+    rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0) {
+      return new DOMMatrix(this).rotateAxisAngleSelf(x, y, z, angle);
+    }
+    skewX(sx = 0) { return new DOMMatrix(this).skewXSelf(sx); }
+    skewY(sy = 0) { return new DOMMatrix(this).skewYSelf(sy); }
+    multiply(other) { return new DOMMatrix(this).multiplySelf(other); }
+    flipX() {
+      const out = new DOMMatrix(this);
+      const t = _matIdentity();
+      t[0] = -1;
+      out._m = _matMultiply(out._m, t);
+      return out;
+    }
+    flipY() {
+      const out = new DOMMatrix(this);
+      const t = _matIdentity();
+      t[5] = -1;
+      out._m = _matMultiply(out._m, t);
+      return out;
+    }
+    inverse() { return new DOMMatrix(this).invertSelf(); }
+    transformPoint(pt = {}) {
+      const x = Number(pt.x ?? 0);
+      const y = Number(pt.y ?? 0);
+      const z = Number(pt.z ?? 0);
+      const w = Number(pt.w ?? 1);
+      const m = this._m;
+      return {
+        x: m[0] * x + m[4] * y + m[8] * z + m[12] * w,
+        y: m[1] * x + m[5] * y + m[9] * z + m[13] * w,
+        z: m[2] * x + m[6] * y + m[10] * z + m[14] * w,
+        w: m[3] * x + m[7] * y + m[11] * z + m[15] * w,
+      };
+    }
+    toFloat32Array() { return new Float32Array(this._m); }
+    toFloat64Array() { return new Float64Array(this._m); }
+    toString() {
+      const m = this._m;
+      if (this._is2D) {
+        return `matrix(${m[0]}, ${m[1]}, ${m[4]}, ${m[5]}, ${m[12]}, ${m[13]})`;
+      }
+      return `matrix3d(${Array.from(m).join(', ')})`;
+    }
+    toJSON() {
+      return {
+        a: this.a, b: this.b, c: this.c, d: this.d, e: this.e, f: this.f,
+        m11: this.m11, m12: this.m12, m13: this.m13, m14: this.m14,
+        m21: this.m21, m22: this.m22, m23: this.m23, m24: this.m24,
+        m31: this.m31, m32: this.m32, m33: this.m33, m34: this.m34,
+        m41: this.m41, m42: this.m42, m43: this.m43, m44: this.m44,
+        is2D: this.is2D, isIdentity: this.isIdentity,
+      };
+    }
+    static fromMatrix(other) { return new DOMMatrixReadOnly(other); }
+    static fromFloat32Array(arr) { return new DOMMatrixReadOnly(arr); }
+    static fromFloat64Array(arr) { return new DOMMatrixReadOnly(arr); }
+  }
+
+  class DOMMatrix extends DOMMatrixReadOnly {
+    get a() { return this._m[0]; }
+    set a(v) { this._m[0] = Number(v); }
+    get b() { return this._m[1]; }
+    set b(v) { this._m[1] = Number(v); }
+    get c() { return this._m[4]; }
+    set c(v) { this._m[4] = Number(v); }
+    get d() { return this._m[5]; }
+    set d(v) { this._m[5] = Number(v); }
+    get e() { return this._m[12]; }
+    set e(v) { this._m[12] = Number(v); }
+    get f() { return this._m[13]; }
+    set f(v) { this._m[13] = Number(v); }
+    get m11() { return this._m[0]; }
+    set m11(v) { this._m[0] = Number(v); }
+    get m12() { return this._m[1]; }
+    set m12(v) { this._m[1] = Number(v); }
+    get m13() { return this._m[2]; }
+    set m13(v) { const n = Number(v); this._m[2] = n; if (n !== 0) this._is2D = false; }
+    get m14() { return this._m[3]; }
+    set m14(v) { const n = Number(v); this._m[3] = n; if (n !== 0) this._is2D = false; }
+    get m21() { return this._m[4]; }
+    set m21(v) { this._m[4] = Number(v); }
+    get m22() { return this._m[5]; }
+    set m22(v) { this._m[5] = Number(v); }
+    get m23() { return this._m[6]; }
+    set m23(v) { const n = Number(v); this._m[6] = n; if (n !== 0) this._is2D = false; }
+    get m24() { return this._m[7]; }
+    set m24(v) { const n = Number(v); this._m[7] = n; if (n !== 0) this._is2D = false; }
+    get m31() { return this._m[8]; }
+    set m31(v) { const n = Number(v); this._m[8] = n; if (n !== 0) this._is2D = false; }
+    get m32() { return this._m[9]; }
+    set m32(v) { const n = Number(v); this._m[9] = n; if (n !== 0) this._is2D = false; }
+    get m33() { return this._m[10]; }
+    set m33(v) { const n = Number(v); this._m[10] = n; if (n !== 1) this._is2D = false; }
+    get m34() { return this._m[11]; }
+    set m34(v) { const n = Number(v); this._m[11] = n; if (n !== 0) this._is2D = false; }
+    get m41() { return this._m[12]; }
+    set m41(v) { this._m[12] = Number(v); }
+    get m42() { return this._m[13]; }
+    set m42(v) { this._m[13] = Number(v); }
+    get m43() { return this._m[14]; }
+    set m43(v) { const n = Number(v); this._m[14] = n; if (n !== 0) this._is2D = false; }
+    get m44() { return this._m[15]; }
+    set m44(v) { const n = Number(v); this._m[15] = n; if (n !== 1) this._is2D = false; }
+    multiplySelf(other) {
+      const o = other instanceof DOMMatrixReadOnly ? other : new DOMMatrixReadOnly(other);
+      this._m = _matMultiply(this._m, o._m);
+      if (!o._is2D) this._is2D = false;
+      return this;
+    }
+    preMultiplySelf(other) {
+      const o = other instanceof DOMMatrixReadOnly ? other : new DOMMatrixReadOnly(other);
+      this._m = _matMultiply(o._m, this._m);
+      if (!o._is2D) this._is2D = false;
+      return this;
+    }
+    translateSelf(tx = 0, ty = 0, tz = 0) {
+      const t = _matIdentity();
+      t[12] = Number(tx) || 0;
+      t[13] = Number(ty) || 0;
+      t[14] = Number(tz) || 0;
+      this._m = _matMultiply(this._m, t);
+      if (t[14] !== 0) this._is2D = false;
+      return this;
+    }
+    scaleSelf(sx = 1, sy, sz = 1, ox = 0, oy = 0, oz = 0) {
+      const x = Number(sx);
+      const y = sy === undefined ? x : Number(sy);
+      const z = Number(sz);
+      if (ox || oy || oz) this.translateSelf(ox, oy, oz);
+      const t = _matIdentity();
+      t[0] = x; t[5] = y; t[10] = z;
+      this._m = _matMultiply(this._m, t);
+      if (z !== 1 || oz !== 0) this._is2D = false;
+      if (ox || oy || oz) this.translateSelf(-ox, -oy, -oz);
+      return this;
+    }
+    scale3dSelf(scale = 1, ox = 0, oy = 0, oz = 0) {
+      return this.scaleSelf(scale, scale, scale, ox, oy, oz);
+    }
+    rotateSelf(rotX = 0, rotY, rotZ) {
+      if (rotY === undefined && rotZ === undefined) {
+        const rad = (Number(rotX) * Math.PI) / 180;
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        const t = _matIdentity();
+        t[0] = c; t[1] = s; t[4] = -s; t[5] = c;
+        this._m = _matMultiply(this._m, t);
+        return this;
+      }
+      if (rotZ) this.rotateSelf(rotZ);
+      if (rotY) this.rotateAxisAngleSelf(0, 1, 0, rotY);
+      if (rotX) this.rotateAxisAngleSelf(1, 0, 0, rotX);
+      return this;
+    }
+    rotateAxisAngleSelf(x = 0, y = 0, z = 0, angle = 0) {
+      const len = Math.hypot(x, y, z);
+      if (len === 0) return this;
+      const nx = x / len; const ny = y / len; const nz = z / len;
+      const rad = (Number(angle) * Math.PI) / 180;
+      const c = Math.cos(rad); const s = Math.sin(rad); const t1 = 1 - c;
+      const t = _matIdentity();
+      t[0] = nx*nx*t1 + c;    t[4] = nx*ny*t1 - nz*s; t[8] = nx*nz*t1 + ny*s;
+      t[1] = ny*nx*t1 + nz*s; t[5] = ny*ny*t1 + c;    t[9] = ny*nz*t1 - nx*s;
+      t[2] = nz*nx*t1 - ny*s; t[6] = nz*ny*t1 + nx*s; t[10] = nz*nz*t1 + c;
+      this._m = _matMultiply(this._m, t);
+      if (nx !== 0 || ny !== 0) this._is2D = false;
+      return this;
+    }
+    skewXSelf(sx = 0) {
+      const t = _matIdentity();
+      t[4] = Math.tan((Number(sx) * Math.PI) / 180);
+      this._m = _matMultiply(this._m, t);
+      return this;
+    }
+    skewYSelf(sy = 0) {
+      const t = _matIdentity();
+      t[1] = Math.tan((Number(sy) * Math.PI) / 180);
+      this._m = _matMultiply(this._m, t);
+      return this;
+    }
+    invertSelf() {
+      this._m = _matInvert(this._m);
+      return this;
+    }
+    static fromMatrix(other) { return new DOMMatrix(other); }
+    static fromFloat32Array(arr) { return new DOMMatrix(arr); }
+    static fromFloat64Array(arr) { return new DOMMatrix(arr); }
+  }
+
   // ---- EventTarget & Events ----
   class Event {
     constructor(type, init = {}) {
@@ -221,6 +672,41 @@
       this.width = init.width ?? 1;
       this.height = init.height ?? 1;
       this.pressure = init.pressure ?? (type === 'pointerdown' ? 0.5 : 0);
+    }
+  }
+
+  class WheelEvent extends MouseEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.deltaX = Number(init.deltaX) || 0;
+      this.deltaY = Number(init.deltaY) || 0;
+      this.deltaZ = Number(init.deltaZ) || 0;
+      this.deltaMode = Number(init.deltaMode) || 0;
+    }
+  }
+  WheelEvent.DOM_DELTA_PIXEL = 0;
+  WheelEvent.DOM_DELTA_LINE = 1;
+  WheelEvent.DOM_DELTA_PAGE = 2;
+
+  class HashChangeEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.oldURL = init.oldURL !== undefined ? String(init.oldURL) : '';
+      this.newURL = init.newURL !== undefined ? String(init.newURL) : '';
+    }
+  }
+
+  class PopStateEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.state = init.state !== undefined ? init.state : null;
+    }
+  }
+
+  class SubmitEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.submitter = init.submitter ?? null;
     }
   }
 
@@ -329,28 +815,322 @@
     }
   }
 
-  class File {
+  // ---- TextEncoder & TextDecoder (UTF-8) ----
+  function _utf8Encode(str) {
+    const s = String(str ?? '');
+    const out = [];
+    for (let i = 0; i < s.length; i++) {
+      let cp = s.charCodeAt(i);
+      if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {
+        const low = s.charCodeAt(i + 1);
+        if (low >= 0xDC00 && low <= 0xDFFF) {
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+          i++;
+        } else {
+          cp = 0xFFFD;
+        }
+      } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+        cp = 0xFFFD;
+      }
+      if (cp < 0x80) {
+        out.push(cp);
+      } else if (cp < 0x800) {
+        out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+      } else if (cp < 0x10000) {
+        out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      } else {
+        out.push(
+          0xF0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3F),
+          0x80 | ((cp >> 6) & 0x3F),
+          0x80 | (cp & 0x3F),
+        );
+      }
+    }
+    return new Uint8Array(out);
+  }
+
+  class TextEncoder {
+    constructor() {
+      this.encoding = 'utf-8';
+    }
+    encode(input = '') {
+      return _utf8Encode(input);
+    }
+    encodeInto(source, destination) {
+      if (!(destination instanceof Uint8Array)) {
+        throw new TypeError('TextEncoder.encodeInto requires a Uint8Array destination');
+      }
+      const s = String(source ?? '');
+      let read = 0;
+      let written = 0;
+      const cap = destination.length;
+      for (let i = 0; i < s.length; i++) {
+        let cp = s.charCodeAt(i);
+        let step = 1;
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {
+          const low = s.charCodeAt(i + 1);
+          if (low >= 0xDC00 && low <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+            step = 2;
+          } else {
+            cp = 0xFFFD;
+          }
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+          cp = 0xFFFD;
+        }
+        const need = cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
+        if (written + need > cap) break;
+        if (need === 1) {
+          destination[written++] = cp;
+        } else if (need === 2) {
+          destination[written++] = 0xC0 | (cp >> 6);
+          destination[written++] = 0x80 | (cp & 0x3F);
+        } else if (need === 3) {
+          destination[written++] = 0xE0 | (cp >> 12);
+          destination[written++] = 0x80 | ((cp >> 6) & 0x3F);
+          destination[written++] = 0x80 | (cp & 0x3F);
+        } else {
+          destination[written++] = 0xF0 | (cp >> 18);
+          destination[written++] = 0x80 | ((cp >> 12) & 0x3F);
+          destination[written++] = 0x80 | ((cp >> 6) & 0x3F);
+          destination[written++] = 0x80 | (cp & 0x3F);
+        }
+        read += step;
+        if (step === 2) i++;
+      }
+      return { read, written };
+    }
+  }
+
+  class TextDecoder {
+    constructor(label = 'utf-8', options = {}) {
+      const norm = String(label ?? 'utf-8').trim().toLowerCase();
+      if (norm === 'utf-8' || norm === 'utf8' || norm === 'unicode-1-1-utf-8') {
+        this.encoding = 'utf-8';
+      } else if (norm === 'ascii' || norm === 'latin1' || norm === 'iso-8859-1' || norm === 'windows-1252') {
+        this.encoding = 'windows-1252';
+      } else {
+        throw new RangeError(`The encoding label provided ('${label}') is invalid.`);
+      }
+      this.fatal = Boolean(options && options.fatal);
+      this.ignoreBOM = Boolean(options && options.ignoreBOM);
+      this._pending = [];
+      this._bomChecked = false;
+    }
+    decode(input, options = {}) {
+      const stream = Boolean(options && options.stream);
+      let bytes;
+      if (input === undefined || input === null) {
+        bytes = new Uint8Array(0);
+      } else if (input instanceof Uint8Array) {
+        bytes = input;
+      } else if (ArrayBuffer.isView(input)) {
+        bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      } else if (input instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer)) {
+        bytes = new Uint8Array(input);
+      } else {
+        throw new TypeError('TextDecoder.decode expects an ArrayBuffer or ArrayBufferView');
+      }
+
+      if (this.encoding === 'windows-1252') {
+        let out = '';
+        for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+        return out;
+      }
+
+      let combined;
+      if (this._pending.length > 0) {
+        combined = new Uint8Array(this._pending.length + bytes.length);
+        combined.set(this._pending, 0);
+        combined.set(bytes, this._pending.length);
+        this._pending.length = 0;
+      } else {
+        combined = bytes;
+      }
+
+      let i = 0;
+      const len = combined.length;
+      if (!this._bomChecked) {
+        if (len >= 3 && combined[0] === 0xEF && combined[1] === 0xBB && combined[2] === 0xBF) {
+          this._bomChecked = true;
+          if (!this.ignoreBOM) i = 3;
+        } else if (len >= 3 || !stream) {
+          this._bomChecked = true;
+        } else if (len > 0 && ((len === 1 && combined[0] === 0xEF) || (len === 2 && combined[0] === 0xEF && combined[1] === 0xBB))) {
+          for (let k = 0; k < len; k++) this._pending.push(combined[k]);
+          return '';
+        } else if (len > 0) {
+          this._bomChecked = true;
+        }
+      }
+
+      let out = '';
+      while (i < len) {
+        const b0 = combined[i];
+        if (b0 < 0x80) {
+          out += String.fromCharCode(b0);
+          i++;
+          continue;
+        }
+        let needed = 0;
+        let minCp = 0;
+        let cp = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+          needed = 2; minCp = 0x80; cp = b0 & 0x1F;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+          needed = 3; minCp = 0x800; cp = b0 & 0x0F;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+          needed = 4; minCp = 0x10000; cp = b0 & 0x07;
+        } else {
+          if (this.fatal) {
+            this._pending.length = 0;
+            this._bomChecked = false;
+            throw new TypeError('The encoded data was not valid for encoding utf-8');
+          }
+          out += '\uFFFD';
+          i++;
+          continue;
+        }
+
+        if (i + needed > len) {
+          if (stream) {
+            for (let k = i; k < len; k++) this._pending.push(combined[k]);
+            break;
+          }
+          if (this.fatal) {
+            this._pending.length = 0;
+            this._bomChecked = false;
+            throw new TypeError('The encoded data was not valid for encoding utf-8');
+          }
+          out += '\uFFFD';
+          break;
+        }
+
+        let valid = true;
+        let consumed = 1;
+        for (let k = 1; k < needed; k++) {
+          const bk = combined[i + k];
+          if ((bk & 0xC0) !== 0x80) {
+            valid = false;
+            break;
+          }
+          cp = (cp << 6) | (bk & 0x3F);
+          consumed++;
+        }
+        if (valid && (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))) {
+          valid = false;
+        }
+        if (!valid) {
+          if (this.fatal) {
+            this._pending.length = 0;
+            this._bomChecked = false;
+            throw new TypeError('The encoded data was not valid for encoding utf-8');
+          }
+          out += '\uFFFD';
+          i += consumed;
+          continue;
+        }
+        if (cp <= 0xFFFF) {
+          out += String.fromCharCode(cp);
+        } else {
+          const u = cp - 0x10000;
+          out += String.fromCharCode(0xD800 + (u >> 10), 0xDC00 + (u & 0x3FF));
+        }
+        i += needed;
+      }
+
+      if (!stream) {
+        this._pending.length = 0;
+        this._bomChecked = false;
+      }
+      return out;
+    }
+  }
+
+  // ---- Blob & File ----
+  function _concatBlobParts(parts) {
+    const chunks = [];
+    let total = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      let bytes;
+      if (p instanceof Blob) {
+        bytes = p._bytes;
+      } else if (p instanceof Uint8Array) {
+        bytes = p;
+      } else if (ArrayBuffer.isView(p)) {
+        bytes = new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      } else if (p instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && p instanceof SharedArrayBuffer)) {
+        bytes = new Uint8Array(p);
+      } else {
+        bytes = _utf8Encode(String(p));
+      }
+      chunks.push(bytes);
+      total += bytes.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      merged.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
+    }
+    return merged;
+  }
+
+  class Blob {
+    constructor(parts = [], options = {}) {
+      const arr = Array.isArray(parts) ? parts : (parts === undefined || parts === null ? [] : [parts]);
+      this._bytes = _concatBlobParts(arr);
+      const rawType = options && options.type !== undefined ? String(options.type) : '';
+      this.type = /^[\x20-\x7E]*$/.test(rawType) ? rawType.toLowerCase() : '';
+    }
+    get size() {
+      return this._bytes.byteLength;
+    }
+    slice(start = 0, end = this.size, contentType = '') {
+      const len = this._bytes.byteLength;
+      let relStart = Number(start) || 0;
+      let relEnd = end === undefined ? len : (Number(end) || 0);
+      if (relStart < 0) relStart = Math.max(len + relStart, 0);
+      else relStart = Math.min(relStart, len);
+      if (relEnd < 0) relEnd = Math.max(len + relEnd, 0);
+      else relEnd = Math.min(relEnd, len);
+      const sliced = relEnd > relStart ? this._bytes.slice(relStart, relEnd) : new Uint8Array(0);
+      return new Blob([sliced], { type: contentType });
+    }
+    arrayBuffer() {
+      return Promise.resolve(this._bytes.slice().buffer);
+    }
+    bytes() {
+      return Promise.resolve(this._bytes.slice());
+    }
+    text() {
+      return Promise.resolve(new TextDecoder().decode(this._bytes));
+    }
+  }
+
+  class File extends Blob {
     constructor(partsOrPath, name, opts = {}) {
       if (typeof partsOrPath === 'string' && name === undefined) {
+        const guessedName = _pathBasename(partsOrPath);
+        super([], { type: opts.type || _guessMimeType(guessedName) });
         this.path = partsOrPath;
-        this.name = _pathBasename(partsOrPath);
-        this.size = Number(opts.size) || 0;
-        this.type = opts.type || _guessMimeType(this.name);
+        this.name = guessedName;
+        this._explicitSize = opts.size !== undefined ? Number(opts.size) : null;
         this.lastModified = opts.lastModified ?? Date.now();
       } else {
         const parts = Array.isArray(partsOrPath) ? partsOrPath : [partsOrPath];
-        let size = 0;
-        for (let i = 0; i < parts.length; i++) {
-          const p = parts[i];
-          if (typeof p === 'string') size += p.length;
-          else if (p && typeof p.byteLength === 'number') size += p.byteLength;
-        }
-        this.name = String(name ?? '');
+        const fileName = String(name ?? '');
+        super(parts, { type: opts.type !== undefined ? opts.type : _guessMimeType(fileName) });
+        this.name = fileName;
         this.path = opts.path ? String(opts.path) : '';
-        this.size = opts.size !== undefined ? Number(opts.size) : size;
-        this.type = opts.type || _guessMimeType(this.name);
+        this._explicitSize = opts.size !== undefined ? Number(opts.size) : null;
         this.lastModified = opts.lastModified ?? Date.now();
       }
+    }
+    get size() {
+      return this._explicitSize !== null ? this._explicitSize : this._bytes.byteLength;
     }
   }
 
@@ -583,6 +1363,42 @@
       super();
       this.aborted = false;
       this.reason = undefined;
+      this.onabort = null;
+    }
+    throwIfAborted() {
+      if (this.aborted) throw this.reason;
+    }
+    static abort(reason) {
+      const s = new AbortSignal();
+      s.aborted = true;
+      s.reason = reason !== undefined ? reason : new DOMException('This operation was aborted', 'AbortError');
+      return s;
+    }
+    static timeout(ms) {
+      const ctrl = new AbortController();
+      const delay = Math.max(0, Number(ms) || 0);
+      g.setTimeout(() => {
+        ctrl.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+      }, delay);
+      return ctrl.signal;
+    }
+    static any(signals) {
+      const ctrl = new AbortController();
+      const list = Array.from(signals || []);
+      for (let i = 0; i < list.length; i++) {
+        const sig = list[i];
+        if (sig && sig.aborted) {
+          ctrl.abort(sig.reason);
+          return ctrl.signal;
+        }
+      }
+      for (let i = 0; i < list.length; i++) {
+        const sig = list[i];
+        if (sig && typeof sig.addEventListener === 'function') {
+          sig.addEventListener('abort', () => ctrl.abort(sig.reason), { once: true });
+        }
+      }
+      return ctrl.signal;
     }
   }
   class AbortController {
@@ -592,7 +1408,7 @@
     abort(reason) {
       if (this.signal.aborted) return;
       this.signal.aborted = true;
-      this.signal.reason = reason ?? new Error('Aborted');
+      this.signal.reason = reason !== undefined ? reason : new DOMException('The operation was aborted.', 'AbortError');
       this.signal.dispatchEvent(new Event('abort'));
     }
   }
@@ -1178,6 +1994,8 @@
             if (!doc || el !== doc.documentElement) return false;
             break;
           case 'modal':
+            if (!el._isModal || !el.hasAttribute('open')) return false;
+            break;
           case 'popover-open':
             return false;
           default:
@@ -2022,14 +2840,51 @@
       return -1;
     }
     set tabIndex(v) { this.setAttribute('tabindex', String(v)); }
-    get form() { return this.closest('form'); }
-    get innerHTML() { return this.textContent; }
+    get form() { return _findAssociatedForm(this); }
+    get innerHTML() {
+      if (this._id < 0) return '';
+      return g.__keelWeb.getInnerHtml(this._id);
+    }
     set innerHTML(v) {
-      if (v === '' || v === null || v === undefined) {
-        this.textContent = '';
-      } else {
-        this.textContent = String(v);
+      const html = v === null || v === undefined ? '' : String(v);
+      if (this._id < 0) {
+        this.textContent = html;
+        return;
       }
+      const host = g.__keel;
+      const observe = _mutationObservers.size > 0;
+      const removed = observe ? Array.from(this.childNodes) : null;
+      if (doc && doc.activeElement && doc.activeElement._id >= 0 && doc.activeElement !== this && host.contains(this._id, doc.activeElement._id)) {
+        doc.activeElement = doc.body;
+      }
+      const isSvgCtx = this.namespaceURI === 'http://www.w3.org/2000/svg' && this.localName !== 'foreignobject';
+      g.__keelWeb.setInnerHtml(this._id, html, isSvgCtx);
+      _pruneDisconnectedPins();
+      if (host.isConnected(this._id)) {
+        _pinConnectedSubtree(this._id);
+      }
+      if (observe) {
+        const added = Array.from(this.childNodes);
+        if (removed.length > 0 || added.length > 0) {
+          _notifyMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: removed });
+        }
+      }
+    }
+    get outerHTML() {
+      if (this._id < 0) return '';
+      return g.__keelWeb.getOuterHtml(this._id);
+    }
+    set outerHTML(v) {
+      const parent = this.parentNode;
+      if (!parent) return;
+      const html = v === null || v === undefined ? '' : String(v);
+      const isSvgCtx = parent.namespaceURI === 'http://www.w3.org/2000/svg' && parent.localName !== 'foreignobject';
+      const ids = g.__keelWeb.parseHtmlFragment(html, isSvgCtx);
+      for (let i = 0; i < ids.length; i++) {
+        const node = wrapNode(ids[i]);
+        if (node) parent.insertBefore(node, this);
+      }
+      parent.removeChild(this);
     }
     get children() {
       const out = new HTMLCollection();
@@ -2162,7 +3017,31 @@
       this.insertAdjacentElement(position, t);
     }
     insertAdjacentHTML(position, text) {
-      this.insertAdjacentText(position, text);
+      const pos = String(position).toLowerCase();
+      const html = String(text ?? '');
+      const ctxEl = (pos === 'beforebegin' || pos === 'afterend') ? this.parentElement : this;
+      const isSvgCtx = Boolean(ctxEl && ctxEl.namespaceURI === 'http://www.w3.org/2000/svg' && ctxEl.localName !== 'foreignobject');
+      const ids = g.__keelWeb.parseHtmlFragment(html, isSvgCtx);
+      const nodes = [];
+      for (let i = 0; i < ids.length; i++) {
+        const n = wrapNode(ids[i]);
+        if (n) nodes.push(n);
+      }
+      if (pos === 'beforebegin') {
+        const p = this.parentNode;
+        if (!p) return;
+        for (const n of nodes) p.insertBefore(n, this);
+      } else if (pos === 'afterbegin') {
+        const ref = this.firstChild;
+        for (const n of nodes) this.insertBefore(n, ref);
+      } else if (pos === 'beforeend') {
+        for (const n of nodes) this.appendChild(n);
+      } else if (pos === 'afterend') {
+        const p = this.parentNode;
+        if (!p) return;
+        const ref = this.nextSibling;
+        for (const n of nodes) p.insertBefore(n, ref);
+      }
     }
     setAttribute(name, value) {
       const k = String(name).toLowerCase();
@@ -2376,8 +3255,7 @@
         clientX: r.left + r.width / 2,
         clientY: r.top + r.height / 2,
       });
-      this.dispatchEvent(ev);
-      _runClickDefaultAction(this, ev);
+      _dispatchClickWithActivation(this, ev);
     }
     matches(selector) {
       return matchSelector(this, selector);
@@ -2451,7 +3329,7 @@
     'onsubmit', 'onreset', 'onscroll', 'onwheel', 'onselect',
     'oncopy', 'oncut', 'onpaste',
     'ondrag', 'ondragstart', 'ondragend', 'ondragenter', 'ondragover', 'ondragleave', 'ondrop',
-    'onmessage',
+    'onmessage', 'onhashchange', 'onpopstate', 'onclose', 'onload', 'onerror', 'onresize',
     'oncompositionstart', 'oncompositionupdate', 'oncompositionend',
     'onanimationstart', 'onanimationend', 'onanimationiteration', 'ontransitionend',
   ];
@@ -2470,25 +3348,225 @@
     });
   }
 
+  function _findAssociatedForm(el) {
+    if (!el || el.nodeType !== 1) return null;
+    const formAttr = el.getAttribute('form');
+    if (formAttr && doc) {
+      const byId = doc.getElementById(formAttr);
+      if (byId && byId.localName === 'form') return byId;
+    }
+    return el.closest('form');
+  }
+
   class HTMLDivElement extends HTMLElement {}
   class HTMLSpanElement extends HTMLElement {}
-  class HTMLLabelElement extends HTMLElement {}
+  class HTMLLabelElement extends HTMLElement {
+    get control() {
+      const f = this.getAttribute('for');
+      if (f && doc) return doc.getElementById(f);
+      return this.querySelector('input, button, select, textarea');
+    }
+  }
   class HTMLButtonElement extends HTMLElement {}
   class HTMLFormElement extends HTMLElement {
-    submit() {
-      this.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    get action() { return this.getAttribute('action') || ''; }
+    set action(v) { this.setAttribute('action', String(v)); }
+    get method() { return (this.getAttribute('method') || 'get').toLowerCase(); }
+    set method(v) { this.setAttribute('method', String(v)); }
+    get elements() {
+      return this.querySelectorAll('input, button, select, textarea, fieldset');
     }
-    requestSubmit() { this.submit(); }
+    submit() {
+      this.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: null }));
+    }
+    requestSubmit(submitter = null) {
+      if (submitter !== null && submitter !== undefined) {
+        if (submitter.nodeType !== 1 || _findAssociatedForm(submitter) !== this) {
+          throw new DOMException('The specified element is not owned by this form element', 'NotFoundError');
+        }
+      }
+      this.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null }));
+    }
     reset() {
-      this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: false }));
+      this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }));
     }
   }
   class HTMLAnchorElement extends HTMLElement {}
-  class HTMLImageElement extends HTMLElement {}
-  class HTMLCanvasElement extends HTMLElement {}
+  class HTMLImageElement extends HTMLElement {
+    get src() { return this.getAttribute('src') || ''; }
+    set src(v) { this.setAttribute('src', String(v ?? '')); }
+    get alt() { return this.getAttribute('alt') || ''; }
+    set alt(v) { this.setAttribute('alt', String(v ?? '')); }
+    get crossOrigin() { return this.getAttribute('crossorigin'); }
+    set crossOrigin(v) {
+      if (v === null || v === undefined) this.removeAttribute('crossorigin');
+      else this.setAttribute('crossorigin', String(v));
+    }
+    get decoding() { return this.getAttribute('decoding') || 'auto'; }
+    set decoding(v) { this.setAttribute('decoding', String(v)); }
+    get loading() { return this.getAttribute('loading') || 'eager'; }
+    set loading(v) { this.setAttribute('loading', String(v)); }
+    get width() {
+      const a = this.getAttribute('width');
+      if (a !== null) {
+        const n = parseInt(a, 10);
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+      return this._id >= 0 ? Math.round(g.__keel.getRectW(this._id)) : 0;
+    }
+    set width(v) {
+      const n = Math.max(0, Math.trunc(Number(v) || 0));
+      this.setAttribute('width', String(n));
+    }
+    get height() {
+      const a = this.getAttribute('height');
+      if (a !== null) {
+        const n = parseInt(a, 10);
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+      return this._id >= 0 ? Math.round(g.__keel.getRectH(this._id)) : 0;
+    }
+    set height(v) {
+      const n = Math.max(0, Math.trunc(Number(v) || 0));
+      this.setAttribute('height', String(n));
+    }
+    get naturalWidth() {
+      const a = this.getAttribute('width');
+      if (a !== null) {
+        const n = parseInt(a, 10);
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+      return 0;
+    }
+    get naturalHeight() {
+      const a = this.getAttribute('height');
+      if (a !== null) {
+        const n = parseInt(a, 10);
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+      return 0;
+    }
+    get complete() {
+      return true;
+    }
+    decode() {
+      return Promise.resolve();
+    }
+  }
+  function Image(width, height) {
+    const img = doc ? doc.createElement('img') : new HTMLImageElement(g.__keel.createElement('img'), 'img');
+    if (width !== undefined) img.width = width;
+    if (height !== undefined) img.height = height;
+    return img;
+  }
+  class HTMLCanvasElement extends HTMLElement {
+    get width() {
+      const a = this.getAttribute('width');
+      if (a !== null) {
+        const n = parseInt(a, 10);
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+      return 300;
+    }
+    set width(v) {
+      const n = Math.max(0, Math.trunc(Number(v) || 0));
+      this.setAttribute('width', String(n));
+    }
+    get height() {
+      const a = this.getAttribute('height');
+      if (a !== null) {
+        const n = parseInt(a, 10);
+        if (Number.isFinite(n) && n >= 0) return n;
+      }
+      return 150;
+    }
+    set height(v) {
+      const n = Math.max(0, Math.trunc(Number(v) || 0));
+      this.setAttribute('height', String(n));
+    }
+    getContext() { return null; }
+    toDataURL() { return 'data:,'; }
+  }
   class HTMLStyleElement extends HTMLElement {}
   class HTMLIFrameElement extends HTMLElement {}
-  class HTMLDialogElement extends HTMLElement {}
+  class HTMLDialogElement extends HTMLElement {
+    constructor(id, tag) {
+      super(id, tag);
+      this._returnValue = '';
+      this._isModal = false;
+    }
+    get open() { return this.hasAttribute('open'); }
+    set open(v) {
+      if (v) {
+        this.setAttribute('open', '');
+      } else {
+        this._isModal = false;
+        this.removeAttribute('open');
+      }
+    }
+    get returnValue() { return this._returnValue; }
+    set returnValue(v) { this._returnValue = String(v ?? ''); }
+    show() {
+      if (this.hasAttribute('open')) return;
+      this._isModal = false;
+      this.setAttribute('open', '');
+    }
+    showModal() {
+      if (this.hasAttribute('open')) {
+        if (!this._isModal) {
+          throw new DOMException('The element already has an open attribute, and therefore cannot be opened modally.', 'InvalidStateError');
+        }
+        return;
+      }
+      this._isModal = true;
+      this.setAttribute('open', '');
+    }
+    close(returnValue) {
+      if (!this.hasAttribute('open')) return;
+      if (returnValue !== undefined) {
+        this._returnValue = String(returnValue);
+      }
+      this._isModal = false;
+      this.removeAttribute('open');
+      this.dispatchEvent(new Event('close', { bubbles: false, cancelable: false }));
+    }
+  }
+  class HTMLTemplateElement extends HTMLElement {
+    constructor(id, tag) {
+      super(id, tag);
+      this._content = null;
+    }
+    get content() {
+      if (!this._content) {
+        this._content = new DocumentFragment();
+        this._content.ownerDocument = this.ownerDocument || doc;
+      }
+      return this._content;
+    }
+    get innerHTML() {
+      const frag = this.content;
+      let out = '';
+      for (const c of frag._childNodes) {
+        if (c._id >= 0) out += g.__keelWeb.getOuterHtml(c._id);
+        else if (c.nodeType === 3) out += c.data;
+      }
+      return out;
+    }
+    set innerHTML(v) {
+      const html = v === null || v === undefined ? '' : String(v);
+      const frag = this.content;
+      while (frag._childNodes.length > 0) {
+        frag.removeChild(frag._childNodes[0]);
+      }
+      if (html) {
+        const ids = g.__keelWeb.parseHtmlFragment(html, false);
+        for (let i = 0; i < ids.length; i++) {
+          const n = wrapNode(ids[i]);
+          if (n) frag.appendChild(n);
+        }
+      }
+    }
+  }
 
   function _getSelectionStart(el) {
     const len = el.value.length;
@@ -2713,8 +3791,289 @@
       case 'style': return new HTMLStyleElement(id, lower);
       case 'iframe': return new HTMLIFrameElement(id, lower);
       case 'dialog': return new HTMLDialogElement(id, lower);
+      case 'template': return new HTMLTemplateElement(id, lower);
       case 'svg': return new SVGSVGElement(id, lower);
       default: return new HTMLElement(id, lower);
+    }
+  }
+
+  // ---- Range & DOMParser ----
+  class Range {
+    constructor(ownerDoc) {
+      const d = ownerDoc || doc;
+      this.startContainer = d;
+      this.startOffset = 0;
+      this.endContainer = d;
+      this.endOffset = 0;
+    }
+    get collapsed() {
+      return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
+    }
+    get commonAncestorContainer() {
+      if (this.startContainer === this.endContainer) return this.startContainer;
+      const ancestors = new Set();
+      let cur = this.startContainer;
+      while (cur) {
+        ancestors.add(cur);
+        cur = cur.parentNode;
+      }
+      cur = this.endContainer;
+      while (cur) {
+        if (ancestors.has(cur)) return cur;
+        cur = cur.parentNode;
+      }
+      return doc;
+    }
+    setStart(node, offset) {
+      this.startContainer = node;
+      this.startOffset = Math.max(0, Number(offset) || 0);
+    }
+    setEnd(node, offset) {
+      this.endContainer = node;
+      this.endOffset = Math.max(0, Number(offset) || 0);
+    }
+    setStartBefore(node) {
+      const p = node.parentNode;
+      if (!p) return;
+      const idx = Array.from(p.childNodes).indexOf(node);
+      this.setStart(p, Math.max(0, idx));
+    }
+    setStartAfter(node) {
+      const p = node.parentNode;
+      if (!p) return;
+      const idx = Array.from(p.childNodes).indexOf(node);
+      this.setStart(p, Math.max(0, idx + 1));
+    }
+    setEndBefore(node) {
+      const p = node.parentNode;
+      if (!p) return;
+      const idx = Array.from(p.childNodes).indexOf(node);
+      this.setEnd(p, Math.max(0, idx));
+    }
+    setEndAfter(node) {
+      const p = node.parentNode;
+      if (!p) return;
+      const idx = Array.from(p.childNodes).indexOf(node);
+      this.setEnd(p, Math.max(0, idx + 1));
+    }
+    selectNode(node) {
+      this.setStartBefore(node);
+      this.setEndAfter(node);
+    }
+    selectNodeContents(node) {
+      this.startContainer = node;
+      this.startOffset = 0;
+      this.endContainer = node;
+      if (node.nodeType === 3 || node.nodeType === 8) {
+        this.endOffset = node.data.length;
+      } else {
+        this.endOffset = node.childNodes.length;
+      }
+    }
+    collapse(toStart = false) {
+      if (toStart) {
+        this.endContainer = this.startContainer;
+        this.endOffset = this.startOffset;
+      } else {
+        this.startContainer = this.endContainer;
+        this.startOffset = this.endOffset;
+      }
+    }
+    cloneRange() {
+      const r = new Range(doc);
+      r.startContainer = this.startContainer;
+      r.startOffset = this.startOffset;
+      r.endContainer = this.endContainer;
+      r.endOffset = this.endOffset;
+      return r;
+    }
+    createContextualFragment(html) {
+      const frag = doc ? doc.createDocumentFragment() : new DocumentFragment();
+      const s = String(html ?? '');
+      if (!s) return frag;
+      const ctx = this.startContainer && this.startContainer.nodeType === 1
+        ? this.startContainer
+        : (this.startContainer && this.startContainer.parentElement ? this.startContainer.parentElement : null);
+      const isSvg = Boolean(ctx && ctx.namespaceURI === 'http://www.w3.org/2000/svg' && ctx.localName !== 'foreignobject');
+      const ids = g.__keelWeb.parseHtmlFragment(s, isSvg);
+      for (let i = 0; i < ids.length; i++) {
+        const n = wrapNode(ids[i]);
+        if (n) frag.appendChild(n);
+      }
+      return frag;
+    }
+    insertNode(node) {
+      if (!node || !this.startContainer) return;
+      if (this.startContainer.nodeType === 3) {
+        const p = this.startContainer.parentNode;
+        if (p) p.insertBefore(node, this.startContainer.nextSibling);
+      } else {
+        const children = this.startContainer.childNodes;
+        const ref = children[this.startOffset] || null;
+        this.startContainer.insertBefore(node, ref);
+      }
+    }
+    deleteContents() {
+      if (this.collapsed) return;
+      if (this.startContainer === this.endContainer) {
+        if (this.startContainer.nodeType === 3) {
+          const text = this.startContainer.data;
+          this.startContainer.data = text.slice(0, this.startOffset) + text.slice(this.endOffset);
+          this.endOffset = this.startOffset;
+        } else {
+          const children = Array.from(this.startContainer.childNodes);
+          for (let i = this.startOffset; i < this.endOffset && i < children.length; i++) {
+            this.startContainer.removeChild(children[i]);
+          }
+          this.endOffset = this.startOffset;
+        }
+      }
+    }
+    cloneContents() {
+      const frag = doc ? doc.createDocumentFragment() : new DocumentFragment();
+      if (this.collapsed) return frag;
+      if (this.startContainer === this.endContainer) {
+        if (this.startContainer.nodeType === 3) {
+          frag.appendChild(doc.createTextNode(this.startContainer.data.slice(this.startOffset, this.endOffset)));
+        } else {
+          const children = this.startContainer.childNodes;
+          for (let i = this.startOffset; i < this.endOffset && i < children.length; i++) {
+            frag.appendChild(children[i].cloneNode(true));
+          }
+        }
+      }
+      return frag;
+    }
+    extractContents() {
+      const frag = this.cloneContents();
+      this.deleteContents();
+      return frag;
+    }
+    getBoundingClientRect() {
+      const c = this.startContainer;
+      if (c && c.nodeType === 1 && typeof c.getBoundingClientRect === 'function') {
+        return c.getBoundingClientRect();
+      }
+      if (c && c.parentElement && typeof c.parentElement.getBoundingClientRect === 'function') {
+        return c.parentElement.getBoundingClientRect();
+      }
+      return new DOMRect(0, 0, 0, 0);
+    }
+    getClientRects() {
+      const r = this.getBoundingClientRect();
+      return r.width > 0 || r.height > 0 ? [r] : [];
+    }
+    toString() {
+      if (this.collapsed) return '';
+      if (this.startContainer === this.endContainer) {
+        if (this.startContainer.nodeType === 3) {
+          return this.startContainer.data.slice(this.startOffset, this.endOffset);
+        }
+        const children = this.startContainer.childNodes;
+        let out = '';
+        for (let i = this.startOffset; i < this.endOffset && i < children.length; i++) {
+          out += children[i].textContent;
+        }
+        return out;
+      }
+      return this.commonAncestorContainer ? this.commonAncestorContainer.textContent : '';
+    }
+  }
+
+  class DOMParser {
+    parseFromString(str, type = 'text/html') {
+      const mime = String(type || 'text/html').trim().toLowerCase();
+      const raw = String(str ?? '');
+      const isSvgMime = mime === 'image/svg+xml';
+      const isXmlMime = isSvgMime || mime === 'text/xml' || mime === 'application/xml' || mime === 'application/xhtml+xml';
+      const ids = g.__keelWeb.parseHtmlFragment(raw, isSvgMime);
+      const parsedNodes = [];
+      for (let i = 0; i < ids.length; i++) {
+        const n = wrapNode(ids[i]);
+        if (n) parsedNodes.push(n);
+      }
+
+      let documentElement = null;
+      let head = null;
+      let body = null;
+
+      if (isXmlMime) {
+        documentElement = parsedNodes.find((n) => n.nodeType === 1) || doc.createElementNS(isSvgMime ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1999/xhtml', isSvgMime ? 'svg' : 'root');
+      } else {
+        const existingHtml = parsedNodes.find((n) => n.nodeType === 1 && n.localName === 'html');
+        if (existingHtml) {
+          documentElement = existingHtml;
+          head = existingHtml.querySelector('head');
+          body = existingHtml.querySelector('body');
+          if (!head) {
+            head = doc.createElement('head');
+            existingHtml.insertBefore(head, existingHtml.firstChild);
+          }
+          if (!body) {
+            body = doc.createElement('body');
+            existingHtml.appendChild(body);
+          }
+        } else {
+          documentElement = doc.createElement('html');
+          head = doc.createElement('head');
+          body = doc.createElement('body');
+          documentElement.appendChild(head);
+          documentElement.appendChild(body);
+          for (const n of parsedNodes) {
+            if (n.nodeType === 1 && n.localName === 'head') {
+              while (n.firstChild) head.appendChild(n.firstChild);
+            } else if (n.nodeType === 1 && n.localName === 'body') {
+              while (n.firstChild) body.appendChild(n.firstChild);
+            } else if (n.nodeType === 1 && (n.localName === 'title' || n.localName === 'meta' || n.localName === 'link' || n.localName === 'base')) {
+              head.appendChild(n);
+            } else {
+              body.appendChild(n);
+            }
+          }
+        }
+      }
+
+      const parsedDoc = {
+        nodeType: 9,
+        nodeName: '#document',
+        contentType: mime,
+        compatMode: 'CSS1Compat',
+        documentElement,
+        head,
+        body,
+        get childNodes() { return documentElement ? [documentElement] : []; },
+        get firstChild() { return documentElement; },
+        get firstElementChild() { return documentElement; },
+        get children() { return documentElement ? [documentElement] : []; },
+        get title() {
+          const t = documentElement ? documentElement.querySelector('title') : null;
+          return t ? t.textContent : '';
+        },
+        querySelector(sel) {
+          if (!documentElement) return null;
+          if (documentElement.matches(sel)) return documentElement;
+          return documentElement.querySelector(sel);
+        },
+        querySelectorAll(sel) {
+          if (!documentElement) return [];
+          const out = [];
+          if (documentElement.matches(sel)) out.push(documentElement);
+          return out.concat(documentElement.querySelectorAll(sel));
+        },
+        getElementById(id) {
+          return this.querySelector('#' + String(id));
+        },
+        getElementsByTagName(tag) {
+          const lower = String(tag).toLowerCase();
+          return this.querySelectorAll(lower === '*' ? '*' : lower);
+        },
+        getElementsByClassName(cls) {
+          const names = String(cls).trim().split(/\s+/).filter(Boolean);
+          if (names.length === 0) return [];
+          return this.querySelectorAll(names.map((n) => '.' + n).join(''));
+        },
+      };
+      return parsedDoc;
     }
   }
 
@@ -2773,6 +4132,14 @@
     createTreeWalker(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) {
       return new TreeWalker(root, whatToShow, filter);
     }
+    createRange() {
+      return new Range(this);
+    }
+    get location() { return g.location; }
+    set location(v) { g.location.href = String(v); }
+    get URL() { return g.location.href; }
+    get documentURI() { return g.location.href; }
+    get domain() { return g.location.hostname; }
     createEvent(type) {
       if (type === 'MouseEvents' || type === 'MouseEvent') return new MouseEvent('');
       if (type === 'CustomEvent') return new CustomEvent('');
@@ -2829,20 +4196,55 @@
   class MessagePort extends EventTarget {
     constructor() {
       super();
-      this.onmessage = null;
+      this._onmessage = null;
       this._other = null;
+      this._closed = false;
+      this._started = false;
+      this._queue = [];
+    }
+    get onmessage() {
+      return this._onmessage;
+    }
+    set onmessage(fn) {
+      this._onmessage = typeof fn === 'function' ? fn : null;
+      if (this._onmessage) this.start();
     }
     postMessage(data) {
+      if (this._closed) return;
       const target = this._other;
-      if (!target) return;
+      if (!target || target._closed) return;
       g.setTimeout(() => {
-        if (typeof target.onmessage === 'function') {
-          target.onmessage({ data });
+        if (target._closed) return;
+        const ev = new MessageEvent('message', {
+          bubbles: false,
+          cancelable: false,
+          data,
+          origin: '',
+          ports: [],
+        });
+        if (target._started || target._hasActiveListeners() || typeof target._onmessage === 'function') {
+          target.dispatchEvent(ev);
+        } else {
+          target._queue.push(ev);
         }
       }, 0);
     }
-    start() {}
-    close() {}
+    start() {
+      this._started = true;
+      if (this._queue.length > 0) {
+        const pending = this._queue.splice(0, this._queue.length);
+        g.setTimeout(() => {
+          for (let i = 0; i < pending.length; i++) {
+            if (this._closed) break;
+            this.dispatchEvent(pending[i]);
+          }
+        }, 0);
+      }
+    }
+    close() {
+      this._closed = true;
+      this._queue.length = 0;
+    }
   }
 
   class MessageChannel {
@@ -3115,8 +4517,1264 @@
       },
     },
   };
+  // ---- Base64 (atob / btoa) ----
+  const _B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const _B64_LOOKUP = new Int16Array(128).fill(-1);
+  for (let i = 0; i < _B64_CHARS.length; i++) {
+    _B64_LOOKUP[_B64_CHARS.charCodeAt(i)] = i;
+  }
+
+  function btoa(data) {
+    const s = String(data);
+    let out = '';
+    const len = s.length;
+    for (let i = 0; i < len; i += 3) {
+      const c0 = s.charCodeAt(i);
+      if (c0 > 0xFF) throw new DOMException('The string to be encoded contains characters outside of the Latin1 range.', 'InvalidCharacterError');
+      const has1 = i + 1 < len;
+      const has2 = i + 2 < len;
+      const c1 = has1 ? s.charCodeAt(i + 1) : 0;
+      const c2 = has2 ? s.charCodeAt(i + 2) : 0;
+      if (c1 > 0xFF || c2 > 0xFF) {
+        throw new DOMException('The string to be encoded contains characters outside of the Latin1 range.', 'InvalidCharacterError');
+      }
+      const n = (c0 << 16) | (c1 << 8) | c2;
+      out += _B64_CHARS[(n >> 18) & 63];
+      out += _B64_CHARS[(n >> 12) & 63];
+      out += has1 ? _B64_CHARS[(n >> 6) & 63] : '=';
+      out += has2 ? _B64_CHARS[n & 63] : '=';
+    }
+    return out;
+  }
+
+  function _atobBytes(input) {
+    const cleaned = String(input).replace(/[\t\n\f\r ]+/g, '');
+    let len = cleaned.length;
+    if (len % 4 === 1) {
+      throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');
+    }
+    let pad = 0;
+    if (len >= 2 && cleaned[len - 1] === '=') {
+      pad++;
+      if (cleaned[len - 2] === '=') pad++;
+      len -= pad;
+    }
+    const out = [];
+    let acc = 0;
+    let bits = 0;
+    for (let i = 0; i < len; i++) {
+      const code = cleaned.charCodeAt(i);
+      const val = code < 128 ? _B64_LOOKUP[code] : -1;
+      if (val < 0) {
+        throw new DOMException('The string to be decoded is not correctly encoded.', 'InvalidCharacterError');
+      }
+      acc = (acc << 6) | val;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((acc >> bits) & 0xFF);
+      }
+    }
+    return new Uint8Array(out);
+  }
+
+  function atob(data) {
+    const bytes = _atobBytes(data);
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      out += String.fromCharCode(bytes[i]);
+    }
+    return out;
+  }
+
+  // ---- Web Crypto (OS CSPRNG backed) ----
+  function _isIntegerTypedArray(v) {
+    return v instanceof Int8Array ||
+      v instanceof Uint8Array ||
+      v instanceof Uint8ClampedArray ||
+      v instanceof Int16Array ||
+      v instanceof Uint16Array ||
+      v instanceof Int32Array ||
+      v instanceof Uint32Array ||
+      v instanceof BigInt64Array ||
+      v instanceof BigUint64Array;
+  }
+
+  const cryptoObj = {
+    randomUUID() {
+      return g.__keelWeb.randomUUID();
+    },
+    getRandomValues(typedArray) {
+      if (!_isIntegerTypedArray(typedArray)) {
+        throw new DOMException(
+          'Failed to execute \'getRandomValues\' on \'Crypto\': argument must be an integer TypedArray.',
+          'TypeMismatchError',
+        );
+      }
+      if (typedArray.byteLength > 65536) {
+        throw new DOMException(
+          'Failed to execute \'getRandomValues\' on \'Crypto\': byteLength exceeds 65536.',
+          'QuotaExceededError',
+        );
+      }
+      return g.__keelWeb.getRandomValues(typedArray);
+    },
+  };
+
+  // ---- structuredClone ----
+  function _structuredCloneInternal(val, seen) {
+    if (val === null || val === undefined) return val;
+    const t = typeof val;
+    if (t === 'boolean' || t === 'number' || t === 'string' || t === 'bigint') return val;
+    if (t === 'function' || t === 'symbol') {
+      throw new DOMException('Value could not be cloned.', 'DataCloneError');
+    }
+    if (seen.has(val)) return seen.get(val);
+
+    if (val instanceof Date) {
+      const d = new Date(val.getTime());
+      seen.set(val, d);
+      return d;
+    }
+    if (val instanceof RegExp) {
+      const r = new RegExp(val.source, val.flags);
+      r.lastIndex = val.lastIndex;
+      seen.set(val, r);
+      return r;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && val instanceof SharedArrayBuffer) {
+      return val;
+    }
+    if (val instanceof ArrayBuffer) {
+      const copy = val.slice(0);
+      seen.set(val, copy);
+      return copy;
+    }
+    if (ArrayBuffer.isView(val)) {
+      const clonedBuf = _structuredCloneInternal(val.buffer, seen);
+      if (val instanceof DataView) {
+        const dv = new DataView(clonedBuf, val.byteOffset, val.byteLength);
+        seen.set(val, dv);
+        return dv;
+      }
+      const Ctor = val.constructor;
+      const tv = new Ctor(clonedBuf, val.byteOffset, val.length);
+      seen.set(val, tv);
+      return tv;
+    }
+    if (val instanceof Map) {
+      const m = new Map();
+      seen.set(val, m);
+      for (const [k, v] of val.entries()) {
+        m.set(_structuredCloneInternal(k, seen), _structuredCloneInternal(v, seen));
+      }
+      return m;
+    }
+    if (val instanceof Set) {
+      const s = new Set();
+      seen.set(val, s);
+      for (const item of val.values()) {
+        s.add(_structuredCloneInternal(item, seen));
+      }
+      return s;
+    }
+    if (val instanceof File) {
+      const f = new File([val._bytes.slice()], val.name, {
+        type: val.type,
+        lastModified: val.lastModified,
+        path: val.path,
+      });
+      seen.set(val, f);
+      return f;
+    }
+    if (val instanceof Blob) {
+      const b = new Blob([val._bytes.slice()], { type: val.type });
+      seen.set(val, b);
+      return b;
+    }
+    if (val instanceof DOMRectReadOnly) {
+      const r = val instanceof DOMRect
+        ? new DOMRect(val.x, val.y, val.width, val.height)
+        : new DOMRectReadOnly(val.x, val.y, val.width, val.height);
+      seen.set(val, r);
+      return r;
+    }
+    if (val instanceof DOMMatrixReadOnly) {
+      const m = val instanceof DOMMatrix ? new DOMMatrix(val) : new DOMMatrixReadOnly(val);
+      seen.set(val, m);
+      return m;
+    }
+    if (val instanceof DOMException) {
+      const err = new DOMException(val.message, val.name);
+      if (val.stack) err.stack = val.stack;
+      seen.set(val, err);
+      return err;
+    }
+    if (val instanceof Error) {
+      let err;
+      if (val instanceof TypeError) err = new TypeError(val.message);
+      else if (val instanceof RangeError) err = new RangeError(val.message);
+      else if (val instanceof SyntaxError) err = new SyntaxError(val.message);
+      else if (val instanceof ReferenceError) err = new ReferenceError(val.message);
+      else if (val instanceof URIError) err = new URIError(val.message);
+      else if (val instanceof EvalError) err = new EvalError(val.message);
+      else err = new Error(val.message);
+      err.name = val.name;
+      if (val.stack) err.stack = val.stack;
+      if ('cause' in val) err.cause = _structuredCloneInternal(val.cause, seen);
+      seen.set(val, err);
+      return err;
+    }
+    if (Array.isArray(val)) {
+      const arr = new Array(val.length);
+      seen.set(val, arr);
+      for (let i = 0; i < val.length; i++) {
+        if (i in val) arr[i] = _structuredCloneInternal(val[i], seen);
+      }
+      return arr;
+    }
+    if (val instanceof Number || val instanceof String || val instanceof Boolean) {
+      const Ctor = val.constructor;
+      const boxed = new Ctor(val.valueOf());
+      seen.set(val, boxed);
+      return boxed;
+    }
+    const proto = Object.getPrototypeOf(val);
+    const out = proto === null ? Object.create(null) : {};
+    seen.set(val, out);
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      out[k] = _structuredCloneInternal(val[k], seen);
+    }
+    return out;
+  }
+
+  function structuredClone(value) {
+    return _structuredCloneInternal(value, new Map());
+  }
+
+  // ---- URLSearchParams & WHATWG URL (backed by Rust `url = "2"`) ----
+  function _encodeFormComponent(str) {
+    return encodeURIComponent(String(str)).replace(/[!'()~]|%20/g, (m) => {
+      if (m === '%20') return '+';
+      if (m === '!') return '%21';
+      if (m === "'") return '%27';
+      if (m === '(') return '%28';
+      if (m === ')') return '%29';
+      if (m === '~') return '%7E';
+      return m;
+    });
+  }
+
+  function _decodeFormComponent(str) {
+    const plus = String(str).replace(/\+/g, ' ');
+    try {
+      return decodeURIComponent(plus);
+    } catch (_err) {
+      return plus;
+    }
+  }
+
+  class URLSearchParams {
+    constructor(init = '') {
+      this._list = [];
+      this._url = null;
+      if (init === undefined || init === null || init === '') return;
+      if (typeof init === 'string') {
+        this._parseString(init);
+      } else if (init instanceof URLSearchParams) {
+        for (let i = 0; i < init._list.length; i++) {
+          this._list.push([init._list[i][0], init._list[i][1]]);
+        }
+      } else if (Array.isArray(init) || (typeof init === 'object' && typeof init[Symbol.iterator] === 'function')) {
+        for (const pair of init) {
+          if (!pair || pair.length !== 2) {
+            throw new TypeError('URLSearchParams sequence item must be a [name, value] pair');
+          }
+          this._list.push([String(pair[0]), String(pair[1])]);
+        }
+      } else if (typeof init === 'object') {
+        const keys = Object.keys(init);
+        for (let i = 0; i < keys.length; i++) {
+          this._list.push([keys[i], String(init[keys[i]])]);
+        }
+      }
+    }
+    _parseString(raw) {
+      this._list.length = 0;
+      const s = raw.startsWith('?') ? raw.slice(1) : raw;
+      if (!s) return;
+      const parts = s.split('&');
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (!part) continue;
+        const eq = part.indexOf('=');
+        if (eq >= 0) {
+          this._list.push([_decodeFormComponent(part.slice(0, eq)), _decodeFormComponent(part.slice(eq + 1))]);
+        } else {
+          this._list.push([_decodeFormComponent(part), '']);
+        }
+      }
+    }
+    _notifyUrl() {
+      if (this._url) this._url._syncSearchFromParams();
+    }
+    get size() {
+      return this._list.length;
+    }
+    append(name, value) {
+      this._list.push([String(name), String(value)]);
+      this._notifyUrl();
+    }
+    delete(name, value) {
+      const k = String(name);
+      const hasVal = value !== undefined;
+      const v = hasVal ? String(value) : '';
+      let changed = false;
+      for (let i = this._list.length - 1; i >= 0; i--) {
+        if (this._list[i][0] === k && (!hasVal || this._list[i][1] === v)) {
+          this._list.splice(i, 1);
+          changed = true;
+        }
+      }
+      if (changed) this._notifyUrl();
+    }
+    get(name) {
+      const k = String(name);
+      for (let i = 0; i < this._list.length; i++) {
+        if (this._list[i][0] === k) return this._list[i][1];
+      }
+      return null;
+    }
+    getAll(name) {
+      const k = String(name);
+      const out = [];
+      for (let i = 0; i < this._list.length; i++) {
+        if (this._list[i][0] === k) out.push(this._list[i][1]);
+      }
+      return out;
+    }
+    has(name, value) {
+      const k = String(name);
+      const hasVal = value !== undefined;
+      const v = hasVal ? String(value) : '';
+      for (let i = 0; i < this._list.length; i++) {
+        if (this._list[i][0] === k && (!hasVal || this._list[i][1] === v)) return true;
+      }
+      return false;
+    }
+    set(name, value) {
+      const k = String(name);
+      const v = String(value);
+      let found = false;
+      for (let i = 0; i < this._list.length; i++) {
+        if (this._list[i][0] === k) {
+          if (!found) {
+            this._list[i][1] = v;
+            found = true;
+          } else {
+            this._list.splice(i, 1);
+            i--;
+          }
+        }
+      }
+      if (!found) this._list.push([k, v]);
+      this._notifyUrl();
+    }
+    sort() {
+      this._list.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+      this._notifyUrl();
+    }
+    toString() {
+      if (this._list.length === 0) return '';
+      const out = new Array(this._list.length);
+      for (let i = 0; i < this._list.length; i++) {
+        out[i] = _encodeFormComponent(this._list[i][0]) + '=' + _encodeFormComponent(this._list[i][1]);
+      }
+      return out.join('&');
+    }
+    entries() {
+      return this._list.map((p) => [p[0], p[1]])[Symbol.iterator]();
+    }
+    keys() {
+      return this._list.map((p) => p[0])[Symbol.iterator]();
+    }
+    values() {
+      return this._list.map((p) => p[1])[Symbol.iterator]();
+    }
+    forEach(cb, thisArg) {
+      for (let i = 0; i < this._list.length; i++) {
+        cb.call(thisArg, this._list[i][1], this._list[i][0], this);
+      }
+    }
+    [Symbol.iterator]() {
+      return this.entries();
+    }
+  }
+
+  function _composeUrlString(parts) {
+    // parts = [href, origin, protocol, username, password, host, hostname, port, pathname, search, hash]
+    const protocol = parts[2];
+    const username = parts[3];
+    const password = parts[4];
+    const hostname = parts[6];
+    const port = parts[7];
+    const pathname = parts[8];
+    const search = parts[9];
+    const hash = parts[10];
+    let out = protocol;
+    if (hostname || protocol === 'http:' || protocol === 'https:' || protocol === 'ws:' || protocol === 'wss:' || protocol === 'ftp:' || protocol === 'file:') {
+      out += '//';
+      if (username || password) {
+        out += encodeURIComponent(username);
+        if (password) out += ':' + encodeURIComponent(password);
+        out += '@';
+      }
+      out += hostname;
+      if (port) out += ':' + port;
+    }
+    out += pathname;
+    if (search) out += search.startsWith('?') ? search : '?' + search;
+    if (hash) out += hash.startsWith('#') ? hash : '#' + hash;
+    return out;
+  }
+
+  class URL {
+    constructor(url, base) {
+      const parsed = g.__keelWeb.parseUrl(
+        String(url),
+        base === undefined ? null : String(base),
+      );
+      if (!parsed) {
+        throw new TypeError(`Failed to construct 'URL': Invalid URL '${url}'`);
+      }
+      this._parts = parsed;
+      this._searchParams = new URLSearchParams(parsed[9]);
+      this._searchParams._url = this;
+    }
+    _applyRaw(nextHref) {
+      const parsed = g.__keelWeb.parseUrl(String(nextHref), null);
+      if (!parsed) return false;
+      this._parts = parsed;
+      this._searchParams._parseString(parsed[9]);
+      return true;
+    }
+    _syncSearchFromParams() {
+      const serialized = this._searchParams.toString();
+      const next = this._parts.slice();
+      next[9] = serialized ? '?' + serialized : '';
+      const parsed = g.__keelWeb.parseUrl(_composeUrlString(next), null);
+      if (parsed) this._parts = parsed;
+    }
+    get href() { return this._parts[0]; }
+    set href(v) {
+      if (!this._applyRaw(String(v))) {
+        throw new TypeError(`Failed to set 'href' on 'URL': Invalid URL '${v}'`);
+      }
+    }
+    get origin() { return this._parts[1]; }
+    get protocol() { return this._parts[2]; }
+    set protocol(v) {
+      let p = String(v).trim();
+      const idx = p.indexOf(':');
+      if (idx >= 0) p = p.slice(0, idx);
+      if (!p) return;
+      const next = this._parts.slice();
+      next[2] = p + ':';
+      this._applyRaw(_composeUrlString(next));
+    }
+    get username() { return this._parts[3]; }
+    set username(v) {
+      const next = this._parts.slice();
+      next[3] = String(v ?? '');
+      this._applyRaw(_composeUrlString(next));
+    }
+    get password() { return this._parts[4]; }
+    set password(v) {
+      const next = this._parts.slice();
+      next[4] = String(v ?? '');
+      this._applyRaw(_composeUrlString(next));
+    }
+    get host() { return this._parts[5]; }
+    set host(v) {
+      const s = String(v ?? '');
+      const colon = s.lastIndexOf(':');
+      const next = this._parts.slice();
+      if (colon > 0 && !s.endsWith(']')) {
+        next[6] = s.slice(0, colon);
+        next[7] = s.slice(colon + 1);
+      } else {
+        next[6] = s;
+        next[7] = '';
+      }
+      this._applyRaw(_composeUrlString(next));
+    }
+    get hostname() { return this._parts[6]; }
+    set hostname(v) {
+      const next = this._parts.slice();
+      next[6] = String(v ?? '');
+      this._applyRaw(_composeUrlString(next));
+    }
+    get port() { return this._parts[7]; }
+    set port(v) {
+      const next = this._parts.slice();
+      next[7] = String(v ?? '').replace(/[^0-9]/g, '');
+      this._applyRaw(_composeUrlString(next));
+    }
+    get pathname() { return this._parts[8]; }
+    set pathname(v) {
+      const next = this._parts.slice();
+      let p = String(v ?? '');
+      if (p && !p.startsWith('/')) p = '/' + p;
+      next[8] = p || '/';
+      this._applyRaw(_composeUrlString(next));
+    }
+    get search() { return this._parts[9]; }
+    set search(v) {
+      const s = String(v ?? '');
+      const next = this._parts.slice();
+      next[9] = s ? (s.startsWith('?') ? s : '?' + s) : '';
+      this._applyRaw(_composeUrlString(next));
+    }
+    get searchParams() { return this._searchParams; }
+    get hash() { return this._parts[10]; }
+    set hash(v) {
+      const s = String(v ?? '');
+      const next = this._parts.slice();
+      next[10] = s ? (s.startsWith('#') ? s : '#' + s) : '';
+      this._applyRaw(_composeUrlString(next));
+    }
+    toString() { return this._parts[0]; }
+    toJSON() { return this._parts[0]; }
+    static canParse(url, base) {
+      return g.__keelWeb.canParseUrl(
+        String(url),
+        base === undefined ? null : String(base),
+      );
+    }
+    static parse(url, base) {
+      try {
+        return new URL(url, base);
+      } catch (_err) {
+        return null;
+      }
+    }
+    static createObjectURL(obj) {
+      if (!(obj instanceof Blob)) {
+        throw new TypeError('URL.createObjectURL expects a Blob or File');
+      }
+      if (!_blobUrls) _blobUrls = new Map();
+      const origin = g.location ? g.location.origin : 'http://localhost';
+      const url = 'blob:' + origin + '/' + cryptoObj.randomUUID();
+      _blobUrls.set(url, obj);
+      return url;
+    }
+    static revokeObjectURL(url) {
+      if (_blobUrls) _blobUrls.delete(String(url));
+    }
+  }
+
+  // ---- Storage (localStorage / sessionStorage) ----
+  const _STORAGE_PROPS = new Set(['length', 'key', 'getItem', 'setItem', 'removeItem', 'clear']);
+
+  class Storage {
+    constructor(getMap) {
+      this._getMap = getMap;
+    }
+    get length() {
+      return this._getMap().size;
+    }
+    key(index) {
+      const idx = Number(index);
+      if (!Number.isFinite(idx) || idx < 0) return null;
+      let i = 0;
+      for (const k of this._getMap().keys()) {
+        if (i === Math.trunc(idx)) return k;
+        i++;
+      }
+      return null;
+    }
+    getItem(key) {
+      const m = this._getMap();
+      const k = String(key);
+      return m.has(k) ? m.get(k) : null;
+    }
+    setItem(key, value) {
+      this._getMap().set(String(key), String(value));
+    }
+    removeItem(key) {
+      this._getMap().delete(String(key));
+    }
+    clear() {
+      this._getMap().clear();
+    }
+  }
+
+  function _createStorageProxy(getMap) {
+    const inst = new Storage(getMap);
+    return new Proxy(inst, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'symbol') return Reflect.get(target, prop, receiver);
+        if (_STORAGE_PROPS.has(prop) || prop in Storage.prototype) {
+          const val = target[prop];
+          return typeof val === 'function' ? val.bind(target) : val;
+        }
+        const m = getMap();
+        return m.has(prop) ? m.get(prop) : undefined;
+      },
+      set(target, prop, value) {
+        if (typeof prop === 'symbol') return true;
+        if (_STORAGE_PROPS.has(prop)) return false;
+        getMap().set(String(prop), String(value));
+        return true;
+      },
+      deleteProperty(target, prop) {
+        if (typeof prop === 'symbol') return true;
+        getMap().delete(String(prop));
+        return true;
+      },
+      has(target, prop) {
+        if (typeof prop === 'symbol') return false;
+        return _STORAGE_PROPS.has(prop) || prop in Storage.prototype || getMap().has(String(prop));
+      },
+      ownKeys() {
+        return Array.from(getMap().keys());
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        if (typeof prop === 'symbol') return undefined;
+        const m = getMap();
+        if (!m.has(String(prop))) return undefined;
+        return { configurable: true, enumerable: true, writable: true, value: m.get(String(prop)) };
+      },
+    });
+  }
+
+  const localStorageProxy = _createStorageProxy(() => {
+    if (!_localStorageMap) _localStorageMap = new Map();
+    return _localStorageMap;
+  });
+  const sessionStorageProxy = _createStorageProxy(() => {
+    if (!_sessionStorageMap) _sessionStorageMap = new Map();
+    return _sessionStorageMap;
+  });
+
+  // ---- Reactive window.location & window.history ----
+  const DEFAULT_LOCATION_PARTS = [
+    'http://localhost/', 'http://localhost', 'http:', '', '', 'localhost', 'localhost', '', '/', '', '',
+  ];
+
+  function _getLocParts() {
+    if (!_locationParts) _locationParts = DEFAULT_LOCATION_PARTS.slice();
+    return _locationParts;
+  }
+
+  function _ensureHistory() {
+    if (!_historyEntries) {
+      _historyEntries = [{ url: _getLocParts()[0], state: null }];
+      _historyIndex = 0;
+    }
+  }
+
+  function _navigateLocation(nextUrlStr, replaceMode) {
+    const oldParts = _getLocParts();
+    const oldHref = oldParts[0];
+    const parsed = g.__keelWeb.parseUrl(String(nextUrlStr), oldHref);
+    if (!parsed) {
+      throw new DOMException(`Failed to navigate to invalid URL '${nextUrlStr}'`, 'SyntaxError');
+    }
+    const newHref = parsed[0];
+    _locationParts = parsed;
+    _ensureHistory();
+    if (replaceMode) {
+      _historyEntries[_historyIndex] = { url: newHref, state: _historyEntries[_historyIndex].state };
+    } else if (newHref !== oldHref) {
+      _historyEntries = _historyEntries.slice(0, _historyIndex + 1);
+      _historyEntries.push({ url: newHref, state: null });
+      _historyIndex = _historyEntries.length - 1;
+    }
+    if (oldHref !== newHref && oldParts[10] !== parsed[10]) {
+      const sameDoc = oldParts[1] === parsed[1] && oldParts[8] === parsed[8] && oldParts[9] === parsed[9];
+      if (sameDoc) {
+        g.dispatchEvent(new HashChangeEvent('hashchange', {
+          bubbles: false,
+          cancelable: false,
+          oldURL: oldHref,
+          newURL: newHref,
+        }));
+      }
+    }
+  }
+
+  const locationObj = {
+    get href() { return _getLocParts()[0]; },
+    set href(v) { _navigateLocation(String(v), false); },
+    get origin() { return _getLocParts()[1]; },
+    get protocol() { return _getLocParts()[2]; },
+    set protocol(v) {
+      let p = String(v).trim();
+      const idx = p.indexOf(':');
+      if (idx >= 0) p = p.slice(0, idx);
+      if (!p) return;
+      const next = _getLocParts().slice();
+      next[2] = p + ':';
+      _navigateLocation(_composeUrlString(next), false);
+    },
+    get host() { return _getLocParts()[5]; },
+    set host(v) {
+      const s = String(v ?? '');
+      const colon = s.lastIndexOf(':');
+      const next = _getLocParts().slice();
+      if (colon > 0 && !s.endsWith(']')) {
+        next[6] = s.slice(0, colon);
+        next[7] = s.slice(colon + 1);
+      } else {
+        next[6] = s;
+        next[7] = '';
+      }
+      _navigateLocation(_composeUrlString(next), false);
+    },
+    get hostname() { return _getLocParts()[6]; },
+    set hostname(v) {
+      const next = _getLocParts().slice();
+      next[6] = String(v ?? '');
+      _navigateLocation(_composeUrlString(next), false);
+    },
+    get port() { return _getLocParts()[7]; },
+    set port(v) {
+      const next = _getLocParts().slice();
+      next[7] = String(v ?? '').replace(/[^0-9]/g, '');
+      _navigateLocation(_composeUrlString(next), false);
+    },
+    get pathname() { return _getLocParts()[8]; },
+    set pathname(v) {
+      const next = _getLocParts().slice();
+      let p = String(v ?? '');
+      if (p && !p.startsWith('/')) p = '/' + p;
+      next[8] = p || '/';
+      _navigateLocation(_composeUrlString(next), false);
+    },
+    get search() { return _getLocParts()[9]; },
+    set search(v) {
+      const s = String(v ?? '');
+      const next = _getLocParts().slice();
+      next[9] = s ? (s.startsWith('?') ? s : '?' + s) : '';
+      _navigateLocation(_composeUrlString(next), false);
+    },
+    get hash() { return _getLocParts()[10]; },
+    set hash(v) {
+      const s = String(v ?? '');
+      const next = _getLocParts().slice();
+      next[10] = s ? (s.startsWith('#') ? s : '#' + s) : '';
+      _navigateLocation(_composeUrlString(next), false);
+    },
+    assign(url) { _navigateLocation(String(url), false); },
+    replace(url) { _navigateLocation(String(url), true); },
+    reload() {},
+    toString() { return _getLocParts()[0]; },
+  };
+
+  class History {
+    constructor() {
+      this.scrollRestoration = 'auto';
+    }
+    get length() {
+      _ensureHistory();
+      return _historyEntries.length;
+    }
+    get state() {
+      _ensureHistory();
+      return _historyEntries[_historyIndex] ? _historyEntries[_historyIndex].state : null;
+    }
+    pushState(state, _unused, url) {
+      _ensureHistory();
+      const curHref = _getLocParts()[0];
+      let nextParts = _getLocParts();
+      if (url !== undefined && url !== null && url !== '') {
+        const parsed = g.__keelWeb.parseUrl(String(url), curHref);
+        if (!parsed) {
+          throw new DOMException(`Failed to execute 'pushState' on 'History': Invalid URL '${url}'`, 'SecurityError');
+        }
+        nextParts = parsed;
+      }
+      const clonedState = state === undefined ? null : structuredClone(state);
+      _historyEntries = _historyEntries.slice(0, _historyIndex + 1);
+      _historyEntries.push({ url: nextParts[0], state: clonedState });
+      _historyIndex = _historyEntries.length - 1;
+      _locationParts = nextParts;
+    }
+    replaceState(state, _unused, url) {
+      _ensureHistory();
+      const curHref = _getLocParts()[0];
+      let nextParts = _getLocParts();
+      if (url !== undefined && url !== null && url !== '') {
+        const parsed = g.__keelWeb.parseUrl(String(url), curHref);
+        if (!parsed) {
+          throw new DOMException(`Failed to execute 'replaceState' on 'History': Invalid URL '${url}'`, 'SecurityError');
+        }
+        nextParts = parsed;
+      }
+      const clonedState = state === undefined ? null : structuredClone(state);
+      _historyEntries[_historyIndex] = { url: nextParts[0], state: clonedState };
+      _locationParts = nextParts;
+    }
+    go(delta = 0) {
+      _ensureHistory();
+      const step = Math.trunc(Number(delta) || 0);
+      if (step === 0) return;
+      const targetIdx = _historyIndex + step;
+      if (targetIdx < 0 || targetIdx >= _historyEntries.length) return;
+      const oldParts = _getLocParts();
+      const oldHref = oldParts[0];
+      _historyIndex = targetIdx;
+      const entry = _historyEntries[_historyIndex];
+      const parsed = g.__keelWeb.parseUrl(entry.url, null);
+      if (parsed) _locationParts = parsed;
+      g.dispatchEvent(new PopStateEvent('popstate', {
+        bubbles: false,
+        cancelable: false,
+        state: entry.state,
+      }));
+      if (parsed && oldHref !== parsed[0] && oldParts[10] !== parsed[10]) {
+        const sameDoc = oldParts[1] === parsed[1] && oldParts[8] === parsed[8] && oldParts[9] === parsed[9];
+        if (sameDoc) {
+          g.dispatchEvent(new HashChangeEvent('hashchange', {
+            bubbles: false,
+            cancelable: false,
+            oldURL: oldHref,
+            newURL: parsed[0],
+          }));
+        }
+      }
+    }
+    back() { this.go(-1); }
+    forward() { this.go(1); }
+  }
+  const historyObj = new History();
+
+  // ---- Headers, FormData, Request, Response, fetch ----
+  class Headers {
+    constructor(init) {
+      this._map = new Map();
+      if (!init) return;
+      if (init instanceof Headers) {
+        for (const [k, vals] of init._map.entries()) {
+          this._map.set(k, vals.slice());
+        }
+      } else if (Array.isArray(init) || (typeof init === 'object' && typeof init[Symbol.iterator] === 'function')) {
+        for (const pair of init) {
+          if (!pair || pair.length !== 2) {
+            throw new TypeError('Headers sequence item must be a [name, value] pair');
+          }
+          this.append(pair[0], pair[1]);
+        }
+      } else if (typeof init === 'object') {
+        const keys = Object.keys(init);
+        for (let i = 0; i < keys.length; i++) {
+          this.append(keys[i], init[keys[i]]);
+        }
+      }
+    }
+    _norm(name) {
+      const k = String(name).toLowerCase();
+      if (!k) throw new TypeError('Invalid header name');
+      return k;
+    }
+    append(name, value) {
+      const k = this._norm(name);
+      const v = String(value).trim();
+      const list = this._map.get(k);
+      if (list) list.push(v);
+      else this._map.set(k, [v]);
+    }
+    delete(name) {
+      this._map.delete(this._norm(name));
+    }
+    get(name) {
+      const list = this._map.get(this._norm(name));
+      return list && list.length > 0 ? list.join(', ') : null;
+    }
+    getSetCookie() {
+      const list = this._map.get('set-cookie');
+      return list ? list.slice() : [];
+    }
+    has(name) {
+      return this._map.has(this._norm(name));
+    }
+    set(name, value) {
+      this._map.set(this._norm(name), [String(value).trim()]);
+    }
+    _pairs() {
+      const out = [];
+      const keys = Array.from(this._map.keys()).sort();
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const vals = this._map.get(k);
+        if (k === 'set-cookie') {
+          for (let j = 0; j < vals.length; j++) out.push([k, vals[j]]);
+        } else {
+          out.push([k, vals.join(', ')]);
+        }
+      }
+      return out;
+    }
+    entries() { return this._pairs()[Symbol.iterator](); }
+    keys() { return this._pairs().map((p) => p[0])[Symbol.iterator](); }
+    values() { return this._pairs().map((p) => p[1])[Symbol.iterator](); }
+    forEach(cb, thisArg) {
+      const pairs = this._pairs();
+      for (let i = 0; i < pairs.length; i++) {
+        cb.call(thisArg, pairs[i][1], pairs[i][0], this);
+      }
+    }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+
+  class FormData {
+    constructor() {
+      this._entries = [];
+    }
+    append(name, value, filename) {
+      const k = String(name);
+      if (value instanceof Blob) {
+        const file = value instanceof File && filename === undefined
+          ? value
+          : new File([value._bytes], filename !== undefined ? String(filename) : 'blob', { type: value.type });
+        this._entries.push([k, file]);
+      } else {
+        this._entries.push([k, String(value)]);
+      }
+    }
+    delete(name) {
+      const k = String(name);
+      this._entries = this._entries.filter((e) => e[0] !== k);
+    }
+    get(name) {
+      const k = String(name);
+      for (let i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === k) return this._entries[i][1];
+      }
+      return null;
+    }
+    getAll(name) {
+      const k = String(name);
+      const out = [];
+      for (let i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === k) out.push(this._entries[i][1]);
+      }
+      return out;
+    }
+    has(name) {
+      const k = String(name);
+      for (let i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === k) return true;
+      }
+      return false;
+    }
+    set(name, value, filename) {
+      const k = String(name);
+      const v = value instanceof Blob
+        ? (value instanceof File && filename === undefined
+          ? value
+          : new File([value._bytes], filename !== undefined ? String(filename) : 'blob', { type: value.type }))
+        : String(value);
+      let replaced = false;
+      for (let i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === k) {
+          if (!replaced) {
+            this._entries[i][1] = v;
+            replaced = true;
+          } else {
+            this._entries.splice(i, 1);
+            i--;
+          }
+        }
+      }
+      if (!replaced) this._entries.push([k, v]);
+    }
+    entries() { return this._entries.map((e) => [e[0], e[1]])[Symbol.iterator](); }
+    keys() { return this._entries.map((e) => e[0])[Symbol.iterator](); }
+    values() { return this._entries.map((e) => e[1])[Symbol.iterator](); }
+    forEach(cb, thisArg) {
+      for (let i = 0; i < this._entries.length; i++) {
+        cb.call(thisArg, this._entries[i][1], this._entries[i][0], this);
+      }
+    }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+
+  function _normalizeBodyBytes(body, headers) {
+    if (body === undefined || body === null) return null;
+    if (body instanceof Uint8Array) return body.slice();
+    if (ArrayBuffer.isView(body)) {
+      return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+    }
+    if (body instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && body instanceof SharedArrayBuffer)) {
+      return new Uint8Array(body).slice();
+    }
+    if (body instanceof Blob) {
+      if (headers && body.type && !headers.has('content-type')) {
+        headers.set('content-type', body.type);
+      }
+      return body._bytes.slice();
+    }
+    if (body instanceof URLSearchParams) {
+      if (headers && !headers.has('content-type')) {
+        headers.set('content-type', 'application/x-www-form-urlencoded;charset=UTF-8');
+      }
+      return _utf8Encode(body.toString());
+    }
+    if (body instanceof FormData) {
+      const boundary = '----KeelFormBoundary' + cryptoObj.randomUUID().replace(/-/g, '');
+      const parts = [];
+      for (const [k, v] of body.entries()) {
+        if (v instanceof Blob) {
+          const fname = v instanceof File ? v.name : 'blob';
+          parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"; filename="${fname}"\r\nContent-Type: ${v.type || 'application/octet-stream'}\r\n\r\n`);
+          parts.push(v._bytes);
+          parts.push('\r\n');
+        } else {
+          parts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`);
+        }
+      }
+      parts.push(`--${boundary}--\r\n`);
+      if (headers && !headers.has('content-type')) {
+        headers.set('content-type', `multipart/form-data; boundary=${boundary}`);
+      }
+      return _concatBlobParts(parts);
+    }
+    if (headers && !headers.has('content-type')) {
+      headers.set('content-type', 'text/plain;charset=UTF-8');
+    }
+    return _utf8Encode(String(body));
+  }
+
+  class Request {
+    constructor(input, init = {}) {
+      if (input instanceof Request) {
+        this.url = input.url;
+        this.method = (init.method ? String(init.method) : input.method).toUpperCase();
+        this.headers = new Headers(init.headers !== undefined ? init.headers : input.headers);
+        this.signal = init.signal !== undefined ? init.signal : input.signal;
+        this.mode = init.mode || input.mode;
+        this.credentials = init.credentials || input.credentials;
+        this.cache = init.cache || input.cache;
+        this.redirect = init.redirect || input.redirect;
+        this.referrer = init.referrer || input.referrer;
+        this._bodyBytes = init.body !== undefined
+          ? _normalizeBodyBytes(init.body, this.headers)
+          : (input._bodyBytes ? input._bodyBytes.slice() : null);
+      } else {
+        const rawUrl = String(input);
+        const resolved = g.__keelWeb.parseUrl(rawUrl, locationObj.href);
+        if (!resolved) {
+          throw new TypeError(`Failed to construct 'Request': Invalid URL '${rawUrl}'`);
+        }
+        this.url = resolved[0];
+        this.method = (init.method ? String(init.method) : 'GET').toUpperCase();
+        this.headers = new Headers(init.headers);
+        this.signal = init.signal || null;
+        this.mode = init.mode || 'cors';
+        this.credentials = init.credentials || 'same-origin';
+        this.cache = init.cache || 'default';
+        this.redirect = init.redirect || 'follow';
+        this.referrer = init.referrer || 'about:client';
+        this._bodyBytes = _normalizeBodyBytes(init.body, this.headers);
+      }
+      this.bodyUsed = false;
+    }
+    get body() {
+      return this._bodyBytes;
+    }
+    _consumeBody() {
+      if (this.bodyUsed) {
+        return Promise.reject(new TypeError('Body has already been consumed'));
+      }
+      this.bodyUsed = true;
+      return Promise.resolve(this._bodyBytes ? this._bodyBytes.slice() : new Uint8Array(0));
+    }
+    arrayBuffer() { return this._consumeBody().then((u8) => u8.buffer); }
+    bytes() { return this._consumeBody(); }
+    text() { return this._consumeBody().then((u8) => new TextDecoder().decode(u8)); }
+    json() { return this.text().then((s) => JSON.parse(s)); }
+    blob() {
+      const ct = this.headers.get('content-type') || '';
+      return this._consumeBody().then((u8) => new Blob([u8], { type: ct }));
+    }
+    clone() {
+      if (this.bodyUsed) throw new TypeError('Cannot clone a Request whose body has already been used');
+      return new Request(this);
+    }
+  }
+
+  class Response {
+    constructor(body = null, init = {}) {
+      this.status = init.status !== undefined ? Number(init.status) : 200;
+      this.statusText = init.statusText !== undefined ? String(init.statusText) : (this.status === 200 ? 'OK' : '');
+      this.headers = new Headers(init.headers);
+      this.url = init.url !== undefined ? String(init.url) : '';
+      this.redirected = Boolean(init.redirected);
+      this.type = init.type || 'default';
+      this._bodyBytes = _normalizeBodyBytes(body, this.headers);
+      this.bodyUsed = false;
+    }
+    get ok() {
+      return this.status >= 200 && this.status < 300;
+    }
+    get body() {
+      return this._bodyBytes;
+    }
+    _consumeBody() {
+      if (this.bodyUsed) {
+        return Promise.reject(new TypeError('Body has already been consumed'));
+      }
+      this.bodyUsed = true;
+      return Promise.resolve(this._bodyBytes ? this._bodyBytes.slice() : new Uint8Array(0));
+    }
+    arrayBuffer() { return this._consumeBody().then((u8) => u8.buffer); }
+    bytes() { return this._consumeBody(); }
+    text() { return this._consumeBody().then((u8) => new TextDecoder().decode(u8)); }
+    json() { return this.text().then((s) => JSON.parse(s)); }
+    blob() {
+      const ct = this.headers.get('content-type') || '';
+      return this._consumeBody().then((u8) => new Blob([u8], { type: ct }));
+    }
+    clone() {
+      if (this.bodyUsed) throw new TypeError('Cannot clone a Response whose body has already been used');
+      return new Response(this._bodyBytes ? this._bodyBytes.slice() : null, {
+        status: this.status,
+        statusText: this.statusText,
+        headers: this.headers,
+        url: this.url,
+        redirected: this.redirected,
+        type: this.type,
+      });
+    }
+    static json(data, init = {}) {
+      const headers = new Headers(init.headers);
+      if (!headers.has('content-type')) headers.set('content-type', 'application/json');
+      return new Response(JSON.stringify(data), { ...init, headers });
+    }
+    static error() {
+      return new Response(null, { status: 0, statusText: '', type: 'error' });
+    }
+    static redirect(url, status = 302) {
+      const resolved = g.__keelWeb.parseUrl(String(url), locationObj.href);
+      if (!resolved) throw new TypeError(`Invalid redirect URL '${url}'`);
+      return new Response(null, { status, headers: { location: resolved[0] } });
+    }
+  }
+
+  function _parseDataUri(uri) {
+    const rest = uri.slice(5);
+    const comma = rest.indexOf(',');
+    if (comma < 0) throw new TypeError(`Invalid data: URI '${uri}'`);
+    const meta = rest.slice(0, comma);
+    const payload = rest.slice(comma + 1);
+    const parts = meta ? meta.split(';') : [];
+    const isBase64 = parts.length > 0 && parts[parts.length - 1].trim().toLowerCase() === 'base64';
+    if (isBase64) parts.pop();
+    const mime = parts.length > 0 && parts[0].trim() ? parts.join(';') : 'text/plain;charset=US-ASCII';
+    const bytes = isBase64 ? _atobBytes(payload) : _utf8Encode(decodeURIComponent(payload));
+    return { mime, bytes };
+  }
+
+  function fetch(input, init) {
+    let req;
+    try {
+      req = input instanceof Request && init === undefined ? input : new Request(input, init);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+
+    const signal = req.signal;
+    if (signal && signal.aborted) {
+      return Promise.reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+    }
+
+    if (req.url.startsWith('data:')) {
+      try {
+        const { mime, bytes } = _parseDataUri(req.url);
+        return Promise.resolve(new Response(bytes, {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': mime },
+          url: req.url,
+        }));
+      } catch (err) {
+        return Promise.reject(new TypeError(err.message));
+      }
+    }
+
+    if (req.url.startsWith('blob:')) {
+      const blob = _blobUrls ? _blobUrls.get(req.url) : null;
+      if (!blob) {
+        return Promise.reject(new TypeError(`Failed to fetch blob URL '${req.url}'`));
+      }
+      return Promise.resolve(new Response(blob._bytes.slice(), {
+        status: 200,
+        statusText: 'OK',
+        headers: blob.type ? { 'content-type': blob.type } : {},
+        url: req.url,
+      }));
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let onAbort = null;
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      try {
+        const headerPairs = Array.from(req.headers.entries());
+        const jobId = g.__keelWeb.fetch(req.url, req.method, headerPairs, req._bodyBytes);
+        _wrapEscapePromise(jobId).then(
+          (res) => {
+            if (settled) return;
+            settled = true;
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            const bodyCopy = res.body ? new Uint8Array(res.body).slice() : new Uint8Array(0);
+            resolve(new Response(bodyCopy, {
+              status: res.status,
+              statusText: res.statusText,
+              headers: res.headers,
+              url: res.url,
+              redirected: res.redirected,
+            }));
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            reject(new TypeError(err && err.message ? err.message : String(err)));
+          },
+        );
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          reject(new TypeError(err && err.message ? err.message : String(err)));
+        }
+      }
+    });
+  }
+
   g.__keelColorScheme = _colorScheme;
-  g.location = { href: 'keel://localhost/', protocol: 'keel:', host: 'localhost', hostname: 'localhost', pathname: '/', search: '', hash: '' };
+  g.location = locationObj;
+  g.history = historyObj;
+  g.localStorage = localStorageProxy;
+  g.sessionStorage = sessionStorageProxy;
+  g.crypto = cryptoObj;
+  g.atob = atob;
+  g.btoa = btoa;
+  g.structuredClone = structuredClone;
+  g.fetch = fetch;
   g.innerWidth = 1024;
   g.innerHeight = 768;
   g.outerWidth = 1024;
@@ -3184,9 +5842,14 @@
   g.getSelection = () => SELECTION_STUB;
   g.CSS = {
     escape: (s) => String(s).replace(/([^\w-])/g, '\\$1'),
-    supports: () => true,
+    supports: (...args) => {
+      if (args.length === 0) return false;
+      if (args.length === 1) return g.__keelWeb.cssSupports(String(args[0]));
+      return g.__keelWeb.cssSupports(String(args[0]), String(args[1]));
+    },
   };
 
+  g.Blob = Blob;
   g.File = File;
   g.FileList = FileList;
   g.DataTransfer = DataTransfer;
@@ -3198,11 +5861,17 @@
   g.WindowProxy = WindowProxy;
   g.DOMRect = DOMRect;
   g.DOMRectReadOnly = DOMRectReadOnly;
+  g.DOMMatrix = DOMMatrix;
+  g.DOMMatrixReadOnly = DOMMatrixReadOnly;
   g.EventTarget = EventTarget;
   g.Event = Event;
   g.UIEvent = UIEvent;
   g.MouseEvent = MouseEvent;
   g.PointerEvent = PointerEvent;
+  g.WheelEvent = WheelEvent;
+  g.HashChangeEvent = HashChangeEvent;
+  g.PopStateEvent = PopStateEvent;
+  g.SubmitEvent = SubmitEvent;
   g.KeyboardEvent = KeyboardEvent;
   g.FocusEvent = FocusEvent;
   g.InputEvent = InputEvent;
@@ -3212,6 +5881,18 @@
   g.AbortSignal = AbortSignal;
   g.NodeFilter = NodeFilter;
   g.TreeWalker = TreeWalker;
+  g.Range = Range;
+  g.DOMParser = DOMParser;
+  g.TextEncoder = TextEncoder;
+  g.TextDecoder = TextDecoder;
+  g.URL = URL;
+  g.URLSearchParams = URLSearchParams;
+  g.Storage = Storage;
+  g.History = History;
+  g.Headers = Headers;
+  g.FormData = FormData;
+  g.Request = Request;
+  g.Response = Response;
   g.Node = Node;
   g.Text = Text;
   g.Comment = Comment;
@@ -3229,10 +5910,12 @@
   g.HTMLFormElement = HTMLFormElement;
   g.HTMLAnchorElement = HTMLAnchorElement;
   g.HTMLImageElement = HTMLImageElement;
+  g.Image = Image;
   g.HTMLCanvasElement = HTMLCanvasElement;
   g.HTMLStyleElement = HTMLStyleElement;
   g.HTMLIFrameElement = HTMLIFrameElement;
   g.HTMLDialogElement = HTMLDialogElement;
+  g.HTMLTemplateElement = HTMLTemplateElement;
   g.SVGElement = SVGElement;
   g.SVGSVGElement = SVGSVGElement;
   g.ShadowRoot = ShadowRoot;
@@ -3242,6 +5925,7 @@
   g.HTMLCollection = HTMLCollection;
   g.DOMException = DOMException;
   g.MessageChannel = MessageChannel;
+  g.MessagePort = MessagePort;
   g.ResizeObserver = ResizeObserver;
   g.MutationObserver = MutationObserver;
   g.IntersectionObserver = IntersectionObserver;
@@ -3270,6 +5954,12 @@
     _mediaQueries = new Set();
     _mediaQueryPins = new Set();
     _windowProxies = new Map();
+    _blobUrls = new Map();
+    _localStorageMap = new Map();
+    _sessionStorageMap = new Map();
+    _locationParts = DEFAULT_LOCATION_PARTS.slice();
+    _historyEntries = [{ url: _locationParts[0], state: null }];
+    _historyIndex = 0;
     _wrapperRegistry = new FinalizationRegistry((held) => {
       if (_wrappers && _wrappers.get(held.id) === held.ref) {
         _wrappers.delete(held.id);
@@ -3321,6 +6011,115 @@
     return false;
   }
 
+  function _setNativeCheckedAttr(el, checked) {
+    if (!el || el._id < 0) return;
+    if (checked) g.__keel.setAttribute(el._id, 'checked', '');
+    else g.__keel.removeAttribute(el._id, 'checked');
+  }
+
+  function _findRadioGroup(radio) {
+    const name = radio.getAttribute('name');
+    if (!name) return [radio];
+    const form = _findAssociatedForm(radio);
+    const root = form || (doc ? doc.documentElement : null);
+    if (!root) return [radio];
+    const all = root.querySelectorAll('input[type="radio"]');
+    const group = [];
+    for (let i = 0; i < all.length; i++) {
+      const r = all[i];
+      if (r.getAttribute('name') === name && _findAssociatedForm(r) === form) {
+        group.push(r);
+      }
+    }
+    return group;
+  }
+
+  function _findSubmitControl(target) {
+    let cur = target;
+    while (cur && cur.nodeType === 1) {
+      if (cur.localName === 'button') {
+        const rawType = cur.getAttribute('type');
+        const t = (rawType === null || rawType === '') ? 'submit' : rawType.toLowerCase();
+        if (t === 'submit' || t === 'reset') return { el: cur, kind: t };
+        return null;
+      }
+      if (cur.localName === 'input') {
+        const t = cur.type;
+        if (t === 'submit' || t === 'image') return { el: cur, kind: 'submit' };
+        if (t === 'reset') return { el: cur, kind: 'reset' };
+        return null;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function _dispatchClickWithActivation(target, clickEv) {
+    if (!target || target.nodeType !== 1) {
+      if (target && typeof target.dispatchEvent === 'function') target.dispatchEvent(clickEv);
+      return;
+    }
+    if (target.disabled) return;
+
+    // Pre-click activation behavior for checkbox & radio (HTML spec + React _valueTracker compatible).
+    // Mutating the native checked attribute BEFORE dispatching `click` lets React's Click/ChangeEventPlugin
+    // observe the new `target.checked` value against its `_valueTracker` and fire `onChange`!
+    const isCheckbox = target.localName === 'input' && target.type === 'checkbox';
+    const isRadio = target.localName === 'input' && target.type === 'radio';
+
+    let prevChecked = false;
+    let prevCheckedRadios = null;
+    if (isCheckbox) {
+      prevChecked = target.hasAttribute('checked');
+      _setNativeCheckedAttr(target, !prevChecked);
+    } else if (isRadio) {
+      prevChecked = target.hasAttribute('checked');
+      if (!prevChecked) {
+        const group = _findRadioGroup(target);
+        prevCheckedRadios = [];
+        for (let i = 0; i < group.length; i++) {
+          if (group[i] !== target && group[i].hasAttribute('checked')) {
+            prevCheckedRadios.push(group[i]);
+            _setNativeCheckedAttr(group[i], false);
+          }
+        }
+        _setNativeCheckedAttr(target, true);
+      }
+    }
+
+    target.dispatchEvent(clickEv);
+
+    if (clickEv.defaultPrevented) {
+      if (isCheckbox) {
+        _setNativeCheckedAttr(target, prevChecked);
+      } else if (isRadio && !prevChecked) {
+        _setNativeCheckedAttr(target, false);
+        if (prevCheckedRadios) {
+          for (let i = 0; i < prevCheckedRadios.length; i++) {
+            _setNativeCheckedAttr(prevCheckedRadios[i], true);
+          }
+        }
+      }
+      return;
+    }
+
+    if (isCheckbox) {
+      target.dispatchEvent(new Event('input', { bubbles: true, cancelable: false, composed: true, isTrusted: true }));
+      target.dispatchEvent(new Event('change', { bubbles: true, cancelable: false, isTrusted: true }));
+      return;
+    }
+
+    if (isRadio) {
+      if (!prevChecked) {
+        target.dispatchEvent(new Event('input', { bubbles: true, cancelable: false, composed: true, isTrusted: true }));
+        target.dispatchEvent(new Event('change', { bubbles: true, cancelable: false, isTrusted: true }));
+      }
+      return;
+    }
+
+    _runClickDefaultAction(target, clickEv);
+  }
+
   function _runClickDefaultAction(target, clickEv) {
     if (!clickEv || clickEv.defaultPrevented || !target || target.nodeType !== 1 || target.disabled) return;
     if (target.localName === 'input' && target.type === 'file') {
@@ -3336,6 +6135,30 @@
         }
         target.dispatchEvent(new Event('input', { bubbles: true, cancelable: false, composed: true, isTrusted: true }));
         target.dispatchEvent(new Event('change', { bubbles: true, cancelable: false, isTrusted: true }));
+      }
+      return;
+    }
+
+    // Implicit <form> submission / reset for <button> & <input type="submit"|"image"|"reset">
+    const ctrl = _findSubmitControl(target);
+    if (ctrl && !ctrl.el.disabled) {
+      const form = _findAssociatedForm(ctrl.el);
+      if (form) {
+        if (ctrl.kind === 'submit') {
+          form.requestSubmit(ctrl.el);
+        } else if (ctrl.kind === 'reset') {
+          form.reset();
+        }
+      }
+      return;
+    }
+
+    // <label> activation forwarding to its labeled control
+    const label = target.closest('label');
+    if (label && label !== target.closest('input, button, select, textarea')) {
+      const labeled = label.control;
+      if (labeled && labeled !== target && !labeled.disabled && typeof labeled.click === 'function') {
+        labeled.click();
       }
     }
   }
@@ -3484,6 +6307,10 @@
       detail: type === 'click' || isDown || type === 'mouseup' ? 1 : 0,
       isTrusted: true,
     });
+    if (type === 'click') {
+      _dispatchClickWithActivation(target, ev);
+      return !ev.defaultPrevented;
+    }
     target.dispatchEvent(ev);
     if (type === 'mousedown' && !ev.defaultPrevented) {
       const focusable = findFocusableAncestor(target);
@@ -3492,8 +6319,6 @@
       } else if (doc.activeElement && doc.activeElement !== doc.body) {
         doc.activeElement.blur();
       }
-    } else if (type === 'click') {
-      _runClickDefaultAction(target, ev);
     }
     return !ev.defaultPrevented;
   };
@@ -3579,8 +6404,7 @@
         detail: 1,
         isTrusted: true,
       });
-      target.dispatchEvent(clickEv);
-      _runClickDefaultAction(target, clickEv);
+      _dispatchClickWithActivation(target, clickEv);
     }
   };
 
@@ -3629,6 +6453,26 @@
         }
       } else if ((key === 'Enter' || key === ' ') && target.nodeType === 1 && (target.localName === 'button' || target.role === 'button')) {
         target.click();
+      } else if (key === ' ' && target.nodeType === 1 && target.localName === 'input' && (target.type === 'checkbox' || target.type === 'radio')) {
+        target.click();
+      } else if (key === 'Enter' && target.nodeType === 1 && target.localName === 'input' && !ctrl && !meta && !alt) {
+        const form = _findAssociatedForm(target);
+        if (form) {
+          const candidates = form.querySelectorAll('button, input');
+          let defaultSubmitter = null;
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (c.disabled) continue;
+            if (c.localName === 'button') {
+              const rawType = c.getAttribute('type');
+              const t = (rawType === null || rawType === '') ? 'submit' : rawType.toLowerCase();
+              if (t === 'submit') { defaultSubmitter = c; break; }
+            } else if (c.localName === 'input' && (c.type === 'submit' || c.type === 'image')) {
+              defaultSubmitter = c; break;
+            }
+          }
+          form.requestSubmit(defaultSubmitter);
+        }
       } else if (_isTextEditable(target) && !target.disabled && !target.readOnly && !ctrl && !meta && !alt) {
         const val = target.value;
         const s = target.selectionStart;
