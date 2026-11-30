@@ -828,11 +828,14 @@ mod tests {
                 }
                 return acc;
               }
-              for (let r = 0; r < 80; r++) {
-                warmAotFastApi(ctx.instanceId, sidIdle, sidHot, 400);
-              }
-              host.patchStyleId(ctx.instanceId, 0, sidIdle);
-              host.patchText(ctx.instanceId, 1, 'count=0');
+              globalThis.__warmAotRound = () => {
+                for (let r = 0; r < 20; r++) {
+                  warmAotFastApi(ctx.instanceId, sidIdle, sidHot, 400);
+                }
+                host.patchStyleId(ctx.instanceId, 0, sidIdle);
+                host.patchText(ctx.instanceId, 1, 'count=0');
+              };
+              globalThis.__warmAotRound();
             });
 
             // Also verify UTF-16 slow fallback (Korean text).
@@ -843,6 +846,17 @@ mod tests {
             "aot-dual-path.js",
         )
         .expect("eval aot script");
+
+        // Under parallel `cargo test` CPU contention, V8's concurrent TurboFan compiler thread
+        // may still be compiling on the first batch; pump until tier-up lands (bounded).
+        for _ in 0..40 {
+            if aot_fast_api_call_count() > before_fast {
+                break;
+            }
+            std::thread::yield_now();
+            rt.eval(dom, "globalThis.__warmAotRound();", "aot-warm.js")
+                .expect("warm aot fast api");
+        }
 
         // Verify V8 Fast API actually executed on AOT hot path!
         assert!(
