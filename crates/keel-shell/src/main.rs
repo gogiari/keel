@@ -347,12 +347,30 @@ impl KeelEngine {
         let css_parse_ms = t_css.elapsed().as_secs_f64() * 1000.0;
 
         let t_v8 = Instant::now();
-        let mut js = if let Some(snap_path) = snapshot_path {
-            let bytes = std::fs::read(snap_path)
-                .map_err(|e| format!("failed to read snapshot {}: {e}", snap_path.display()))?;
-            V8Runtime::from_snapshot_owned(bytes, &mut dom, width, height, dpr)?
+        let (mut js, used_snapshot) = if let Some(snap_path) = snapshot_path {
+            match std::fs::read(snap_path) {
+                Ok(bytes) => {
+                    match V8Runtime::from_snapshot_owned(bytes, &mut dom, width, height, dpr) {
+                        Ok(rt) => (rt, true),
+                        Err(err) => {
+                            eprintln!(
+                                "[keel-shell] warning: ignoring incompatible snapshot {}: {err}; falling back to fresh boot",
+                                snap_path.display()
+                            );
+                            (V8Runtime::new(&mut dom, width, height, dpr)?, false)
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[keel-shell] warning: failed to read snapshot {}: {e}; falling back to fresh boot",
+                        snap_path.display()
+                    );
+                    (V8Runtime::new(&mut dom, width, height, dpr)?, false)
+                }
+            }
         } else {
-            V8Runtime::new(&mut dom, width, height, dpr)?
+            (V8Runtime::new(&mut dom, width, height, dpr)?, false)
         };
         if let Some(host) = native_host {
             js.set_native_host(host);
@@ -400,7 +418,6 @@ impl KeelEngine {
         }
 
         let last_gen = dom.generation;
-        let used_snapshot = snapshot_path.is_some();
         let metrics = BootMetrics {
             css_parse_ms,
             v8_boot_ms,
@@ -5995,6 +6012,36 @@ mod tests {
         // Shutdown primary cleanly
         router.shutdown_all();
         assert!(router.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_snapshot_falls_back_to_fresh_boot_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel_stale_snap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let stale_snap = dir.join("stale.snapshot");
+        std::fs::write(&stale_snap, b"OLD_LEGACY_SNAPSHOT_BYTES_0123456789").unwrap();
+
+        let (mut engine, metrics) = KeelEngine::boot_from_sources(
+            None,
+            Some("const el = document.createElement('div'); el.id = 'ok'; el.textContent = 'fallback-ok'; document.body.appendChild(el);"),
+            "test.js",
+            None,
+            800.0,
+            600.0,
+            1.0,
+            Some(&stale_snap),
+        )
+        .expect("stale snapshot must gracefully fall back to fresh boot");
+
+        assert!(!metrics.used_snapshot, "should fall back to fresh boot");
+        let text = engine
+            .eval_string("document.getElementById('ok').textContent", "check.js")
+            .unwrap();
+        assert_eq!(text, "fallback-ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

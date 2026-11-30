@@ -172,6 +172,10 @@ pub fn external_references() -> &'static [ExternalReference] {
             // Compile-Time AOT Fast Path callbacks & V8 Fast API pointers
             crate::aot_bindings::push_aot_external_references(&mut v);
 
+            // Core Web Platform & HTML Parser callbacks
+            crate::web_apis::push_web_api_external_references(&mut v);
+            crate::html_parser::push_html_parser_external_references(&mut v);
+
             // Null terminator so CreateParams::external_references can borrow zero-copy.
             v.push(ExternalReference {
                 pointer: std::ptr::null_mut(),
@@ -179,6 +183,72 @@ pub fn external_references() -> &'static [ExternalReference] {
             SyncExternalReferences(v)
         })
         .0
+}
+
+/// Magic bytes prepended to every Keel V8 startup snapshot blob.
+pub const SNAPSHOT_HEADER_MAGIC: &[u8; 8] = b"KEELSNP1";
+/// Total header length in bytes: 8-byte magic + 8-byte little-endian ABI hash.
+pub const SNAPSHOT_HEADER_LEN: usize = 16;
+
+/// Deterministic 64-bit ABI hash combining the external reference table size,
+/// `DOM_PRELUDE_JS`, `AOT_RUNTIME_JS`, crate version, and V8 version.
+/// Any mismatch prevents V8 from deserializing an incompatible snapshot (which
+/// would otherwise crash with SIGBUS/SIGSEGV).
+pub fn snapshot_abi_hash() -> u64 {
+    let mut payload = Vec::with_capacity(
+        DOM_PRELUDE_JS.len() + crate::AOT_RUNTIME_JS.len() + 128,
+    );
+    payload.extend_from_slice(SNAPSHOT_HEADER_MAGIC);
+    payload.extend_from_slice(&(external_references().len() as u64).to_le_bytes());
+    payload.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(v8::V8::get_version().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(DOM_PRELUDE_JS.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(crate::AOT_RUNTIME_JS.as_bytes());
+    let digest = crate::native_escape::sha256_bytes(&payload);
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+pub(crate) fn wrap_snapshot_blob(raw_v8_blob: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SNAPSHOT_HEADER_LEN + raw_v8_blob.len());
+    out.extend_from_slice(SNAPSHOT_HEADER_MAGIC);
+    out.extend_from_slice(&snapshot_abi_hash().to_le_bytes());
+    out.extend_from_slice(raw_v8_blob);
+    out
+}
+
+pub(crate) fn unwrap_and_validate_snapshot_slice(data: &[u8]) -> Result<&[u8], String> {
+    if data.len() <= SNAPSHOT_HEADER_LEN {
+        return Err(format!(
+            "V8 snapshot ABI mismatch: snapshot too small ({} bytes, missing KEELSNP1 header)",
+            data.len()
+        ));
+    }
+    if &data[..8] != SNAPSHOT_HEADER_MAGIC {
+        return Err(
+            "V8 snapshot ABI mismatch: missing KEELSNP1 header (legacy or corrupted snapshot)"
+                .to_string(),
+        );
+    }
+    let got = u64::from_le_bytes([
+        data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+    ]);
+    let expected = snapshot_abi_hash();
+    if got != expected {
+        return Err(format!(
+            "V8 snapshot ABI mismatch: expected ABI hash 0x{expected:016x}, got 0x{got:016x} (regenerate snapshot)"
+        ));
+    }
+    Ok(&data[SNAPSHOT_HEADER_LEN..])
+}
+
+pub(crate) fn unwrap_and_validate_snapshot_owned(data: Vec<u8>) -> Result<Vec<u8>, String> {
+    let raw = unwrap_and_validate_snapshot_slice(&data)?;
+    Ok(raw.to_vec())
 }
 
 /// Generates the base Keel DOM V8 Startup Snapshot containing all `__keel` host
@@ -201,7 +271,7 @@ pub fn create_base_snapshot() -> Result<Vec<u8>, String> {
     let blob = creator
         .create_blob(v8::FunctionCodeHandling::Keep)
         .ok_or_else(|| "Failed to create base Keel V8 startup snapshot".to_string())?;
-    Ok(blob.to_vec())
+    Ok(wrap_snapshot_blob(&blob))
 }
 
 /// Extends an existing base Keel DOM snapshot by pre-evaluating an additional script
@@ -212,10 +282,11 @@ pub fn extend_snapshot(
     filename: &str,
 ) -> Result<Vec<u8>, String> {
     init_v8_once();
+    let raw_base = unwrap_and_validate_snapshot_owned(base_snapshot)?;
     let _guard = acquire_snapshot_write_lock()?;
     let refs = Cow::Borrowed(external_references());
     let mut creator =
-        v8::Isolate::snapshot_creator_from_existing_snapshot(base_snapshot.into(), Some(refs), None);
+        v8::Isolate::snapshot_creator_from_existing_snapshot(raw_base.into(), Some(refs), None);
     {
         v8::scope!(let handle_scope, &mut creator);
         let ctx = v8::Context::new(handle_scope, Default::default());
@@ -226,7 +297,7 @@ pub fn extend_snapshot(
     let blob = creator
         .create_blob(v8::FunctionCodeHandling::Keep)
         .ok_or_else(|| "Failed to create extended V8 startup snapshot".to_string())?;
-    Ok(blob.to_vec())
+    Ok(wrap_snapshot_blob(&blob))
 }
 
 /// Creates a base DOM snapshot and optionally pre-evaluates an extra vendor script on top.
