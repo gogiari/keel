@@ -179,6 +179,7 @@ struct KeelEngine {
     last_gen: u64,
     last_restyle_ms: f64,
     last_layout_ms: f64,
+    started_at: Instant,
 }
 
 impl KeelEngine {
@@ -351,9 +352,38 @@ impl KeelEngine {
                 last_gen,
                 last_restyle_ms: style_ms,
                 last_layout_ms: layout_ms,
+                started_at: Instant::now(),
             },
             metrics,
         ))
+    }
+
+    /// Advances finite CSS `@keyframes` animations / transitions to their settled end state
+    /// for static/offscreen captures.
+    fn finish_finite_animations(&mut self) -> bool {
+        if self.style.finish_finite_animations(&mut self.dom) {
+            layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+            self.last_gen = self.dom.generation;
+            self.js.mark_layout_generation(self.dom.generation);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances active CSS `@keyframes` animations / transitions to wall-clock elapsed time.
+    fn tick_animations(&mut self) -> bool {
+        if !self.style.has_active_animations() {
+            return false;
+        }
+        self.style
+            .set_animation_time(self.started_at.elapsed().as_secs_f64());
+        self.dom.mark_all_dirty();
+        self.style.resolve(&mut self.dom);
+        layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+        self.last_gen = self.dom.generation;
+        self.js.mark_layout_generation(self.dom.generation);
+        true
     }
 
     /// Zero-JS-touch CSS hot swap via Stylo stylesheet replacement.
@@ -1834,6 +1864,7 @@ fn spawn_stdin_watcher(sink: DevtoolsSink) {
 
 fn run_headless(args: &CliArgs) -> Result<(), String> {
     let (mut engine, m) = KeelEngine::boot(args)?;
+    engine.finish_finite_animations();
 
     for action in &args.actions {
         match action {
@@ -2023,6 +2054,7 @@ fn run_offscreen_server(
         };
         let t = Instant::now();
         engine.sync_if_dirty();
+        engine.finish_finite_animations();
         if let Some(g) = gpu.as_mut() {
             let scene = g.renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
             let w = engine.width.round().max(1.0) as u32;
@@ -2112,7 +2144,16 @@ fn spawn_engine_thread(
             };
 
             loop {
-                match rx.recv_timeout(Duration::from_millis(50)) {
+                let wait = if core
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.style.has_active_animations())
+                {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(50)
+                };
+                match rx.recv_timeout(wait) {
                     Ok(EngineMsg::BootInitial) => match core.boot_initial() {
                         Ok(changed) => {
                             if changed {
@@ -2306,11 +2347,13 @@ fn spawn_engine_thread(
                     }
                     Ok(EngineMsg::Shutdown) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Some(engine) = core.engine.as_mut()
-                            && engine.sync_if_dirty()
-                        {
-                            core.drain_engine_logs();
-                            publish_scene(&mut core);
+                        if let Some(engine) = core.engine.as_mut() {
+                            let mut dirty = engine.sync_if_dirty();
+                            dirty |= engine.tick_animations();
+                            if dirty {
+                                core.drain_engine_logs();
+                                publish_scene(&mut core);
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,

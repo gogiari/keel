@@ -1,17 +1,26 @@
 pub mod fonts;
+mod inline;
 pub mod scroll;
+mod table;
 
-use fonts::{FontBootInfo, SystemFontManager, font_families_from_computed};
+use fonts::{FontBootInfo, SystemFontManager};
+use inline::{
+    CachedFontStyle, IfcBuildPlan, InlineSpanRange, KeelLineHeight, TextStyleSpec,
+    apply_ifc_span_rects, build_ifc_plan, is_inline_formatting_context, prepare_leaf_text,
+    push_style_properties_default, push_style_properties_range, text_alignment_for_node,
+    text_style_for_node,
+};
 use keel_dom::{Dom, NodeId, NodeKind, Rect, char_index_to_byte_index};
 pub use scroll::{hit_test_nearest_scroll_container, hit_test_scroll_container, update_scroll_sizes};
 use parley::{
-    FontContext, FontFamily, FontFamilyName, FontWeight, GenericFamily, Layout as ParleyLayout,
-    LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
+    Alignment, AlignmentOptions, FontContext, FontFamilyName, FontStyle, GenericFamily,
+    Layout as ParleyLayout, LayoutContext, PositionedLayoutItem,
 };
 use std::collections::HashMap;
 use std::path::Path;
 use style::color::ColorSpace;
 use style::properties::ComputedValues;
+use style::values::specified::box_::DisplayInside;
 use stylo_taffy::Atom;
 use taffy::prelude::*;
 use taffy::{
@@ -19,7 +28,7 @@ use taffy::{
     LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, RoundTree, RunMode,
     SizingMode, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
     compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_leaf_layout,
-    compute_root_layout, round_layout,
+    compute_oof_layout, compute_root_layout, round_layout,
 };
 
 pub type TextBrush = [u8; 4];
@@ -27,7 +36,7 @@ pub type TextBrush = [u8; 4];
 const MAX_MEASURE_CACHE_ENTRIES: usize = 2048;
 
 #[inline]
-fn f32_cache_bits(v: f32) -> u32 {
+pub(crate) fn f32_cache_bits(v: f32) -> u32 {
     if v == 0.0 {
         0.0f32.to_bits()
     } else {
@@ -51,33 +60,81 @@ impl CachedFontFamily {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct TextShapeKey {
-    text: String,
+struct StyleCacheKey {
     font_size_bits: u32,
     font_weight_bits: u32,
-    line_height_bits: u32,
+    font_style: CachedFontStyle,
+    line_height_key: (u8, u32),
     color: [u8; 4],
+    letter_spacing_bits: u32,
+    underline: bool,
+    strikethrough: bool,
+    deco_color: [u8; 4],
     families: Vec<CachedFontFamily>,
+}
+
+impl StyleCacheKey {
+    fn from_spec(spec: &TextStyleSpec) -> Self {
+        Self {
+            font_size_bits: f32_cache_bits(spec.font_size),
+            font_weight_bits: f32_cache_bits(spec.weight),
+            font_style: CachedFontStyle::from_parley(spec.font_style),
+            line_height_key: spec.line_height.cache_key(),
+            color: spec.color,
+            letter_spacing_bits: f32_cache_bits(spec.letter_spacing),
+            underline: spec.underline,
+            strikethrough: spec.strikethrough,
+            deco_color: spec.deco_color,
+            families: spec
+                .families
+                .iter()
+                .map(CachedFontFamily::from_parley)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TextShapeKey {
+    text: String,
+    style: StyleCacheKey,
     font_epoch: u64,
 }
 
 impl TextShapeKey {
-    fn new(
-        text: &str,
-        font_size: f32,
-        font_weight: f32,
-        line_height: f32,
-        color: [u8; 4],
-        families: &[FontFamilyName<'_>],
-        font_epoch: u64,
-    ) -> Self {
+    fn from_spec(text: &str, spec: &TextStyleSpec, font_epoch: u64) -> Self {
         Self {
             text: text.to_string(),
-            font_size_bits: f32_cache_bits(font_size),
-            font_weight_bits: f32_cache_bits(font_weight),
-            line_height_bits: f32_cache_bits(line_height),
-            color,
-            families: families.iter().map(CachedFontFamily::from_parley).collect(),
+            style: StyleCacheKey::from_spec(spec),
+            font_epoch,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IfcShapeKey {
+    text: String,
+    default_style: StyleCacheKey,
+    ranges: Vec<(usize, usize, StyleCacheKey)>,
+    inline_boxes: Vec<(u64, usize, u32, u32)>,
+    font_epoch: u64,
+}
+
+impl IfcShapeKey {
+    fn from_plan(plan: &IfcBuildPlan, font_epoch: u64) -> Self {
+        Self {
+            text: plan.text.clone(),
+            default_style: StyleCacheKey::from_spec(&plan.default_style),
+            ranges: plan
+                .style_ranges
+                .iter()
+                .map(|(r, s)| (r.start, r.end, StyleCacheKey::from_spec(s)))
+                .collect(),
+            inline_boxes: plan
+                .inline_boxes
+                .iter()
+                .map(|b| (b.id, b.index, f32_cache_bits(b.width), f32_cache_bits(b.height)))
+                .collect(),
             font_epoch,
         }
     }
@@ -92,6 +149,14 @@ struct TextMeasureKey {
 struct CachedLayoutMeta {
     shape_key: TextShapeKey,
     broken_max_width_bits: Option<u32>,
+    alignment: Alignment,
+    last_pass: u64,
+}
+
+struct CachedIfcMeta {
+    shape_key: IfcShapeKey,
+    broken_max_width_bits: Option<u32>,
+    alignment: Alignment,
     last_pass: u64,
 }
 
@@ -112,8 +177,10 @@ pub struct TextContext {
     pub layout_cx: LayoutContext<TextBrush>,
     pub layouts: HashMap<NodeId, ParleyLayout<TextBrush>>,
     pub ime_metrics: Option<ImeVisualMetrics>,
+    pub(crate) ifc_spans: HashMap<NodeId, Vec<InlineSpanRange>>,
     font_manager: SystemFontManager,
     layout_meta: HashMap<NodeId, CachedLayoutMeta>,
+    ifc_meta: HashMap<NodeId, CachedIfcMeta>,
     measure_cache: HashMap<TextMeasureKey, (f32, f32)>,
     layout_pass: u64,
     font_epoch: u64,
@@ -134,8 +201,10 @@ impl TextContext {
             layout_cx: LayoutContext::new(),
             layouts: HashMap::new(),
             ime_metrics: None,
+            ifc_spans: HashMap::new(),
             font_manager,
             layout_meta: HashMap::new(),
+            ifc_meta: HashMap::new(),
             measure_cache: HashMap::new(),
             layout_pass: 0,
             font_epoch: 0,
@@ -152,8 +221,10 @@ impl TextContext {
             layout_cx: LayoutContext::new(),
             layouts: HashMap::new(),
             ime_metrics: None,
+            ifc_spans: HashMap::new(),
             font_manager,
             layout_meta: HashMap::new(),
+            ifc_meta: HashMap::new(),
             measure_cache: HashMap::new(),
             layout_pass: 0,
             font_epoch: 0,
@@ -219,6 +290,8 @@ impl TextContext {
     pub fn clear_layouts(&mut self) {
         self.layouts.clear();
         self.layout_meta.clear();
+        self.ifc_meta.clear();
+        self.ifc_spans.clear();
         self.measure_cache.clear();
         self.ime_metrics = None;
     }
@@ -231,10 +304,23 @@ impl TextContext {
     fn end_layout_pass(&mut self) {
         let pass = self.layout_pass;
         let layouts = &mut self.layouts;
+        let ifc_meta = &self.ifc_meta;
         self.layout_meta.retain(|id, meta| {
             let keep = meta.last_pass == pass;
-            if !keep {
+            if !keep && !ifc_meta.get(id).is_some_and(|m| m.last_pass == pass) {
                 layouts.remove(id);
+            }
+            keep
+        });
+        let layout_meta = &self.layout_meta;
+        let ifc_spans = &mut self.ifc_spans;
+        self.ifc_meta.retain(|id, meta| {
+            let keep = meta.last_pass == pass;
+            if !keep {
+                ifc_spans.remove(id);
+                if !layout_meta.contains_key(id) {
+                    layouts.remove(id);
+                }
             }
             keep
         });
@@ -290,23 +376,42 @@ impl TextContext {
         max_width: Option<f32>,
         families: &[FontFamilyName<'_>],
     ) -> ParleyLayout<TextBrush> {
-        self.check_families_for_lazy_scan(families);
+        let owned_families: Vec<FontFamilyName<'static>> = families
+            .iter()
+            .map(|f| match f {
+                FontFamilyName::Named(n) => {
+                    FontFamilyName::Named(std::borrow::Cow::Owned(n.as_ref().to_string()))
+                }
+                FontFamilyName::Generic(g) => FontFamilyName::Generic(*g),
+            })
+            .collect();
+        let spec = TextStyleSpec {
+            font_size,
+            weight: font_weight,
+            font_style: FontStyle::Normal,
+            line_height: KeelLineHeight::Absolute(line_height),
+            color,
+            deco_color: color,
+            families: owned_families,
+            ..TextStyleSpec::default()
+        };
+        self.shape_text_with_spec(text, &spec, max_width)
+    }
+
+    pub(crate) fn shape_text_with_spec(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        max_width: Option<f32>,
+    ) -> ParleyLayout<TextBrush> {
+        self.check_families_for_lazy_scan(&spec.families);
 
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, 1.0, true);
-        builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(font_weight)));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(line_height)));
-        builder.push_default(StyleProperty::Brush(color));
-        if families.is_empty() {
-            builder.push_default(StyleProperty::FontFamily(FontFamily::from(
-                GenericFamily::SansSerif,
-            )));
-        } else {
-            builder.push_default(StyleProperty::FontFamily(FontFamily::from(families)));
-        }
+        push_style_properties_default(&mut builder, spec);
         let mut layout = builder.build(text);
+        layout.set_alignment(Alignment::Start, AlignmentOptions::default());
         layout.break_all_lines(max_width);
         self.shape_count = self.shape_count.wrapping_add(1);
 
@@ -317,29 +422,48 @@ impl TextContext {
         layout
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_ifc_plan(
+        &mut self,
+        plan: &IfcBuildPlan,
+        max_width: Option<f32>,
+    ) -> ParleyLayout<TextBrush> {
+        self.check_families_for_lazy_scan(&plan.default_style.families);
+        for (_, spec) in &plan.style_ranges {
+            self.check_families_for_lazy_scan(&spec.families);
+        }
+
+        let mut builder =
+            self.layout_cx
+                .ranged_builder(&mut self.font_cx, &plan.text, 1.0, true);
+        push_style_properties_default(&mut builder, &plan.default_style);
+        for (range, spec) in &plan.style_ranges {
+            push_style_properties_range(&mut builder, spec, range.clone());
+        }
+        for ibox in &plan.inline_boxes {
+            builder.push_inline_box(ibox.clone());
+        }
+        let mut layout = builder.build(&plan.text);
+        layout.set_alignment(Alignment::Start, AlignmentOptions::default());
+        layout.break_all_lines(max_width);
+        self.shape_count = self.shape_count.wrapping_add(1);
+
+        if !self.font_manager.has_system_fonts() && layout_has_missing_glyphs(&layout) {
+            self.font_manager.note_missing_glyph(&self.font_cx.collection);
+        }
+
+        layout
+    }
+
     fn measure_or_cache_layout(
         &mut self,
         id: NodeId,
         text: &str,
-        font_size: f32,
-        font_weight: f32,
-        line_height: f32,
-        color: [u8; 4],
+        spec: &TextStyleSpec,
         max_width: Option<f32>,
-        families: &[FontFamilyName<'_>],
         run_mode: RunMode,
         sizing_mode: SizingMode,
     ) -> (f32, f32) {
-        let shape_key = TextShapeKey::new(
-            text,
-            font_size,
-            font_weight,
-            line_height,
-            color,
-            families,
-            self.font_epoch,
-        );
+        let shape_key = TextShapeKey::from_spec(text, spec, self.font_epoch);
         let max_width_bits = max_width.map(f32_cache_bits);
         let store_for_render =
             run_mode == RunMode::PerformLayout || sizing_mode == SizingMode::ContentSize;
@@ -374,9 +498,11 @@ impl TextContext {
                 // Reuse already-shaped `ParleyLayout` and only re-run fast line breaking
                 // (avoids re-running HarfRust shaping during Taffy's multi-pass probes).
                 if let Some(existing) = self.layouts.get_mut(&id) {
+                    existing.set_alignment(Alignment::Start, AlignmentOptions::default());
                     existing.break_all_lines(max_width);
                     let dims = (existing.width(), existing.height());
                     meta.broken_max_width_bits = max_width_bits;
+                    meta.alignment = Alignment::Start;
                     if store_for_render {
                         meta.last_pass = self.layout_pass;
                     }
@@ -408,15 +534,7 @@ impl TextContext {
 
         // Cache miss: shape once with Parley and store so subsequent probes in the same pass
         // only call `break_all_lines` instead of re-shaping.
-        let layout = self.shape_text_with_families(
-            text,
-            font_size,
-            font_weight,
-            line_height,
-            color,
-            max_width,
-            families,
-        );
+        let layout = self.shape_text_with_spec(text, spec, max_width);
         let dims = (layout.width(), layout.height());
 
         if self.measure_cache.len() >= MAX_MEASURE_CACHE_ENTRIES {
@@ -430,12 +548,70 @@ impl TextContext {
             dims,
         );
 
+        self.ifc_meta.remove(&id);
+        self.ifc_spans.remove(&id);
         self.layouts.insert(id, layout);
         self.layout_meta.insert(
             id,
             CachedLayoutMeta {
                 shape_key,
                 broken_max_width_bits: max_width_bits,
+                alignment: Alignment::Start,
+                last_pass: if store_for_render {
+                    self.layout_pass
+                } else {
+                    0
+                },
+            },
+        );
+
+        dims
+    }
+
+    fn measure_or_cache_ifc_layout(
+        &mut self,
+        id: NodeId,
+        plan: IfcBuildPlan,
+        max_width: Option<f32>,
+        run_mode: RunMode,
+        sizing_mode: SizingMode,
+    ) -> (f32, f32) {
+        let shape_key = IfcShapeKey::from_plan(&plan, self.font_epoch);
+        let max_width_bits = max_width.map(f32_cache_bits);
+        let store_for_render =
+            run_mode == RunMode::PerformLayout || sizing_mode == SizingMode::ContentSize;
+
+        if let Some(meta) = self.ifc_meta.get_mut(&id)
+            && meta.shape_key == shape_key
+            && let Some(existing) = self.layouts.get_mut(&id)
+        {
+            if meta.broken_max_width_bits != max_width_bits {
+                existing.set_alignment(Alignment::Start, AlignmentOptions::default());
+                existing.break_all_lines(max_width);
+                meta.broken_max_width_bits = max_width_bits;
+                meta.alignment = Alignment::Start;
+            }
+            if store_for_render {
+                meta.last_pass = self.layout_pass;
+                self.ifc_spans.insert(id, plan.spans);
+            }
+            return (existing.width(), existing.height());
+        }
+
+        let layout = self.shape_ifc_plan(&plan, max_width);
+        let dims = (layout.width(), layout.height());
+
+        self.layout_meta.remove(&id);
+        self.layouts.insert(id, layout);
+        if store_for_render {
+            self.ifc_spans.insert(id, plan.spans);
+        }
+        self.ifc_meta.insert(
+            id,
+            CachedIfcMeta {
+                shape_key,
+                broken_max_width_bits: max_width_bits,
+                alignment: Alignment::Start,
                 last_pass: if store_for_render {
                     self.layout_pass
                 } else {
@@ -486,11 +662,20 @@ pub fn rgba_from_background(cv: &ComputedValues) -> [u8; 4] {
     [r, g, b, a]
 }
 
-fn is_input_leaf(dom: &Dom, id: NodeId) -> bool {
-    dom.nodes
-        .get(id)
-        .and_then(|n| n.as_element())
-        .is_some_and(|el| matches!(el.raw_tag.as_str(), "input" | "textarea"))
+pub(crate) fn is_input_leaf(dom: &Dom, id: NodeId) -> bool {
+    let Some(el) = dom.nodes.get(id).and_then(|n| n.as_element()) else {
+        return false;
+    };
+    match el.raw_tag.as_str() {
+        "textarea" => true,
+        "input" => !matches!(
+            el.get_attr("type")
+                .map(|t| t.to_ascii_lowercase())
+                .as_deref(),
+            Some("checkbox" | "radio" | "hidden" | "range" | "color" | "button" | "submit" | "reset")
+        ),
+        _ => false,
+    }
 }
 
 fn input_display_text(dom: &Dom, id: NodeId) -> (String, bool) {
@@ -514,6 +699,23 @@ fn is_text_only_container(dom: &Dom, id: NodeId) -> bool {
     if !matches!(node.kind, NodeKind::Element(_)) || node.children.is_empty() {
         return false;
     }
+    // Never short-circuit Flex or Grid containers into `compute_leaf_layout` so
+    // `justify-content: center` / `align-items: center` center text children properly.
+    if matches!(node.taffy_style.display, Display::Flex | Display::Grid) {
+        return false;
+    }
+    if let Some(cv) = node.computed_values() {
+        if matches!(
+            cv.get_box().display.inside(),
+            DisplayInside::Table
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableRowGroup
+                | DisplayInside::TableFooterGroup
+                | DisplayInside::TableRow
+        ) {
+            return false;
+        }
+    }
     let mut has_text = false;
     for &c in &node.children {
         match &dom.nodes[c].kind {
@@ -525,50 +727,74 @@ fn is_text_only_container(dom: &Dom, id: NodeId) -> bool {
     has_text
 }
 
-struct TextStyleSpec {
-    font_size: f32,
-    weight: f32,
-    line_height: f32,
-    color: [u8; 4],
-    families: Vec<FontFamilyName<'static>>,
-}
+/// Precomputes effective child lists for Flex and Grid containers per CSS Flexbox §4 / Grid §4:
+/// - Whitespace-only text runs between flex/grid items are omitted (do not generate anonymous items).
+/// - Contiguous runs of `NodeKind::Text` siblings (e.g. React `Choose {name}`) are coalesced
+///   into a single anonymous text item represented by the first text node in the run.
+fn build_flex_grid_coalescing(dom: &Dom) -> (HashMap<NodeId, Vec<NodeId>>, HashMap<NodeId, String>) {
+    let mut effective_children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut coalesced_text: HashMap<NodeId, String> = HashMap::new();
 
-fn text_style_for_node(dom: &Dom, node_id: NodeId) -> TextStyleSpec {
-    let mut cur = Some(node_id);
-    while let Some(pid) = cur {
-        if let Some(cv) = dom.nodes[pid].computed_values() {
-            let font = cv.get_font();
-            let font_size = font.font_size.computed_size().px();
-            let weight = font.font_weight.value();
-            let line_height = match font.line_height {
-                style::values::computed::font::LineHeight::Normal => font_size * 1.4,
-                style::values::computed::font::LineHeight::Number(n) => font_size * n.0,
-                style::values::computed::font::LineHeight::Length(l) => l.0.px(),
-            };
-            let color = rgba_from_computed_color(&cv);
-            let families = font_families_from_computed(&font.font_family);
-            return TextStyleSpec {
-                font_size,
-                weight,
-                line_height,
-                color,
-                families,
-            };
+    for (id, node) in dom.nodes.iter() {
+        if !matches!(node.kind, NodeKind::Element(_))
+            || !matches!(node.taffy_style.display, Display::Flex | Display::Grid)
+            || node.children.is_empty()
+            || table::is_table_element(dom, id)
+        {
+            continue;
         }
-        cur = dom.nodes[pid].parent;
+        let has_any_text_or_comment = node.children.iter().any(|&c| {
+            matches!(
+                dom.nodes[c].kind,
+                NodeKind::Text(_) | NodeKind::Comment(_)
+            )
+        });
+        if !has_any_text_or_comment {
+            continue;
+        }
+
+        let mut out: Vec<NodeId> = Vec::with_capacity(node.children.len());
+        let mut pending: Option<(NodeId, String)> = None;
+
+        let flush = |pending: &mut Option<(NodeId, String)>,
+                     out: &mut Vec<NodeId>,
+                     coalesced: &mut HashMap<NodeId, String>| {
+            if let Some((first_id, raw)) = pending.take() {
+                if !raw.trim().is_empty() {
+                    out.push(first_id);
+                    coalesced.insert(first_id, raw);
+                }
+            }
+        };
+
+        for &c in &node.children {
+            match &dom.nodes[c].kind {
+                NodeKind::Comment(_) => {}
+                NodeKind::Text(s) => match &mut pending {
+                    Some((_, buf)) => buf.push_str(s),
+                    None => pending = Some((c, s.clone())),
+                },
+                NodeKind::Element(_) | NodeKind::Document => {
+                    flush(&mut pending, &mut out, &mut coalesced_text);
+                    out.push(c);
+                }
+            }
+        }
+        flush(&mut pending, &mut out, &mut coalesced_text);
+
+        if out != node.children {
+            effective_children.insert(id, out);
+        }
     }
-    TextStyleSpec {
-        font_size: 16.0,
-        weight: 400.0,
-        line_height: 22.4,
-        color: [15, 23, 42, 255],
-        families: vec![FontFamilyName::Generic(GenericFamily::SansSerif)],
-    }
+
+    (effective_children, coalesced_text)
 }
 
-struct KeelLayoutTree<'a> {
-    dom: &'a mut Dom,
-    text: &'a mut TextContext,
+pub(crate) struct KeelLayoutTree<'a> {
+    pub(crate) dom: &'a mut Dom,
+    pub(crate) text: &'a mut TextContext,
+    flex_grid_children: HashMap<NodeId, Vec<NodeId>>,
+    coalesced_text: HashMap<NodeId, String>,
 }
 
 impl<'a> KeelLayoutTree<'a> {
@@ -580,6 +806,14 @@ impl<'a> KeelLayoutTree<'a> {
     #[inline]
     fn to_taffy_id(id: NodeId) -> taffy::NodeId {
         taffy::NodeId::from(id)
+    }
+
+    #[inline]
+    fn children_slice(&self, id: NodeId) -> &[NodeId] {
+        self.flex_grid_children
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&self.dom.nodes[id].children)
     }
 }
 
@@ -607,19 +841,17 @@ impl<'a> TraversePartialTree for KeelLayoutTree<'a> {
     fn child_ids(&self, parent_node_id: taffy::NodeId) -> Self::ChildIter<'_> {
         let id = Self::to_dom_id(parent_node_id);
         ChildIter {
-            slice: &self.dom.nodes[id].children,
+            slice: self.children_slice(id),
             idx: 0,
         }
     }
 
     fn child_count(&self, parent_node_id: taffy::NodeId) -> usize {
-        self.dom.nodes[Self::to_dom_id(parent_node_id)]
-            .children
-            .len()
+        self.children_slice(Self::to_dom_id(parent_node_id)).len()
     }
 
     fn get_child_id(&self, parent_node_id: taffy::NodeId, child_index: usize) -> taffy::NodeId {
-        let cid = self.dom.nodes[Self::to_dom_id(parent_node_id)].children[child_index];
+        let cid = self.children_slice(Self::to_dom_id(parent_node_id))[child_index];
         Self::to_taffy_id(cid)
     }
 }
@@ -684,9 +916,15 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                 return compute_hidden_layout(tree, node_id);
             }
             if is_text || is_text_only_container(tree.dom, id) || is_input_leaf(tree.dom, id) {
-                let (text, is_placeholder) = if is_text {
-                    (tree.dom.nodes[id].as_text().unwrap_or("").to_string(), false)
-                } else if is_input_leaf(tree.dom, id) {
+                let is_input = is_input_leaf(tree.dom, id);
+                let (raw_text, is_placeholder) = if is_text {
+                    let s = tree
+                        .coalesced_text
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| tree.dom.nodes[id].as_text().unwrap_or("").to_string());
+                    (s, false)
+                } else if is_input {
                     input_display_text(tree.dom, id)
                 } else {
                     (tree.dom.collect_text(id), false)
@@ -695,7 +933,12 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                 if is_placeholder {
                     text_style.color = [148, 163, 184, 200];
                 }
-                let is_input = is_input_leaf(tree.dom, id);
+                let text = if is_input {
+                    prepare_leaf_text(&raw_text, &text_style, false)
+                } else {
+                    prepare_leaf_text(&raw_text, &text_style, true)
+                };
+                let approx_lh = text_style.line_height.approx_px(text_style.font_size);
                 let style = tree.dom.nodes[id].taffy_style.clone();
                 return compute_leaf_layout(
                     inputs,
@@ -708,7 +951,7 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                                     width: known_dimensions.width.unwrap_or(180.0),
                                     height: known_dimensions
                                         .height
-                                        .unwrap_or(text_style.line_height.ceil()),
+                                        .unwrap_or(approx_lh.ceil()),
                                 };
                             }
                             return Size::ZERO;
@@ -722,12 +965,8 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                         let (layout_w, layout_h) = tree.text.measure_or_cache_layout(
                             id,
                             &text,
-                            text_style.font_size,
-                            text_style.weight,
-                            text_style.line_height,
-                            text_style.color,
+                            &text_style,
                             max_width,
-                            &text_style.families,
                             inputs.run_mode,
                             inputs.sizing_mode,
                         );
@@ -738,7 +977,7 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                             }),
                             height: known_dimensions.height.unwrap_or_else(|| {
                                 layout_h.ceil().max(if is_input {
-                                    text_style.line_height.ceil()
+                                    approx_lh.ceil()
                                 } else {
                                     0.0
                                 })
@@ -748,24 +987,72 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                 );
             }
 
-            let display = tree.dom.nodes[id].taffy_style.display;
-            let has_children = !tree.dom.nodes[id].children.is_empty();
-            match display {
-                Display::None => compute_hidden_layout(tree, node_id),
-                Display::Flex => compute_flexbox_layout(tree, node_id, inputs),
-                Display::Grid => compute_grid_layout(tree, node_id, inputs),
-                Display::Block | Display::FlowRoot => {
-                    if has_children {
-                        compute_block_layout(tree, node_id, inputs, None)
-                    } else {
-                        let style = tree.dom.nodes[id].taffy_style.clone();
-                        compute_leaf_layout(inputs, &style, |_, _| 0.0, |known, _| Size {
-                            width: known.width.unwrap_or(0.0),
-                            height: known.height.unwrap_or(0.0),
-                        })
+            if is_inline_formatting_context(tree.dom, id) {
+                let plan = build_ifc_plan(tree.dom, id);
+                let style = tree.dom.nodes[id].taffy_style.clone();
+                return compute_leaf_layout(
+                    inputs,
+                    &style,
+                    |_val, _basis| 0.0,
+                    |known_dimensions, available_space| {
+                        if plan.text.is_empty() {
+                            return Size {
+                                width: known_dimensions.width.unwrap_or(0.0),
+                                height: known_dimensions.height.unwrap_or(0.0),
+                            };
+                        }
+                        let max_width = match (known_dimensions.width, available_space.width) {
+                            (Some(w), _) => Some(w),
+                            (None, AvailableSpace::Definite(w)) => Some(w.max(1.0)),
+                            (None, AvailableSpace::MinContent) => Some(0.0),
+                            (None, AvailableSpace::MaxContent) => None,
+                        };
+                        let (layout_w, layout_h) = tree.text.measure_or_cache_ifc_layout(
+                            id,
+                            plan.clone(),
+                            max_width,
+                            inputs.run_mode,
+                            inputs.sizing_mode,
+                        );
+                        Size {
+                            width: known_dimensions
+                                .width
+                                .unwrap_or_else(|| (layout_w + 1.0).ceil()),
+                            height: known_dimensions.height.unwrap_or_else(|| layout_h.ceil()),
+                        }
+                    },
+                );
+            }
+
+            let mut output = if table::is_table_element(tree.dom, id) {
+                table::compute_table_layout(tree, node_id, inputs)
+            } else {
+                let display = tree.dom.nodes[id].taffy_style.display;
+                let has_children = !tree.children_slice(id).is_empty();
+                match display {
+                    Display::None => compute_hidden_layout(tree, node_id),
+                    Display::Flex => compute_flexbox_layout(tree, node_id, inputs),
+                    Display::Grid => compute_grid_layout(tree, node_id, inputs),
+                    Display::Block | Display::FlowRoot => {
+                        if has_children {
+                            compute_block_layout(tree, node_id, inputs, None)
+                        } else {
+                            let style = tree.dom.nodes[id].taffy_style.clone();
+                            compute_leaf_layout(inputs, &style, |_, _| 0.0, |known, _| Size {
+                                width: known.width.unwrap_or(0.0),
+                                height: known.height.unwrap_or(0.0),
+                            })
+                        }
                     }
                 }
+            };
+
+            // Lay out out-of-flow (`position: absolute` / `fixed`) descendants claimed by this
+            // containing block; unclaimed candidates bubble up to ancestor containing blocks / root.
+            if inputs.run_mode == RunMode::PerformLayout {
+                compute_oof_layout(tree, node_id, &mut output);
             }
+            output
         })
     }
 }
@@ -864,8 +1151,7 @@ impl<'a> RoundTree for KeelLayoutTree<'a> {
 
     fn is_out_of_flow(&self, node_id: taffy::NodeId) -> bool {
         let style = &self.dom.nodes[Self::to_dom_id(node_id)].taffy_style;
-        style.display != Display::None
-            && matches!(style.position, Position::Absolute)
+        style.display != Display::None && style.position.is_out_of_flow()
     }
 
     fn hoisted_child_count(&self, node_id: taffy::NodeId) -> usize {
@@ -896,9 +1182,16 @@ pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height
         dom.nodes[body_id].taffy_style.min_size.height = LengthPercentageAuto::length(height);
     }
 
+    let (flex_grid_children, coalesced_text) = build_flex_grid_coalescing(dom);
+
     let root = taffy::NodeId::from(html_id);
     {
-        let mut tree = KeelLayoutTree { dom, text };
+        let mut tree = KeelLayoutTree {
+            dom,
+            text,
+            flex_grid_children,
+            coalesced_text,
+        };
         compute_root_layout(
             &mut tree,
             root,
@@ -911,12 +1204,73 @@ pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height
     }
 
     text.end_layout_pass();
+    align_final_layouts(dom, text);
     update_scroll_sizes(dom, html_id);
-    compute_abs_rects(dom, html_id, 0.0, 0.0, None);
+    compute_abs_rects(dom, html_id, 0.0, 0.0, None, true);
+    apply_ifc_span_rects(dom, text);
     text.ime_metrics = dom
         .active_element
         .filter(|&id| dom.is_ime_editable(id))
         .and_then(|id| compute_ime_visual_metrics(dom, text, id));
+}
+
+/// Applies CSS `text-align` to every finalized Parley text layout using its node's final
+/// inner content box width (`final_layout.size.width - padding - border`).
+fn align_final_layouts(dom: &Dom, text: &mut TextContext) {
+    let ids: Vec<NodeId> = text.layouts.keys().copied().collect();
+    for id in ids {
+        let Some(node) = dom.nodes.get(id) else {
+            continue;
+        };
+        if node.taffy_style.display == Display::None {
+            continue;
+        }
+        let l = node.final_layout;
+        let inner_w = match node.kind {
+            NodeKind::Element(_) => {
+                (l.size.width - l.padding.left - l.padding.right - l.border.left - l.border.right)
+                    .max(0.0)
+            }
+            NodeKind::Text(_) => l.size.width.max(0.0),
+            _ => continue,
+        };
+        if inner_w <= 0.0 {
+            continue;
+        }
+        let alignment = text_alignment_for_node(dom, id);
+        let needs_align = !matches!(alignment, Alignment::Start | Alignment::Left);
+        let Some(layout) = text.layouts.get_mut(&id) else {
+            continue;
+        };
+        let prev_align = layout.alignment().unwrap_or(Alignment::Start);
+        let align_w = if layout.lines().count() <= 1 && inner_w >= layout.width() - 1.0 {
+            inner_w.max(layout.width())
+        } else {
+            inner_w
+        };
+        let align_w_bits = Some(f32_cache_bits(align_w));
+        let cur_broken = text
+            .layout_meta
+            .get(&id)
+            .map(|m| m.broken_max_width_bits)
+            .or_else(|| text.ifc_meta.get(&id).map(|m| m.broken_max_width_bits))
+            .unwrap_or(None);
+
+        if needs_align || prev_align != alignment {
+            if prev_align != alignment || cur_broken != align_w_bits {
+                layout.set_alignment(alignment, AlignmentOptions::default());
+                layout.break_all_lines(Some(align_w));
+                if let Some(m) = text.layout_meta.get_mut(&id) {
+                    m.broken_max_width_bits = align_w_bits;
+                    m.alignment = alignment;
+                }
+                if let Some(m) = text.ifc_meta.get_mut(&id) {
+                    m.broken_max_width_bits = align_w_bits;
+                    m.alignment = alignment;
+                }
+            }
+        }
+    }
 }
 
 /// Computes the exact caret rectangle and optional active preedit underline bounding box
@@ -936,7 +1290,11 @@ pub fn compute_ime_visual_metrics(
     let bdr = node.final_layout.border;
     let origin_x = node.abs_rect.x + pad.left + bdr.left - node.scroll_offset[0];
     let origin_y = node.abs_rect.y + pad.top + bdr.top - node.scroll_offset[1];
-    let default_line_h = style_spec.line_height.max(style_spec.font_size).max(14.0);
+    let default_line_h = style_spec
+        .line_height
+        .approx_px(style_spec.font_size)
+        .max(style_spec.font_size)
+        .max(14.0);
     const CARET_WIDTH: f32 = 1.5;
 
     let base_text = if dom.is_form_text_control(id) {
@@ -1115,24 +1473,41 @@ fn transform_translation(cv: &ComputedValues, width: f32, height: f32) -> (f32, 
     (dx, dy)
 }
 
+fn is_node_out_of_flow(dom: &Dom, id: NodeId) -> bool {
+    let style = &dom.nodes[id].taffy_style;
+    style.display != Display::None && style.position.is_out_of_flow()
+}
+
 fn compute_abs_rects(
     dom: &mut Dom,
     id: NodeId,
     parent_x: f32,
     parent_y: f32,
     active_clip: Option<Rect>,
+    parent_is_root: bool,
 ) {
-    let (x, y, w, h, scroll_off, is_fixed, clips_children, children) = {
+    let (x, y, w, h, scroll_off, is_viewport_fixed, clips_children, children, hoisted) = {
         let n = &dom.nodes[id];
         if n.taffy_style.display == Display::None {
-            (0.0, 0.0, 0.0, 0.0, [0.0, 0.0], false, false, Vec::new())
+            (
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                [0.0, 0.0],
+                false,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
             let l = n.final_layout;
-            let (base_x, base_y, tx, ty, is_fixed) = if let Some(cv) = n.computed_values() {
+            let (base_x, base_y, tx, ty, is_viewport_fixed) = if let Some(cv) = n.computed_values()
+            {
                 let fixed = cv.get_box().position
                     == style::properties::longhands::position::computed_value::T::Fixed;
                 let (dx, dy) = transform_translation(&cv, l.size.width, l.size.height);
-                if fixed {
+                if fixed && parent_is_root {
                     (0.0, 0.0, dx, dy, true)
                 } else {
                     (parent_x, parent_y, dx, dy, false)
@@ -1146,9 +1521,13 @@ fn compute_abs_rects(
                 l.size.width,
                 l.size.height,
                 n.scroll_offset,
-                is_fixed,
+                is_viewport_fixed,
                 n.is_overflow_clipped(),
                 n.children.clone(),
+                n.hoisted_children
+                    .iter()
+                    .map(|&tid| usize::from(tid))
+                    .collect::<Vec<_>>(),
             )
         }
     };
@@ -1159,7 +1538,7 @@ fn compute_abs_rects(
         width: w,
         height: h,
     };
-    let node_clip = if is_fixed { None } else { active_clip };
+    let node_clip = if is_viewport_fixed { None } else { active_clip };
     {
         let node = &mut dom.nodes[id];
         node.abs_rect = own_rect;
@@ -1178,8 +1557,17 @@ fn compute_abs_rects(
 
     let child_origin_x = x - scroll_off[0];
     let child_origin_y = y - scroll_off[1];
+    let is_root = id == dom.html_id;
+
+    // Visit in-flow children relative to their DOM parent; out-of-flow (absolute/fixed)
+    // children are visited below via their claiming containing block's `hoisted_children`.
     for c in children {
-        compute_abs_rects(dom, c, child_origin_x, child_origin_y, child_clip);
+        if !is_node_out_of_flow(dom, c) {
+            compute_abs_rects(dom, c, child_origin_x, child_origin_y, child_clip, is_root);
+        }
+    }
+    for h in hoisted {
+        compute_abs_rects(dom, h, child_origin_x, child_origin_y, child_clip, is_root);
     }
 }
 
@@ -1747,5 +2135,523 @@ mod tests {
             "caret should remain past committed syllable: start={start_x}, after={:?}",
             m_committed.caret_rect
         );
+    }
+
+    #[test]
+    fn normal_line_height_uses_metrics_relative_and_checkbox_is_13x13() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .normal { font-size: 16px; line-height: normal; }
+            .tall { font-size: 16px; line-height: 1.5; }
+            "#,
+        );
+        let normal_el = dom.create_element("div");
+        dom.set_attribute(normal_el, "class", "normal");
+        let n_txt = dom.create_text("Single line");
+        dom.append_child(normal_el, n_txt);
+        dom.append_child(dom.body_id, normal_el);
+
+        let tall_el = dom.create_element("div");
+        dom.set_attribute(tall_el, "class", "tall");
+        let t_txt = dom.create_text("Single line");
+        dom.append_child(tall_el, t_txt);
+        dom.append_child(dom.body_id, tall_el);
+
+        let checkbox = dom.create_element("input");
+        dom.set_attribute(checkbox, "type", "checkbox");
+        dom.append_child(dom.body_id, checkbox);
+
+        let text_input = dom.create_element("input");
+        dom.set_attribute(text_input, "type", "text");
+        dom.append_child(dom.body_id, text_input);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let nr = dom.get_bounding_client_rect(normal_el);
+        let tr = dom.get_bounding_client_rect(tall_el);
+        assert!(
+            nr.height < tr.height,
+            "line-height: normal ({}) should be shorter than line-height: 1.5 ({})",
+            nr.height,
+            tr.height
+        );
+
+        let cbr = dom.get_bounding_client_rect(checkbox);
+        assert!(
+            (cbr.width - 13.0).abs() <= 1.0 && (cbr.height - 13.0).abs() <= 1.0,
+            "checkbox must be 13x13, got {cbr:?}"
+        );
+        let tir = dom.get_bounding_client_rect(text_input);
+        assert!(tir.width >= 180.0, "text input should retain default width >= 180px, got {tir:?}");
+    }
+
+    #[test]
+    fn text_align_center_and_right_offset_lines_within_inner_width() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .box { width: 400px; padding: 0 20px; font-size: 16px; }
+            .left { text-align: left; }
+            .center { text-align: center; }
+            .right { text-align: right; }
+            "#,
+        );
+        let make = |dom: &mut Dom, cls: &str| {
+            let el = dom.create_element("div");
+            dom.set_attribute(el, "class", cls);
+            let t = dom.create_text("Hello");
+            dom.append_child(el, t);
+            dom.append_child(dom.body_id, el);
+            el
+        };
+        let left_el = make(&mut dom, "box left");
+        let center_el = make(&mut dom, "box center");
+        let right_el = make(&mut dom, "box right");
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let first_offset = |id: NodeId| -> f32 {
+            text_ctx.layouts[&id].lines().next().unwrap().metrics().offset
+        };
+        let off_l = first_offset(left_el);
+        let off_c = first_offset(center_el);
+        let off_r = first_offset(right_el);
+        assert!(off_l.abs() < 1.0, "expected left offset ~0, got {off_l}");
+        assert!(
+            off_c > 120.0 && off_c < 220.0,
+            "expected center offset near half of 400px box, got {off_c}"
+        );
+        assert!(
+            off_r > off_c + 100.0,
+            "expected right offset ({off_r}) > center offset ({off_c}) + 100"
+        );
+    }
+
+    #[test]
+    fn flex_text_only_container_centers_single_and_coalesced_text_children() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .avatar {
+                width: 80px;
+                height: 80px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 24px;
+            }
+            .choose {
+                width: 240px;
+                height: 44px;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 14px;
+            }
+            "#,
+        );
+        let avatar = dom.create_element("div");
+        dom.set_attribute(avatar, "class", "avatar");
+        let jd = dom.create_text("JD");
+        dom.append_child(avatar, jd);
+        dom.append_child(dom.body_id, avatar);
+
+        // Simulate React multi-text-node button: `<button>Choose {plan}</button>`
+        let btn = dom.create_element("button");
+        dom.set_attribute(btn, "class", "choose");
+        let t1 = dom.create_text("Choose ");
+        let t2 = dom.create_text("Starter");
+        dom.append_child(btn, t1);
+        dom.append_child(btn, t2);
+        dom.append_child(dom.body_id, btn);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let ar = dom.get_bounding_client_rect(avatar);
+        let jdr = dom.get_bounding_client_rect(jd);
+        assert!(text_ctx.layouts.contains_key(&jd));
+        let cx_avatar = ar.x + ar.width * 0.5;
+        let cy_avatar = ar.y + ar.height * 0.5;
+        let cx_jd = jdr.x + jdr.width * 0.5;
+        let cy_jd = jdr.y + jdr.height * 0.5;
+        assert!(
+            (cx_jd - cx_avatar).abs() < 3.0 && (cy_jd - cy_avatar).abs() < 3.0,
+            "avatar text ({jdr:?}) should be centered inside avatar ({ar:?})"
+        );
+
+        let br = dom.get_bounding_client_rect(btn);
+        let tr1 = dom.get_bounding_client_rect(t1);
+        assert!(text_ctx.layouts.contains_key(&t1));
+        assert!(!text_ctx.layouts.contains_key(&t2), "second contiguous text node should be coalesced");
+        let cx_btn = br.x + br.width * 0.5;
+        let cx_t1 = tr1.x + tr1.width * 0.5;
+        assert!(
+            (cx_t1 - cx_btn).abs() < 3.0,
+            "coalesced button text ({tr1:?}) should be centered inside button ({br:?})"
+        );
+        // Coalesced text "Choose Starter" should be wider than just "Choose"
+        assert!(tr1.width > 80.0, "expected coalesced width > 80, got {}", tr1.width);
+    }
+
+    #[test]
+    fn oof_absolute_uses_nearest_positioned_ancestor_and_fixed_uses_viewport() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; padding: 24px; }
+            .plan { position: relative; height: 200px; display: flex; flex-direction: column; }
+            .badge { position: absolute; top: -10px; left: 50%; transform: translateX(-50%); width: 100px; height: 20px; }
+            .fixed-bar { position: fixed; bottom: 0; right: 0; width: 120px; height: 30px; }
+            "#,
+        );
+        let plans = dom.create_element("div");
+        dom.set_attribute(plans, "class", "plans");
+        dom.append_child(dom.body_id, plans);
+
+        let p0 = dom.create_element("div");
+        dom.set_attribute(p0, "class", "plan");
+        let p1 = dom.create_element("div");
+        dom.set_attribute(p1, "class", "plan");
+        let p2 = dom.create_element("div");
+        dom.set_attribute(p2, "class", "plan");
+        dom.append_child(plans, p0);
+        dom.append_child(plans, p1);
+        dom.append_child(plans, p2);
+
+        let badge = dom.create_element("span");
+        dom.set_attribute(badge, "class", "badge");
+        dom.append_child(p1, badge);
+
+        let fixed_bar = dom.create_element("div");
+        dom.set_attribute(fixed_bar, "class", "fixed-bar");
+        dom.append_child(p1, fixed_bar);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let p1r = dom.get_bounding_client_rect(p1);
+        let br = dom.get_bounding_client_rect(badge);
+        let expected_bx = p1r.x + p1r.width * 0.5 - 50.0;
+        let expected_by = p1r.y - 10.0;
+        assert!(
+            (br.x - expected_bx).abs() < 2.0 && (br.y - expected_by).abs() < 2.0,
+            "badge ({br:?}) should center on middle card ({p1r:?}), expected ({expected_bx}, {expected_by})"
+        );
+
+        let fr = dom.get_bounding_client_rect(fixed_bar);
+        assert!(
+            (fr.x - 680.0).abs() < 2.0 && (fr.y - 570.0).abs() < 2.0,
+            "position: fixed inside position: relative card must still align to viewport (680, 570), got {fr:?}"
+        );
+    }
+
+    #[test]
+    fn inline_formatting_context_handles_mixed_spans_br_and_inline_block_shrink_to_fit() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .card { width: 400px; padding: 16px; }
+            .para { font-size: 16px; }
+            .para a { color: #2563eb; text-decoration: underline; }
+            .hero-title { text-align: center; font-size: 32px; }
+            .price { font-size: 14px; }
+            .amount { font-size: 34px; font-weight: 700; }
+            .period { font-size: 14px; margin-left: 4px; }
+            .kpi-delta { display: inline-block; padding: 2px 8px; font-size: 13px; }
+            "#,
+        );
+
+        let card = dom.create_element("div");
+        dom.set_attribute(card, "class", "card");
+        dom.append_child(dom.body_id, card);
+
+        // 1. Mixed inline paragraph: `Hello <strong>bold</strong> and <a href="#">link</a>`
+        let p = dom.create_element("p");
+        dom.set_attribute(p, "class", "para");
+        let p_t0 = dom.create_text("Hello ");
+        let strong = dom.create_element("strong");
+        let s_t = dom.create_text("bold");
+        dom.append_child(strong, s_t);
+        let p_t1 = dom.create_text(" and ");
+        let link = dom.create_element("a");
+        dom.set_attribute(link, "href", "#");
+        let l_t = dom.create_text("link");
+        dom.append_child(link, l_t);
+        for c in [p_t0, strong, p_t1, link] {
+            dom.append_child(p, c);
+        }
+        dom.append_child(card, p);
+
+        // 2. `<br>` line break in centered heading
+        let h1 = dom.create_element("h1");
+        dom.set_attribute(h1, "class", "hero-title");
+        let h_t0 = dom.create_text("Line One");
+        let br = dom.create_element("br");
+        let h_t1 = dom.create_text("Line Two");
+        for c in [h_t0, br, h_t1] {
+            dom.append_child(h1, c);
+        }
+        dom.append_child(card, h1);
+
+        // 3. Inline spans with margin-left spacer (`$29` + `/month`)
+        let price = dom.create_element("div");
+        dom.set_attribute(price, "class", "price");
+        let amount = dom.create_element("span");
+        dom.set_attribute(amount, "class", "amount");
+        let amt_t = dom.create_text("$29");
+        dom.append_child(amount, amt_t);
+        let period = dom.create_element("span");
+        dom.set_attribute(period, "class", "period");
+        let per_t = dom.create_text("/month");
+        dom.append_child(period, per_t);
+        dom.append_child(price, amount);
+        dom.append_child(price, period);
+        dom.append_child(card, price);
+
+        // 4. Standalone `display: inline-block` inside block container -> shrink-to-fit
+        let delta = dom.create_element("span");
+        dom.set_attribute(delta, "class", "kpi-delta");
+        let d_t = dom.create_text("+12.4%");
+        dom.append_child(delta, d_t);
+        dom.append_child(card, delta);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // Verify mixed inline children flow horizontally on the same line (not stacked)
+        let sr = dom.get_bounding_client_rect(strong);
+        let lr = dom.get_bounding_client_rect(link);
+        assert!(sr.width > 10.0 && lr.width > 10.0);
+        assert!(
+            lr.x > sr.x + sr.width,
+            "inline <a> ({lr:?}) should sit to the right of <strong> ({sr:?})"
+        );
+        assert!(
+            (lr.y - sr.y).abs() < 4.0,
+            "inline <a> and <strong> should share the same line: sr={sr:?}, lr={lr:?}"
+        );
+
+        // Verify `<br>` produces 2 lines in h1
+        let h1_layout = text_ctx.layouts.get(&h1).expect("h1 ranged layout");
+        assert_eq!(h1_layout.lines().count(), 2, "<br> must force 2 lines in h1");
+
+        // Verify `$29` and `/month` flow horizontally with margin-left gap
+        let amtr = dom.get_bounding_client_rect(amount);
+        let perr = dom.get_bounding_client_rect(period);
+        assert!(
+            perr.x >= amtr.x + amtr.width + 3.0,
+            "/month ({perr:?}) should sit >=4px right of $29 ({amtr:?})"
+        );
+
+        // Verify `inline-block` shrink-wraps instead of stretching to 400px card width
+        let dr = dom.get_bounding_client_rect(delta);
+        assert!(
+            dr.width > 30.0 && dr.width < 140.0,
+            "inline-block .kpi-delta should shrink-wrap, got {dr:?}"
+        );
+    }
+
+    #[test]
+    fn css_table_layout_aligns_columns_rows_and_colspan() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .wrap { width: 600px; }
+            table { width: 100%; border-collapse: collapse; font-size: 14px; }
+            th, td { padding: 10px 12px; border-bottom: 1px solid #e5e7eb; }
+            .pill { padding: 2px 8px; font-size: 12px; }
+            "#,
+        );
+        let wrap = dom.create_element("div");
+        dom.set_attribute(wrap, "class", "wrap");
+        dom.append_child(dom.body_id, wrap);
+
+        let table = dom.create_element("table");
+        dom.append_child(wrap, table);
+
+        let thead = dom.create_element("thead");
+        dom.append_child(table, thead);
+        let hrow = dom.create_element("tr");
+        dom.append_child(thead, hrow);
+        let mut ths = Vec::new();
+        for label in ["Name", "Email", "Status"] {
+            let th = dom.create_element("th");
+            let t = dom.create_text(label);
+            dom.append_child(th, t);
+            dom.append_child(hrow, th);
+            ths.push(th);
+        }
+
+        let tbody = dom.create_element("tbody");
+        dom.append_child(table, tbody);
+        let r0 = dom.create_element("tr");
+        dom.append_child(tbody, r0);
+        let td0 = dom.create_element("td");
+        let td0_t = dom.create_text("Olivia Martin");
+        dom.append_child(td0, td0_t);
+        let td1 = dom.create_element("td");
+        let td1_t = dom.create_text("olivia@example.com");
+        dom.append_child(td1, td1_t);
+        let td2 = dom.create_element("td");
+        let pill = dom.create_element("span");
+        dom.set_attribute(pill, "class", "pill");
+        let pill_t = dom.create_text("Active");
+        dom.append_child(pill, pill_t);
+        dom.append_child(td2, pill);
+        for td in [td0, td1, td2] {
+            dom.append_child(r0, td);
+        }
+
+        let r1 = dom.create_element("tr");
+        dom.append_child(tbody, r1);
+        let span_td = dom.create_element("td");
+        dom.set_attribute(span_td, "colspan", "2");
+        let span_td_t = dom.create_text("Combined cell");
+        dom.append_child(span_td, span_td_t);
+        let last_td = dom.create_element("td");
+        let last_td_t = dom.create_text("Invited");
+        dom.append_child(last_td, last_td_t);
+        dom.append_child(r1, span_td);
+        dom.append_child(r1, last_td);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let tr_table = dom.get_bounding_client_rect(table);
+        assert!((tr_table.width - 600.0).abs() <= 2.0, "table should fill 600px, got {tr_table:?}");
+
+        let th_rects: Vec<Rect> = ths.iter().map(|&id| dom.get_bounding_client_rect(id)).collect();
+        let td_rects = [
+            dom.get_bounding_client_rect(td0),
+            dom.get_bounding_client_rect(td1),
+            dom.get_bounding_client_rect(td2),
+        ];
+
+        // Columns align horizontally side-by-side and match header/body x & width.
+        for i in 0..3 {
+            assert!(
+                (th_rects[i].x - td_rects[i].x).abs() <= 1.5,
+                "col {i} x mismatch: th={:?} td={:?}",
+                th_rects[i],
+                td_rects[i]
+            );
+            assert!(
+                (th_rects[i].width - td_rects[i].width).abs() <= 1.5,
+                "col {i} width mismatch: th={:?} td={:?}",
+                th_rects[i],
+                td_rects[i]
+            );
+        }
+        assert!(td_rects[1].x >= td_rects[0].x + td_rects[0].width - 1.0);
+        assert!(td_rects[2].x >= td_rects[1].x + td_rects[1].width - 1.0);
+        // Uniform row height across cells in r0
+        assert!((td_rects[0].height - td_rects[2].height).abs() <= 1.0);
+
+        // Inline pill inside td2 has shrink-wrapped pill rect inside td2
+        let pill_r = dom.get_bounding_client_rect(pill);
+        assert!(
+            pill_r.width > 30.0 && pill_r.width < td_rects[2].width,
+            "pill ({pill_r:?}) should shrink-wrap inside td2 ({:?})",
+            td_rects[2]
+        );
+
+        // Colspan=2 cell spans columns 0 + 1
+        let span_r = dom.get_bounding_client_rect(span_td);
+        assert!(
+            (span_r.width - (td_rects[0].width + td_rects[1].width)).abs() <= 2.0,
+            "colspan=2 cell width ({}) should equal col0+col1 ({})",
+            span_r.width,
+            td_rects[0].width + td_rects[1].width
+        );
+    }
+
+    #[test]
+    fn parley_text_properties_apply_transform_letter_spacing_italic_and_decorations() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .plain { font-size: 16px; }
+            .upper { font-size: 16px; text-transform: uppercase; }
+            .spaced { font-size: 16px; letter-spacing: 4px; }
+            .ital { font-size: 16px; font-style: italic; }
+            .under { font-size: 16px; text-decoration: underline; color: #2563eb; }
+            .strike { font-size: 16px; text-decoration: line-through; color: #9ca3af; }
+            "#,
+        );
+        let make = |dom: &mut Dom, cls: &str, text: &str| {
+            let el = dom.create_element("div");
+            dom.set_attribute(el, "class", cls);
+            let t = dom.create_text(text);
+            dom.append_child(el, t);
+            dom.append_child(dom.body_id, el);
+            el
+        };
+        let plain = make(&mut dom, "plain", "engineering");
+        let upper = make(&mut dom, "upper", "engineering");
+        let spaced = make(&mut dom, "spaced", "engineering");
+        let ital = make(&mut dom, "ital", "italic quote");
+        let under = make(&mut dom, "under", "underlined");
+        let strike = make(&mut dom, "strike", "completed");
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // Uppercase glyphs differ in width from lowercase "engineering"
+        let w_plain = text_ctx.layouts[&plain].width();
+        let w_upper = text_ctx.layouts[&upper].width();
+        assert!(
+            (w_upper - w_plain).abs() > 4.0,
+            "text-transform: uppercase ({w_upper}) should differ in width from lowercase ({w_plain})"
+        );
+
+        // Letter spacing widens text noticeably (+10 * 4px = ~40px)
+        let w_spaced = text_ctx.layouts[&spaced].width();
+        assert!(
+            w_spaced > w_plain + 30.0,
+            "letter-spacing: 4px ({w_spaced}) should be > plain ({w_plain}) + 30px"
+        );
+
+        // Font style italic resolves italic face or synthesis
+        let ital_has_glyphs = !collect_glyph_ids(&text_ctx.layouts[&ital]).is_empty();
+        assert!(ital_has_glyphs);
+
+        // Underline and strikethrough decorations populated with matching brushes
+        let first_run_style = |id: NodeId| {
+            let layout = &text_ctx.layouts[&id];
+            let line = layout.lines().next().unwrap();
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    return (gr.style().underline.clone(), gr.style().strikethrough.clone());
+                }
+            }
+            (None, None)
+        };
+        let (u_deco, u_strike) = first_run_style(under);
+        assert!(u_deco.is_some(), "underline decoration must be set");
+        assert!(u_strike.is_none());
+        assert_eq!(u_deco.unwrap().brush, [0x25, 0x63, 0xeb, 0xff]);
+
+        let (s_under, s_deco) = first_run_style(strike);
+        assert!(s_under.is_none());
+        assert!(s_deco.is_some(), "strikethrough decoration must be set");
+        assert_eq!(s_deco.unwrap().brush, [0x9c, 0xa3, 0xaf, 0xff]);
     }
 }

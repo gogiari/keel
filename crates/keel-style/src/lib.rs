@@ -2,7 +2,7 @@ use euclid::{Scale, Size2D};
 use keel_dom::stylo_impl::{DomElement, DomNode};
 use keel_dom::{Dom, NodeId, NodeKind};
 use servo_arc::Arc as ServoArc;
-use style::animation::DocumentAnimationSet;
+use style::animation::{AnimationState, DocumentAnimationSet, KeyframesIterationState};
 use style::context::{
     QuirksMode, RegisteredSpeculativePainters, SharedStyleContext, StyleContext,
     StyleSystemOptions,
@@ -25,6 +25,7 @@ use style::traversal::{DomTraversal, recalc_style_at};
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::Length;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::specified::font::QueryFontMetricsFlags;
 use url::Url;
 
@@ -35,7 +36,7 @@ html, body {
     padding: 0;
     font-family: sans-serif;
     font-size: 16px;
-    line-height: 1.5;
+    line-height: normal;
     color: #0f172a;
     background-color: #ffffff;
 }
@@ -45,11 +46,72 @@ head, style, script, meta, link, title, template {
 [hidden] {
     display: none !important;
 }
-div, section, main, header, footer, nav, article, aside, p, h1, h2, h3, h4, h5, h6, ul, ol, li, form, dialog, fieldset, hr {
+div, section, main, header, footer, nav, article, aside, p, h1, h2, h3, h4, h5, h6, ul, ol, li, form, dialog, fieldset, hr, blockquote, pre, figure, figcaption, dl, dt, dd, address, details, summary {
     display: block;
 }
-span, a, strong, em, b, i, small, code, label {
+span, a, strong, em, b, i, small, code, label, mark, sub, sup, abbr, cite, q, time, s, u, del, ins, kbd, samp, var, br {
     display: inline;
+}
+h1 {
+    font-size: 2em;
+    font-weight: 700;
+    margin: 0.67em 0;
+}
+h2 {
+    font-size: 1.5em;
+    font-weight: 700;
+    margin: 0.83em 0;
+}
+h3 {
+    font-size: 1.17em;
+    font-weight: 700;
+    margin: 1em 0;
+}
+h4 {
+    font-size: 1em;
+    font-weight: 700;
+    margin: 1.33em 0;
+}
+h5 {
+    font-size: 0.83em;
+    font-weight: 700;
+    margin: 1.67em 0;
+}
+h6 {
+    font-size: 0.67em;
+    font-weight: 700;
+    margin: 2.33em 0;
+}
+p {
+    margin: 1em 0;
+}
+blockquote {
+    margin: 1em 40px;
+}
+figure {
+    margin: 1em 40px;
+}
+ul, ol {
+    margin: 1em 0;
+    padding-left: 40px;
+}
+strong, b {
+    font-weight: 700;
+}
+em, i, cite, var, address {
+    font-style: italic;
+}
+small {
+    font-size: smaller;
+}
+code, kbd, samp, pre {
+    font-family: monospace;
+}
+a, u, ins {
+    text-decoration: underline;
+}
+s, del {
+    text-decoration: line-through;
 }
 svg {
     display: inline-block;
@@ -58,13 +120,14 @@ button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    text-align: center;
     cursor: pointer;
     box-sizing: border-box;
     border: 1px solid #cbd5e1;
     background-color: #f8fafc;
     color: #0f172a;
-    padding: 6px 12px;
-    font-size: 14px;
+    padding: 1px 6px;
+    font-size: 13.3333px;
 }
 input, textarea, select {
     display: inline-block;
@@ -72,8 +135,40 @@ input, textarea, select {
     border: 1px solid #cbd5e1;
     background-color: #ffffff;
     color: #0f172a;
-    padding: 6px 10px;
-    font-size: 14px;
+    padding: 1px 2px;
+    font-size: 13.3333px;
+}
+input[type="checkbox"], input[type="radio"] {
+    width: 13px;
+    height: 13px;
+    padding: 0;
+    margin: 3px 3px 3px 4px;
+}
+table {
+    display: table;
+    box-sizing: border-box;
+    border-collapse: separate;
+    border-spacing: 2px;
+}
+thead {
+    display: table-header-group;
+}
+tbody {
+    display: table-row-group;
+}
+tfoot {
+    display: table-footer-group;
+}
+tr {
+    display: table-row;
+}
+td, th {
+    display: table-cell;
+    padding: 1px;
+}
+th {
+    font-weight: 700;
+    text-align: center;
 }
 "#;
 
@@ -121,6 +216,7 @@ pub struct StyleEngine {
     pub url_extra: UrlExtraData,
     pub snapshots: SnapshotMap,
     pub animations: DocumentAnimationSet,
+    pub animation_time_secs: f64,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub dpr: f32,
@@ -157,6 +253,7 @@ impl StyleEngine {
             url_extra,
             snapshots: SnapshotMap::new(),
             animations: DocumentAnimationSet::default(),
+            animation_time_secs: 0.0,
             viewport_width: width,
             viewport_height: height,
             dpr,
@@ -236,6 +333,99 @@ impl StyleEngine {
         true
     }
 
+    /// Advances the CSS animation/transition clock to `secs` (in seconds) and updates
+    /// active `DocumentAnimationSet` states (`Pending -> Running -> Finished`).
+    pub fn set_animation_time(&mut self, secs: f64) {
+        self.animation_time_secs = secs;
+        self.tick_animations_to(secs);
+    }
+
+    fn tick_animations_to(&self, now: f64) -> bool {
+        let mut any_active_or_changed = false;
+        let mut sets = self.animations.sets.write();
+        for set in sets.values_mut() {
+            for anim in &mut set.animations {
+                if anim.state == AnimationState::Pending && now >= anim.started_at {
+                    anim.state = AnimationState::Running;
+                    set.dirty = true;
+                    any_active_or_changed = true;
+                }
+                if anim.state == AnimationState::Running {
+                    any_active_or_changed = true;
+                    while anim.iterate_if_necessary(now) {}
+                    if anim.has_ended(now) {
+                        anim.state = AnimationState::Finished;
+                        set.dirty = true;
+                    }
+                }
+            }
+            for tr in &mut set.transitions {
+                if tr.state == AnimationState::Pending && now >= tr.start_time {
+                    tr.state = AnimationState::Running;
+                    set.dirty = true;
+                    any_active_or_changed = true;
+                }
+                if tr.state == AnimationState::Running {
+                    any_active_or_changed = true;
+                    if tr.has_ended(now) {
+                        tr.state = AnimationState::Finished;
+                        set.dirty = true;
+                    }
+                }
+            }
+        }
+        any_active_or_changed
+    }
+
+    /// Returns `true` if any element in the document has a running or pending CSS animation or transition.
+    pub fn has_active_animations(&self) -> bool {
+        let sets = self.animations.sets.read();
+        sets.values().any(|s| s.needs_animation_ticks())
+    }
+
+    /// Advances all finite CSS animations/transitions past their completion time and re-resolves
+    /// styles so static/offscreen renders capture settled end states (matching browsers waiting
+    /// for `document.getAnimations()` to finish). Returns `true` if any styles were re-resolved.
+    pub fn finish_finite_animations(&mut self, dom: &mut Dom) -> bool {
+        let max_end = {
+            let sets = self.animations.sets.read();
+            let mut max_end: Option<f64> = None;
+            for set in sets.values() {
+                for anim in &set.animations {
+                    if !matches!(anim.state, AnimationState::Running | AnimationState::Pending) {
+                        continue;
+                    }
+                    if let KeyframesIterationState::Finite(current, max) = anim.iteration_state {
+                        let remaining = (max - current).max(0.0);
+                        let end = anim.started_at + anim.duration * remaining;
+                        if end.is_finite() {
+                            max_end = Some(max_end.map_or(end, |prev| prev.max(end)));
+                        }
+                    }
+                }
+                for tr in &set.transitions {
+                    if !matches!(tr.state, AnimationState::Running | AnimationState::Pending) {
+                        continue;
+                    }
+                    let end = tr.start_time + tr.property_animation.duration;
+                    if end.is_finite() {
+                        max_end = Some(max_end.map_or(end, |prev| prev.max(end)));
+                    }
+                }
+            }
+            max_end
+        };
+
+        let Some(end) = max_end else {
+            return false;
+        };
+        let target = end.max(self.animation_time_secs) + 0.01;
+        self.set_animation_time(target);
+        dom.mark_all_dirty();
+        self.resolve(dom);
+        true
+    }
+
     pub fn resolve(&mut self, dom: &mut Dom) {
         if !dom.pending_stylesheets.is_empty() {
             let pending = std::mem::take(&mut dom.pending_stylesheets);
@@ -254,7 +444,7 @@ impl StyleEngine {
             visited_styles_enabled: false,
             options: StyleSystemOptions::default(),
             guards,
-            current_time_for_animations: 0.0,
+            current_time_for_animations: self.animation_time_secs,
             traversal_flags: TraversalFlags::empty(),
             snapshot_map: &self.snapshots,
             animations: self.animations.clone(),
@@ -273,24 +463,41 @@ impl StyleEngine {
         }
         style::thread_state::exit(style::thread_state::ThreadState::LAYOUT);
 
-        sync_taffy_styles(dom, dom.html_id);
+        sync_taffy_styles(dom, dom.html_id, false);
     }
 }
 
-fn sync_taffy_styles(dom: &mut Dom, id: NodeId) {
+fn sync_taffy_styles(dom: &mut Dom, id: NodeId, parent_is_flex_or_grid: bool) {
     let children: Vec<NodeId> = match dom.nodes.get(id) {
         Some(n) => n.children.clone(),
         None => return,
     };
+    let mut is_flex_or_grid = false;
     if let Some(node) = dom.nodes.get_mut(id) {
         if matches!(node.kind, NodeKind::Element(_)) {
             if let Some(cv) = node.computed_values() {
-                node.taffy_style = stylo_taffy::to_taffy_style(&cv);
+                let mut taffy_style = stylo_taffy::to_taffy_style(&cv);
+                let display = cv.get_box().display;
+                is_flex_or_grid = matches!(
+                    display.inside(),
+                    DisplayInside::Flex | DisplayInside::Grid
+                );
+                // Inline-level elements (`inline`, `inline-block`, `inline-flex`, `inline-grid`)
+                // inside a block container shrink-wrap to their content when `width: auto`
+                // instead of stretching to 100% block width.
+                if !parent_is_flex_or_grid
+                    && !taffy_style.position.is_out_of_flow()
+                    && display.outside() == DisplayOutside::Inline
+                    && taffy_style.size.width.is_auto()
+                {
+                    taffy_style.size.width = taffy::Dimension::fit_content();
+                }
+                node.taffy_style = taffy_style;
             }
         }
     }
     for c in children {
-        sync_taffy_styles(dom, c);
+        sync_taffy_styles(dom, c, is_flex_or_grid);
     }
 }
 
@@ -425,5 +632,117 @@ mod tests {
             .resolve_to_absolute(&cv2.slow_clone_color())
             .to_color_space(style::color::ColorSpace::Srgb);
         assert!(bg2.components.0 < 0.1 && bg2.components.2 > 0.9);
+    }
+
+    #[test]
+    fn ua_defaults_cover_headings_lists_forms_tables_and_normal_line_height() {
+        let mut dom = Dom::new();
+        let mut engine = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+
+        let h1 = dom.create_element("h1");
+        let h2 = dom.create_element("h2");
+        let h3 = dom.create_element("h3");
+        let p = dom.create_element("p");
+        let ul = dom.create_element("ul");
+        let bq = dom.create_element("blockquote");
+        let strong = dom.create_element("strong");
+        let em = dom.create_element("em");
+        let a = dom.create_element("a");
+        let btn = dom.create_element("button");
+        let cb = dom.create_element("input");
+        dom.set_attribute(cb, "type", "checkbox");
+        let table = dom.create_element("table");
+        let thead = dom.create_element("thead");
+        let tr = dom.create_element("tr");
+        let th = dom.create_element("th");
+        let td = dom.create_element("td");
+
+        for el in [h1, h2, h3, p, ul, bq, strong, em, a, btn, cb, table] {
+            dom.append_child(dom.body_id, el);
+        }
+        dom.append_child(table, thead);
+        dom.append_child(thead, tr);
+        dom.append_child(tr, th);
+        dom.append_child(tr, td);
+
+        engine.resolve(&mut dom);
+
+        // html/body use line-height: normal (not 1.5)
+        assert_eq!(dom.get_computed_style_property(dom.body_id, "line-height"), "normal");
+
+        // Headings
+        assert_eq!(dom.get_computed_style_property(h1, "font-weight"), "700");
+        assert_eq!(dom.get_computed_style_property(h1, "font-size"), "32px");
+        assert_eq!(dom.get_computed_style_property(h2, "font-weight"), "700");
+        assert_eq!(dom.get_computed_style_property(h2, "font-size"), "24px");
+        assert_eq!(dom.get_computed_style_property(h3, "font-weight"), "700");
+
+        // Block/inline typography & spacing
+        assert_eq!(dom.get_computed_style_property(p, "margin-top"), "16px");
+        assert_eq!(dom.get_computed_style_property(ul, "padding-left"), "40px");
+        assert_eq!(dom.get_computed_style_property(bq, "margin-left"), "40px");
+        assert_eq!(dom.get_computed_style_property(strong, "font-weight"), "700");
+        assert_eq!(dom.get_computed_style_property(em, "font-style"), "italic");
+        assert_eq!(dom.get_computed_style_property(a, "text-decoration-line"), "underline");
+
+        // Compact button & 13x13 checkbox
+        assert_eq!(dom.get_computed_style_property(btn, "padding-top"), "1px");
+        assert_eq!(dom.get_computed_style_property(btn, "padding-left"), "6px");
+        assert_eq!(dom.get_computed_style_property(btn, "text-align"), "center");
+        assert_eq!(dom.get_computed_style_property(cb, "width"), "13px");
+        assert_eq!(dom.get_computed_style_property(cb, "height"), "13px");
+
+        // Tables
+        assert_eq!(dom.get_computed_style_property(table, "display"), "table");
+        assert_eq!(dom.get_computed_style_property(thead, "display"), "table-header-group");
+        assert_eq!(dom.get_computed_style_property(tr, "display"), "table-row");
+        assert_eq!(dom.get_computed_style_property(th, "display"), "table-cell");
+        assert_eq!(dom.get_computed_style_property(th, "font-weight"), "700");
+        assert_eq!(dom.get_computed_style_property(th, "text-align"), "center");
+        assert_eq!(dom.get_computed_style_property(td, "display"), "table-cell");
+    }
+
+    #[test]
+    fn keyframes_animation_advances_and_finishes_finite_animations() {
+        let mut dom = Dom::new();
+        let mut engine = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        engine.add_author_stylesheet(
+            r#"
+            @keyframes slide-in {
+                from { transform: translateX(100%); opacity: 0; }
+                to { transform: translateX(0); opacity: 1; }
+            }
+            .toast {
+                width: 320px;
+                height: 60px;
+                animation: slide-in 0.3s ease-out;
+            }
+            "#,
+        );
+        let toast = dom.create_element("div");
+        dom.set_attribute(toast, "class", "toast");
+        dom.append_child(dom.body_id, toast);
+
+        // At t = 0.0, entrance animation starts at `from` (opacity 0).
+        engine.resolve(&mut dom);
+        let op0 = dom.node(toast).unwrap().computed_values().unwrap().get_effects().opacity;
+        assert!(op0 < 0.05, "expected toast opacity ~0 at t=0, got {op0}");
+        assert!(engine.has_active_animations());
+
+        // Mid-animation at t = 0.15s: opacity should interpolate between 0 and 1.
+        engine.set_animation_time(0.15);
+        dom.mark_all_dirty();
+        engine.resolve(&mut dom);
+        let op_mid = dom.node(toast).unwrap().computed_values().unwrap().get_effects().opacity;
+        assert!(
+            op_mid > 0.1 && op_mid < 0.99,
+            "expected interpolated opacity at t=0.15s, got {op_mid}"
+        );
+
+        // Advancing past finite duration settles toast visibly at opacity 1.0.
+        assert!(engine.finish_finite_animations(&mut dom));
+        let op_end = dom.node(toast).unwrap().computed_values().unwrap().get_effects().opacity;
+        assert!((op_end - 1.0).abs() < 0.01, "expected settled opacity 1.0, got {op_end}");
+        assert!(!engine.has_active_animations());
     }
 }
