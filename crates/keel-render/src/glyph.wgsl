@@ -7,6 +7,7 @@ struct GpuLayer {
     transform_opacity: vec4<f32>, // dx, dy, opacity, clip_enabled
     clip_rect: vec4<f32>,         // min_x, min_y, max_x, max_y (CSS px)
     clip_radii: vec4<f32>,        // tl, tr, br, bl (CSS px)
+    affine: vec4<f32>,            // m00, m01, m10, m11
 }
 
 @group(0) @binding(0)
@@ -48,7 +49,11 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: GlyphInstance) -> VsOut {
     let c = corners[vid];
     let max_idx = arrayLength(&layers) - 1u;
     let layer = layers[min(inst.layer_id, max_idx)];
-    let pos = inst.bounds.xy + layer.transform_opacity.xy + c * inst.bounds.zw;
+    let raw_pos = inst.bounds.xy + c * inst.bounds.zw;
+    let pos = vec2<f32>(
+        layer.affine.x * raw_pos.x + layer.affine.y * raw_pos.y + layer.transform_opacity.x,
+        layer.affine.z * raw_pos.x + layer.affine.w * raw_pos.y + layer.transform_opacity.y,
+    );
     let ndc = vec2<f32>(
         (pos.x / u.viewport.x) * 2.0 - 1.0,
         1.0 - (pos.y / u.viewport.y) * 2.0,

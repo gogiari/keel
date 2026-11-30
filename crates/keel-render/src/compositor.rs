@@ -67,9 +67,57 @@ impl CompositorLayer {
             base_scroll_offset: [0.0, 0.0],
         }
     }
+
+    /// Constructs an unclipped 2D affine transform layer (`[m00, m01, m10, m11, tx, ty]`).
+    ///
+    /// For unclipped transform layers (`clip_rect == None`), the 2x2 linear matrix is stored
+    /// in `clip_radii` (`[m00, m01, m10, m11]`) and translation in `translate` (`[tx, ty]`),
+    /// keeping `CompositorLayer`'s field layout backward-compatible across crates.
+    pub fn with_affine(
+        node_id: NodeId,
+        viewport_rect: Rect,
+        parent_layer: u32,
+        affine: [f32; 6],
+    ) -> Self {
+        let is_zero_scale = affine[0].abs() < 1e-6
+            && affine[1].abs() < 1e-6
+            && affine[2].abs() < 1e-6
+            && affine[3].abs() < 1e-6;
+        Self {
+            node_id,
+            scroll_offset: [0.0, 0.0],
+            max_scroll: [0.0, 0.0],
+            clip_rect: None,
+            clip_radii: if is_zero_scale {
+                [0.0; 4]
+            } else {
+                [affine[0], affine[1], affine[2], affine[3]]
+            },
+            translate: [affine[4], affine[5]],
+            opacity: if is_zero_scale { 0.0 } else { 1.0 },
+            viewport_rect,
+            parent_layer,
+            base_scroll_offset: [0.0, 0.0],
+        }
+    }
+
+    /// Returns this layer's local 2x2 linear matrix `[m00, m01, m10, m11]`.
+    #[inline]
+    pub fn local_linear_matrix(&self) -> [f32; 4] {
+        if self.clip_rect.is_none()
+            && (self.clip_radii[0] != 0.0
+                || self.clip_radii[1] != 0.0
+                || self.clip_radii[2] != 0.0
+                || self.clip_radii[3] != 0.0)
+        {
+            self.clip_radii
+        } else {
+            [1.0, 0.0, 0.0, 1.0]
+        }
+    }
 }
 
-/// 48-byte GPU storage buffer element matching `struct GpuLayer` in `quad.wgsl` and `glyph.wgsl`.
+/// 64-byte GPU storage buffer element matching `struct GpuLayer` in `quad.wgsl` and `glyph.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
 pub struct GpuLayer {
@@ -79,6 +127,8 @@ pub struct GpuLayer {
     pub clip_rect: [f32; 4],
     /// `[tl, tr, br, bl]` corner radii of `clip_rect` in CSS pixels.
     pub clip_radii: [f32; 4],
+    /// 2x2 affine linear part `[m00, m01, m10, m11]` (identity `[1.0, 0.0, 0.0, 1.0]`).
+    pub affine: [f32; 4],
 }
 
 impl GpuLayer {
@@ -86,6 +136,7 @@ impl GpuLayer {
         transform_opacity: [0.0, 0.0, 1.0, 0.0],
         clip_rect: [0.0, 0.0, 0.0, 0.0],
         clip_radii: [0.0, 0.0, 0.0, 0.0],
+        affine: [1.0, 0.0, 0.0, 1.0],
     };
 }
 
@@ -124,14 +175,15 @@ fn intersect_clip_radii(a: Rect, a_radii: [f32; 4], b: Rect, b_radii: [f32; 4], 
 }
 
 /// Flattens a hierarchical `CompositorLayer` slice (where `parent_layer < index`) into
-/// resolved GPU layer uniforms with inherited translation, opacity, and intersected clip rects.
+/// resolved GPU layer uniforms with inherited 2D affine transforms, translation, opacity,
+/// and intersected clip rects.
 pub fn pack_gpu_layers(layers: &[CompositorLayer]) -> Vec<GpuLayer> {
     if layers.is_empty() {
         return vec![GpuLayer::IDENTITY];
     }
 
     let count = layers.len().min(MAX_COMPOSITOR_LAYERS);
-    let mut resolved_offsets: Vec<(f32, f32)> = Vec::with_capacity(count);
+    let mut resolved_matrices: Vec<[f32; 6]> = Vec::with_capacity(count);
     let mut resolved_opacity: Vec<f32> = Vec::with_capacity(count);
     let mut resolved_clips: Vec<Option<(Rect, [f32; 4])>> = Vec::with_capacity(count);
     let mut out = Vec::with_capacity(count);
@@ -139,22 +191,53 @@ pub fn pack_gpu_layers(layers: &[CompositorLayer]) -> Vec<GpuLayer> {
     for (i, layer) in layers.iter().take(count).enumerate() {
         let own_dx = layer.translate[0] - (layer.scroll_offset[0] - layer.base_scroll_offset[0]);
         let own_dy = layer.translate[1] - (layer.scroll_offset[1] - layer.base_scroll_offset[1]);
+        let own_lin = layer.local_linear_matrix();
         let own_op = layer.opacity.clamp(0.0, 1.0);
 
-        let (total_dx, total_dy, total_op, eff_clip) =
+        let (total_m, total_op, eff_clip) =
             if i > 0 && (layer.parent_layer as usize) < i {
                 let p = layer.parent_layer as usize;
-                let (pdx, pdy) = resolved_offsets[p];
+                let pm = resolved_matrices[p];
                 let pop = resolved_opacity[p];
                 let pclip = resolved_clips[p];
 
+                // Compose parent * own 2x3 affine matrices:
+                // M = [pm00*om00 + pm01*om10, pm00*om01 + pm01*om11,
+                //      pm10*om00 + pm11*om10, pm10*om01 + pm11*om11,
+                //      pm00*odx  + pm01*ody + ptx, pm10*odx + pm11*ody + pty]
+                let m00 = pm[0] * own_lin[0] + pm[1] * own_lin[2];
+                let m01 = pm[0] * own_lin[1] + pm[1] * own_lin[3];
+                let m10 = pm[2] * own_lin[0] + pm[3] * own_lin[2];
+                let m11 = pm[2] * own_lin[1] + pm[3] * own_lin[3];
+                let tx = pm[0] * own_dx + pm[1] * own_dy + pm[4];
+                let ty = pm[2] * own_dx + pm[3] * own_dy + pm[5];
+
                 let shifted_own_clip = layer.clip_rect.map(|r| {
+                    // Transform clip rect axis-aligned bounding box by parent affine matrix.
+                    let corners = [
+                        (r.x, r.y),
+                        (r.x + r.width, r.y),
+                        (r.x, r.y + r.height),
+                        (r.x + r.width, r.y + r.height),
+                    ];
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for (cx, cy) in corners {
+                        let wx = pm[0] * cx + pm[1] * cy + pm[4];
+                        let wy = pm[2] * cx + pm[3] * cy + pm[5];
+                        min_x = min_x.min(wx);
+                        min_y = min_y.min(wy);
+                        max_x = max_x.max(wx);
+                        max_y = max_y.max(wy);
+                    }
                     (
                         Rect {
-                            x: r.x + pdx,
-                            y: r.y + pdy,
-                            width: r.width,
-                            height: r.height,
+                            x: min_x,
+                            y: min_y,
+                            width: (max_x - min_x).max(0.0),
+                            height: (max_y - min_y).max(0.0),
                         },
                         layer.clip_radii,
                     )
@@ -169,22 +252,16 @@ pub fn pack_gpu_layers(layers: &[CompositorLayer]) -> Vec<GpuLayer> {
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
-                (
-                    pdx + own_dx,
-                    pdy + own_dy,
-                    (pop * own_op).clamp(0.0, 1.0),
-                    eff_clip,
-                )
+                ([m00, m01, m10, m11, tx, ty], (pop * own_op).clamp(0.0, 1.0), eff_clip)
             } else {
                 (
-                    own_dx,
-                    own_dy,
+                    [own_lin[0], own_lin[1], own_lin[2], own_lin[3], own_dx, own_dy],
                     own_op,
                     layer.clip_rect.map(|r| (r, layer.clip_radii)),
                 )
             };
 
-        resolved_offsets.push((total_dx, total_dy));
+        resolved_matrices.push(total_m);
         resolved_opacity.push(total_op);
         resolved_clips.push(eff_clip);
 
@@ -193,9 +270,10 @@ pub fn pack_gpu_layers(layers: &[CompositorLayer]) -> Vec<GpuLayer> {
             None => (0.0, [0.0, 0.0, 0.0, 0.0], [0.0; 4]),
         };
         out.push(GpuLayer {
-            transform_opacity: [total_dx, total_dy, total_op, clip_enabled],
+            transform_opacity: [total_m[4], total_m[5], total_op, clip_enabled],
             clip_rect,
             clip_radii,
+            affine: [total_m[0], total_m[1], total_m[2], total_m[3]],
         });
     }
 
@@ -278,7 +356,7 @@ mod tests {
 
     #[test]
     fn gpu_layer_alignment_and_nested_rounded_clip_preservation() {
-        assert_eq!(std::mem::size_of::<GpuLayer>(), 48);
+        assert_eq!(std::mem::size_of::<GpuLayer>(), 64);
         assert_eq!(std::mem::size_of::<GpuLayer>() % 16, 0);
 
         let root = CompositorLayer::root(

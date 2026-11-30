@@ -91,6 +91,11 @@ impl ElementNode {
             .find(|a| a.raw_name.eq_ignore_ascii_case(name))
             .map(|a| a.value.as_str())
     }
+
+    #[inline]
+    pub fn is_checked(&self) -> bool {
+        self.state.contains(ElementState::CHECKED) || self.get_attr("checked").is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -202,6 +207,17 @@ impl Node {
         }
         let borrow = self.stylo_data.borrow();
         borrow.styles.get_primary().cloned()
+    }
+
+    pub fn pseudo_computed_values(
+        &self,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> Option<ServoArc<style::properties::ComputedValues>> {
+        if !self.flag(FLAG_HAS_STYLO_DATA) {
+            return None;
+        }
+        let borrow = self.stylo_data.borrow();
+        borrow.styles.pseudos.get(pseudo).cloned()
     }
 }
 

@@ -7,6 +7,7 @@ use parley::{
     GenericFamily, InlineBox, InlineBoxKind, Layout as ParleyLayout, LineHeight,
     PositionedLayoutItem, StyleProperty, VerticalAlign,
 };
+use std::collections::HashMap;
 use std::ops::Range;
 use style::color::ColorSpace;
 use style::properties::ComputedValues;
@@ -15,7 +16,8 @@ use style::values::computed::font::FontStyle as StyloFontStyle;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::values::specified::font::FontOpticalSizing as StyloFontOpticalSizing;
 use style::values::specified::text::{
-    TextAlignKeyword, TextDecorationLine, TextTransformCase, WhiteSpaceCollapse,
+    TextAlignKeyword, TextDecorationLine, TextOverflowSide, TextTransformCase, TextWrapMode,
+    WhiteSpaceCollapse,
 };
 use taffy::Display;
 
@@ -81,7 +83,8 @@ pub(crate) struct TextStyleSpec {
     pub underline: bool,
     pub strikethrough: bool,
     pub deco_color: [u8; 4],
-    pub collapse_whitespace: bool,
+    pub white_space_collapse: WhiteSpaceCollapse,
+    pub text_wrap_mode: TextWrapMode,
     pub families: Vec<FontFamilyName<'static>>,
     pub font_variations: Vec<FontVariation>,
 }
@@ -99,7 +102,8 @@ impl Default for TextStyleSpec {
             underline: false,
             strikethrough: false,
             deco_color: [15, 23, 42, 255],
-            collapse_whitespace: true,
+            white_space_collapse: WhiteSpaceCollapse::Collapse,
+            text_wrap_mode: TextWrapMode::Wrap,
             families: vec![FontFamilyName::Generic(GenericFamily::SansSerif)],
             font_variations: vec![FontVariation::new(Tag::from_bytes(*b"opsz"), 16.0)],
         }
@@ -159,10 +163,8 @@ pub(crate) fn text_style_from_cv(cv: &ComputedValues) -> TextStyleSpec {
         .resolve(Length::new(font_size))
         .px();
     let text_transform = inherited_text.text_transform.case();
-    let collapse_whitespace = matches!(
-        inherited_text.white_space_collapse,
-        WhiteSpaceCollapse::Collapse
-    );
+    let white_space_collapse = inherited_text.white_space_collapse;
+    let text_wrap_mode = inherited_text.text_wrap_mode;
     let deco_line = cv.get_text().text_decoration_line;
     let underline = deco_line.contains(TextDecorationLine::UNDERLINE);
     let strikethrough = deco_line.contains(TextDecorationLine::LINE_THROUGH);
@@ -196,7 +198,8 @@ pub(crate) fn text_style_from_cv(cv: &ComputedValues) -> TextStyleSpec {
         underline,
         strikethrough,
         deco_color,
-        collapse_whitespace,
+        white_space_collapse,
+        text_wrap_mode,
         families,
         font_variations,
     }
@@ -271,37 +274,122 @@ pub(crate) fn apply_text_transform_with_state(
     }
 }
 
-pub(crate) fn collapse_html_whitespace(input: &str, collapse: bool) -> String {
-    if !collapse {
+pub(crate) fn ellipsis_string_for_node(dom: &Dom, node_id: NodeId) -> Option<String> {
+    let mut cur = Some(node_id);
+    while let Some(pid) = cur {
+        if let Some(cv) = dom.nodes[pid].computed_values() {
+            let overflow_x = cv.get_box().overflow_x;
+            let clips_x = overflow_x != style::values::specified::box_::Overflow::Visible;
+            let nowrap = cv.get_inherited_text().text_wrap_mode == TextWrapMode::Nowrap;
+            if clips_x && nowrap {
+                return match &cv.get_text().text_overflow.second {
+                    TextOverflowSide::Ellipsis => Some("\u{2026}".to_string()),
+                    TextOverflowSide::String(s) => Some(s.as_ref().to_string()),
+                    TextOverflowSide::Clip => None,
+                };
+            }
+            return None;
+        }
+        cur = dom.nodes[pid].parent;
+    }
+    None
+}
+
+pub(crate) fn is_nowrap_for_node(dom: &Dom, node_id: NodeId) -> bool {
+    text_style_for_node(dom, node_id).text_wrap_mode == TextWrapMode::Nowrap
+}
+
+fn normalize_newlines(input: &str) -> String {
+    if !input.contains('\r') {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
-    let mut prev_space = true;
-    for ch in input.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
             }
+            out.push('\n');
         } else {
             out.push(ch);
-            prev_space = false;
         }
-    }
-    if out.ends_with(' ') {
-        out.pop();
     }
     out
 }
 
+pub(crate) fn collapse_whitespace_with_mode(
+    input: &str,
+    mode: WhiteSpaceCollapse,
+    prev_space: &mut bool,
+) -> String {
+    match mode {
+        WhiteSpaceCollapse::Collapse => {
+            let mut out = String::with_capacity(input.len());
+            for ch in input.chars() {
+                if ch.is_ascii_whitespace() {
+                    if !*prev_space {
+                        out.push(' ');
+                        *prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    *prev_space = false;
+                }
+            }
+            out
+        }
+        WhiteSpaceCollapse::PreserveBreaks => {
+            let normalized = normalize_newlines(input);
+            let mut out = String::with_capacity(normalized.len());
+            for ch in normalized.chars() {
+                if ch == '\n' {
+                    if out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push('\n');
+                    *prev_space = true;
+                } else if ch == ' ' || ch == '\t' || ch == '\x0c' {
+                    if !*prev_space {
+                        out.push(' ');
+                        *prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    *prev_space = false;
+                }
+            }
+            out
+        }
+        WhiteSpaceCollapse::Preserve
+        | WhiteSpaceCollapse::BreakSpaces
+        | WhiteSpaceCollapse::PreserveSpaces => {
+            let normalized = normalize_newlines(input);
+            if let Some(last) = normalized.chars().last() {
+                *prev_space = last == '\n';
+            }
+            normalized
+        }
+    }
+}
+
 pub(crate) fn prepare_leaf_text(raw: &str, spec: &TextStyleSpec, trim_edges: bool) -> String {
-    let collapsed = if spec.collapse_whitespace && trim_edges {
-        collapse_html_whitespace(raw, true)
+    let processed = if !trim_edges {
+        normalize_newlines(raw)
     } else {
-        raw.to_string()
+        let mut prev_space = true;
+        let mut s = collapse_whitespace_with_mode(raw, spec.white_space_collapse, &mut prev_space);
+        if matches!(
+            spec.white_space_collapse,
+            WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
+        ) && s.ends_with(' ')
+        {
+            s.pop();
+        }
+        s
     };
     let mut at_word_start = true;
-    apply_text_transform_with_state(&collapsed, spec.text_transform, &mut at_word_start)
+    apply_text_transform_with_state(&processed, spec.text_transform, &mut at_word_start)
 }
 
 #[derive(Clone, Debug)]
@@ -320,6 +408,16 @@ pub(crate) struct InlineSpanRange {
     pub bdr_b: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtomicInlineMetric {
+    pub width: f32,
+    pub height: f32,
+    pub margin_left: f32,
+    pub margin_right: f32,
+    pub margin_top: f32,
+    pub margin_bottom: f32,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct IfcBuildPlan {
     pub text: String,
@@ -327,6 +425,98 @@ pub(crate) struct IfcBuildPlan {
     pub style_ranges: Vec<(Range<usize>, TextStyleSpec)>,
     pub inline_boxes: Vec<InlineBox>,
     pub spans: Vec<InlineSpanRange>,
+    pub atomics: HashMap<NodeId, AtomicInlineMetric>,
+    pub folded_pseudos: Vec<(NodeId, bool)>,
+}
+
+/// Extracts generated text content from a `::before` or `::after` pseudo-element's
+/// `ComputedValues`. Returns `None` for `content: none` / `content: normal` / `display: none`.
+pub fn extract_pseudo_content_text(cv: &ComputedValues) -> Option<String> {
+    use style::values::generics::counters::{GenericContent, GenericContentItem};
+    if cv.get_box().display.is_none() {
+        return None;
+    }
+    match &cv.get_counters().content {
+        GenericContent::None | GenericContent::Normal => None,
+        GenericContent::Items(items) => {
+            let mut out = String::new();
+            let limit = items.alt_start.min(items.items.len());
+            for item in &items.items[..limit] {
+                match item {
+                    GenericContentItem::String(s) => out.push_str(s.as_ref()),
+                    GenericContentItem::OpenQuote => out.push('\u{201C}'),
+                    GenericContentItem::CloseQuote => out.push('\u{201D}'),
+                    _ => {}
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Returns `Some((text, cv))` if `id` has an in-flow `display: inline` `::before`/`::after`
+/// pseudo-element with non-empty text content that can be folded directly into an IFC text run.
+pub(crate) fn inline_inflow_pseudo_text(
+    dom: &Dom,
+    id: NodeId,
+    is_after: bool,
+) -> Option<(String, TextStyleSpec)> {
+    let node = dom.nodes.get(id)?;
+    let pseudo = if is_after {
+        style::selector_parser::PseudoElement::After
+    } else {
+        style::selector_parser::PseudoElement::Before
+    };
+    let cv = node.pseudo_computed_values(&pseudo)?;
+    let box_s = cv.get_box();
+    let is_oof = matches!(
+        box_s.position,
+        style::properties::longhands::position::computed_value::T::Absolute
+            | style::properties::longhands::position::computed_value::T::Fixed
+    );
+    if is_oof {
+        return None;
+    }
+    if box_s.display.outside() != DisplayOutside::Inline
+        || box_s.display.inside() != DisplayInside::Flow
+    {
+        return None;
+    }
+    let text = extract_pseudo_content_text(&cv)?;
+    if text.is_empty() {
+        return None;
+    }
+    Some((text, text_style_from_cv(&cv)))
+}
+
+/// Returns `true` for in-flow atomic inline-level elements (`inline-block`, `inline-flex`,
+/// `inline-grid`, `<input>`, `<button>`, `<select>`, `<textarea>`, `<svg>`, `<img>`).
+pub(crate) fn is_atomic_inline_element(dom: &Dom, id: NodeId) -> bool {
+    let Some(node) = dom.nodes.get(id) else {
+        return false;
+    };
+    let Some(el) = node.as_element() else {
+        return false;
+    };
+    if node.taffy_style.display == Display::None || node.taffy_style.position.is_out_of_flow() {
+        return false;
+    }
+    if el.raw_tag == "br" {
+        return false;
+    }
+    let Some(cv) = node.computed_values() else {
+        return false;
+    };
+    let disp = cv.get_box().display;
+    if disp.outside() != DisplayOutside::Inline {
+        return false;
+    }
+    disp.inside() != DisplayInside::Flow
+        || is_input_leaf(dom, id)
+        || matches!(
+            el.raw_tag.as_str(),
+            "input" | "textarea" | "select" | "button" | "svg" | "img"
+        )
 }
 
 fn is_pure_inline_element(dom: &Dom, id: NodeId) -> bool {
@@ -345,7 +535,12 @@ fn is_pure_inline_element(dom: &Dom, id: NodeId) -> bool {
     if el.raw_tag == "br" {
         return true;
     }
-    if is_input_leaf(dom, id) || matches!(el.raw_tag.as_str(), "input" | "textarea" | "select" | "button" | "svg" | "img") {
+    if is_input_leaf(dom, id)
+        || matches!(
+            el.raw_tag.as_str(),
+            "input" | "textarea" | "select" | "button" | "svg" | "img"
+        )
+    {
         return false;
     }
     let Some(cv) = node.computed_values() else {
@@ -355,12 +550,12 @@ fn is_pure_inline_element(dom: &Dom, id: NodeId) -> bool {
     if disp.outside() != DisplayOutside::Inline || disp.inside() != DisplayInside::Flow {
         return false;
     }
-    // Recursively ensure descendants are also pure inline / text / comment (no block/OOF inside).
+    // Recursively ensure descendants are pure inline, atomic inline, text, or comment (no block/OOF).
     for &c in &node.children {
         match &dom.nodes[c].kind {
             NodeKind::Text(_) | NodeKind::Comment(_) => {}
             NodeKind::Element(_) => {
-                if !is_pure_inline_element(dom, c) {
+                if !is_pure_inline_element(dom, c) && !is_atomic_inline_element(dom, c) {
                     return false;
                 }
             }
@@ -371,19 +566,25 @@ fn is_pure_inline_element(dom: &Dom, id: NodeId) -> bool {
 }
 
 /// Returns `true` when `id` is a block/table-cell container whose visible children form a
-/// mixed Inline Formatting Context (at least one inline element such as `<span>`, `<strong>`,
-/// `<a>`, or `<br>` alongside text/inline siblings, and no block or out-of-flow children).
+/// mixed Inline Formatting Context (inline elements such as `<span>`, `<strong>`, `<a>`, `<br>`,
+/// or inline-level atomic elements like `display: inline-block` / `<input type="checkbox">`
+/// alongside siblings, and no block or out-of-flow children).
 pub(crate) fn is_inline_formatting_context(dom: &Dom, id: NodeId) -> bool {
     let Some(node) = dom.nodes.get(id) else {
         return false;
     };
-    if !matches!(node.kind, NodeKind::Element(_)) || node.children.is_empty() {
+    if !matches!(node.kind, NodeKind::Element(_)) {
         return false;
     }
     if !matches!(node.taffy_style.display, Display::Block | Display::FlowRoot) {
         return false;
     }
     if is_input_leaf(dom, id) {
+        return false;
+    }
+    let has_own_inline_pseudo = inline_inflow_pseudo_text(dom, id, false).is_some()
+        || inline_inflow_pseudo_text(dom, id, true).is_some();
+    if node.children.is_empty() && !has_own_inline_pseudo {
         return false;
     }
     if let Some(cv) = node.computed_values() {
@@ -398,23 +599,60 @@ pub(crate) fn is_inline_formatting_context(dom: &Dom, id: NodeId) -> bool {
             return false;
         }
     }
-    let mut has_inline_el = false;
+    let mut has_pure_inline = has_own_inline_pseudo;
+    let mut atomic_count = 0usize;
+    let mut has_non_empty_text = false;
     for &c in &node.children {
         match &dom.nodes[c].kind {
-            NodeKind::Text(_) | NodeKind::Comment(_) => {}
+            NodeKind::Text(s) => {
+                if !s.trim().is_empty() {
+                    has_non_empty_text = true;
+                }
+            }
+            NodeKind::Comment(_) => {}
             NodeKind::Element(_) => {
                 if dom.nodes[c].taffy_style.display == Display::None {
                     continue;
                 }
-                if !is_pure_inline_element(dom, c) {
+                if is_pure_inline_element(dom, c) {
+                    has_pure_inline = true;
+                } else if is_atomic_inline_element(dom, c) {
+                    atomic_count += 1;
+                } else {
                     return false;
                 }
-                has_inline_el = true;
             }
             NodeKind::Document => return false,
         }
     }
-    has_inline_el
+    has_pure_inline
+        || atomic_count >= 2
+        || (atomic_count == 1 && has_non_empty_text)
+}
+
+/// Collects all atomic inline-level descendants inside an IFC container in DOM order.
+pub(crate) fn collect_ifc_atomic_children(dom: &Dom, container_id: NodeId) -> Vec<NodeId> {
+    fn walk(dom: &Dom, id: NodeId, out: &mut Vec<NodeId>) {
+        let Some(node) = dom.nodes.get(id) else {
+            return;
+        };
+        for &c in &node.children {
+            let Some(cn) = dom.nodes.get(c) else {
+                continue;
+            };
+            if !matches!(cn.kind, NodeKind::Element(_)) || cn.taffy_style.display == Display::None {
+                continue;
+            }
+            if is_atomic_inline_element(dom, c) {
+                out.push(c);
+            } else if is_pure_inline_element(dom, c) {
+                walk(dom, c, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dom, container_id, &mut out);
+    out
 }
 
 fn resolve_inline_box_edges(cv: &ComputedValues) -> ([f32; 4], [f32; 4], [f32; 4]) {
@@ -450,24 +688,107 @@ fn resolve_inline_box_edges(cv: &ComputedValues) -> ([f32; 4], [f32; 4], [f32; 4
     (pad, bdr, mar)
 }
 
-pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
+pub(crate) const INLINE_BOX_KIND_MASK: u64 = 3;
+pub(crate) const INLINE_BOX_KIND_SPAN_LEAD: u64 = 0;
+pub(crate) const INLINE_BOX_KIND_SPAN_TRAIL: u64 = 1;
+pub(crate) const INLINE_BOX_KIND_ATOMIC: u64 = 2;
+
+fn vertical_align_for_atomic(dom: &Dom, id: NodeId) -> VerticalAlign {
+    let is_check_or_radio = dom.nodes[id].as_element().is_some_and(|el| {
+        el.raw_tag == "input"
+            && matches!(
+                el.get_attr("type")
+                    .map(|t| t.to_ascii_lowercase())
+                    .as_deref(),
+                Some("checkbox" | "radio")
+            )
+    });
+    if let Some(cv) = dom.nodes[id].computed_values() {
+        use style::values::generics::box_::BaselineShiftKeyword;
+        use style::values::specified::box_::AlignmentBaseline;
+        let box_s = cv.get_box();
+        if let style::values::generics::box_::GenericBaselineShift::Keyword(kw) = box_s.baseline_shift
+        {
+            match kw {
+                BaselineShiftKeyword::Top => return VerticalAlign::TOP,
+                BaselineShiftKeyword::Bottom => return VerticalAlign::BOTTOM,
+                BaselineShiftKeyword::Sub => return VerticalAlign::SUB,
+                BaselineShiftKeyword::Super => return VerticalAlign::SUPER,
+                BaselineShiftKeyword::Center => return VerticalAlign::MIDDLE,
+            }
+        }
+        match box_s.alignment_baseline {
+            AlignmentBaseline::Middle => return VerticalAlign::MIDDLE,
+            AlignmentBaseline::TextTop => return VerticalAlign::TEXT_TOP,
+            AlignmentBaseline::TextBottom => return VerticalAlign::TEXT_BOTTOM,
+            _ => {}
+        }
+    }
+    if is_check_or_radio {
+        VerticalAlign::MIDDLE
+    } else {
+        VerticalAlign::BASELINE
+    }
+}
+
+pub(crate) fn build_ifc_plan(
+    dom: &Dom,
+    container_id: NodeId,
+    atomics: HashMap<NodeId, AtomicInlineMetric>,
+) -> IfcBuildPlan {
     let default_style = text_style_for_node(dom, container_id);
     let mut text = String::new();
     let mut style_ranges: Vec<(Range<usize>, TextStyleSpec)> = Vec::new();
     let mut inline_boxes: Vec<InlineBox> = Vec::new();
     let mut spans: Vec<InlineSpanRange> = Vec::new();
+    let mut folded_pseudos: Vec<(NodeId, bool)> = Vec::new();
     let mut prev_was_space = true;
     let mut at_word_start = true;
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_pseudo_text(
+        raw: &str,
+        mut p_style: TextStyleSpec,
+        inherited_style: &TextStyleSpec,
+        text: &mut String,
+        style_ranges: &mut Vec<(Range<usize>, TextStyleSpec)>,
+        prev_was_space: &mut bool,
+        at_word_start: &mut bool,
+    ) {
+        if inherited_style.underline && !p_style.underline {
+            p_style.underline = true;
+            p_style.deco_color = inherited_style.deco_color;
+        }
+        if inherited_style.strikethrough && !p_style.strikethrough {
+            p_style.strikethrough = true;
+            p_style.deco_color = inherited_style.deco_color;
+        }
+        let start = text.len();
+        let processed = collapse_whitespace_with_mode(
+            raw,
+            p_style.white_space_collapse,
+            prev_was_space,
+        );
+        let transformed =
+            apply_text_transform_with_state(&processed, p_style.text_transform, at_word_start);
+        text.push_str(&transformed);
+        let end = text.len();
+        if end > start {
+            style_ranges.push((start..end, p_style));
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn walk_inline(
         dom: &Dom,
         id: NodeId,
         inherited_style: &TextStyleSpec,
+        atomics: &HashMap<NodeId, AtomicInlineMetric>,
         text: &mut String,
         style_ranges: &mut Vec<(Range<usize>, TextStyleSpec)>,
         inline_boxes: &mut Vec<InlineBox>,
         spans: &mut Vec<InlineSpanRange>,
+        folded_pseudos: &mut Vec<(NodeId, bool)>,
         prev_was_space: &mut bool,
         at_word_start: &mut bool,
     ) {
@@ -481,36 +802,17 @@ pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
                     return;
                 }
                 let start = text.len();
-                if inherited_style.collapse_whitespace {
-                    let mut collapsed = String::with_capacity(raw.len());
-                    for ch in raw.chars() {
-                        if ch.is_ascii_whitespace() {
-                            if !*prev_was_space {
-                                collapsed.push(' ');
-                                *prev_was_space = true;
-                            }
-                        } else {
-                            collapsed.push(ch);
-                            *prev_was_space = false;
-                        }
-                    }
-                    let transformed = apply_text_transform_with_state(
-                        &collapsed,
-                        inherited_style.text_transform,
-                        at_word_start,
-                    );
-                    text.push_str(&transformed);
-                } else {
-                    let transformed = apply_text_transform_with_state(
-                        raw,
-                        inherited_style.text_transform,
-                        at_word_start,
-                    );
-                    text.push_str(&transformed);
-                    if let Some(last) = transformed.chars().last() {
-                        *prev_was_space = last.is_ascii_whitespace();
-                    }
-                }
+                let processed = collapse_whitespace_with_mode(
+                    raw,
+                    inherited_style.white_space_collapse,
+                    prev_was_space,
+                );
+                let transformed = apply_text_transform_with_state(
+                    &processed,
+                    inherited_style.text_transform,
+                    at_word_start,
+                );
+                text.push_str(&transformed);
                 let end = text.len();
                 if end > start {
                     style_ranges.push((start..end, inherited_style.clone()));
@@ -520,8 +822,28 @@ pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
                 if node.taffy_style.display == Display::None {
                     return;
                 }
+                if let Some(&m) = atomics.get(&id) {
+                    let idx = text.len();
+                    text.push('\u{FFFC}');
+                    inline_boxes.push(InlineBox {
+                        id: ((id as u64) << 2) | INLINE_BOX_KIND_ATOMIC,
+                        kind: InlineBoxKind::InFlow,
+                        index: idx,
+                        width: (m.width + m.margin_left + m.margin_right).max(0.0),
+                        height: (m.height + m.margin_top + m.margin_bottom).max(0.0),
+                        baseline: None,
+                        vertical_align: vertical_align_for_atomic(dom, id),
+                    });
+                    *prev_was_space = false;
+                    *at_word_start = true;
+                    return;
+                }
                 if el.raw_tag == "br" {
-                    if inherited_style.collapse_whitespace && text.ends_with(' ') {
+                    if matches!(
+                        inherited_style.white_space_collapse,
+                        WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
+                    ) && text.ends_with(' ')
+                    {
                         text.pop();
                         let new_len = text.len();
                         for (r, _) in style_ranges.iter_mut() {
@@ -581,7 +903,7 @@ pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
                     let idx = text.len();
                     text.push('\u{FFFC}');
                     inline_boxes.push(InlineBox {
-                        id: (id as u64).wrapping_mul(2),
+                        id: ((id as u64) << 2) | INLINE_BOX_KIND_SPAN_LEAD,
                         kind: InlineBoxKind::InFlow,
                         index: idx,
                         width: lead_space,
@@ -608,15 +930,43 @@ pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
                     bdr_b: bdr[3],
                 });
 
+                if let Some((before_txt, before_style)) = inline_inflow_pseudo_text(dom, id, false) {
+                    folded_pseudos.push((id, false));
+                    push_pseudo_text(
+                        &before_txt,
+                        before_style,
+                        &el_style,
+                        text,
+                        style_ranges,
+                        prev_was_space,
+                        at_word_start,
+                    );
+                }
+
                 for &c in &node.children {
                     walk_inline(
                         dom,
                         c,
                         &el_style,
+                        atomics,
                         text,
                         style_ranges,
                         inline_boxes,
                         spans,
+                        folded_pseudos,
+                        prev_was_space,
+                        at_word_start,
+                    );
+                }
+
+                if let Some((after_txt, after_style)) = inline_inflow_pseudo_text(dom, id, true) {
+                    folded_pseudos.push((id, true));
+                    push_pseudo_text(
+                        &after_txt,
+                        after_style,
+                        &el_style,
+                        text,
+                        style_ranges,
                         prev_was_space,
                         at_word_start,
                     );
@@ -629,7 +979,7 @@ pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
                     let idx = text.len();
                     text.push('\u{FFFC}');
                     inline_boxes.push(InlineBox {
-                        id: (id as u64).wrapping_mul(2).wrapping_add(1),
+                        id: ((id as u64) << 2) | INLINE_BOX_KIND_SPAN_TRAIL,
                         kind: InlineBoxKind::InFlow,
                         index: idx,
                         width: trail_space,
@@ -642,23 +992,55 @@ pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
         }
     }
 
+    if let Some((before_txt, before_style)) = inline_inflow_pseudo_text(dom, container_id, false) {
+        folded_pseudos.push((container_id, false));
+        push_pseudo_text(
+            &before_txt,
+            before_style,
+            &default_style,
+            &mut text,
+            &mut style_ranges,
+            &mut prev_was_space,
+            &mut at_word_start,
+        );
+    }
+
     let children = dom.nodes[container_id].children.clone();
     for c in children {
         walk_inline(
             dom,
             c,
             &default_style,
+            &atomics,
             &mut text,
             &mut style_ranges,
             &mut inline_boxes,
             &mut spans,
+            &mut folded_pseudos,
+            &mut prev_was_space,
+            &mut at_word_start,
+        );
+    }
+
+    if let Some((after_txt, after_style)) = inline_inflow_pseudo_text(dom, container_id, true) {
+        folded_pseudos.push((container_id, true));
+        push_pseudo_text(
+            &after_txt,
+            after_style,
+            &default_style,
+            &mut text,
+            &mut style_ranges,
             &mut prev_was_space,
             &mut at_word_start,
         );
     }
 
     // Trim trailing collapsed space at the end of the IFC block.
-    if default_style.collapse_whitespace && text.ends_with(' ') {
+    if matches!(
+        default_style.white_space_collapse,
+        WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks
+    ) && text.ends_with(' ')
+    {
         text.pop();
         let new_len = text.len();
         for (r, _) in style_ranges.iter_mut() {
@@ -677,6 +1059,8 @@ pub(crate) fn build_ifc_plan(dom: &Dom, container_id: NodeId) -> IfcBuildPlan {
         style_ranges,
         inline_boxes,
         spans,
+        atomics,
+        folded_pseudos,
     }
 }
 
@@ -781,15 +1165,18 @@ pub(crate) fn push_style_properties_range(
 }
 
 /// Computes and writes back `abs_rect`, `final_layout`, and `clip_rect` for every inline
-/// descendant element inside laid-out Inline Formatting Context containers.
-pub(crate) fn apply_ifc_span_rects(dom: &mut Dom, text: &TextContext) {
-    let entries: Vec<(NodeId, Vec<InlineSpanRange>)> = text
+/// descendant element AND atomic inline-block/control element inside laid-out IFC containers.
+pub(crate) fn apply_ifc_span_rects(dom: &mut Dom, text: &TextContext, viewport_rect: Rect) {
+    let entries: Vec<(NodeId, Vec<InlineSpanRange>, HashMap<NodeId, AtomicInlineMetric>)> = text
         .ifc_spans
         .iter()
-        .map(|(&id, spans)| (id, spans.clone()))
+        .map(|(&id, spans)| {
+            let atomics = text.ifc_atomics.get(&id).cloned().unwrap_or_default();
+            (id, spans.clone(), atomics)
+        })
         .collect();
 
-    for (container_id, spans) in entries {
+    for (container_id, spans, atomics) in entries {
         let Some(layout) = text.layouts.get(&container_id) else {
             continue;
         };
@@ -814,6 +1201,9 @@ pub(crate) fn apply_ifc_span_rects(dom: &mut Dom, text: &TextContext) {
         };
         let container_x = container.abs_rect.x;
         let container_y = container.abs_rect.y;
+        let container_scroll = container.scroll_offset;
+        let container_rect = container.abs_rect;
+        let is_root = container_id == dom.html_id;
 
         for span in spans {
             let rect_rel = compute_span_rect_in_layout(layout, &span);
@@ -846,6 +1236,39 @@ pub(crate) fn apply_ifc_span_rects(dom: &mut Dom, text: &TextContext) {
                     top: span.bdr_t,
                     bottom: span.bdr_b,
                 };
+            }
+        }
+
+        if !atomics.is_empty() {
+            let mut placed: Vec<(NodeId, f32, f32)> = Vec::new();
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let PositionedLayoutItem::InlineBox(ibox) = item
+                        && (ibox.id & INLINE_BOX_KIND_MASK) == INLINE_BOX_KIND_ATOMIC
+                    {
+                        let cid = (ibox.id >> 2) as NodeId;
+                        if let Some(m) = atomics.get(&cid) {
+                            let rel_x = pad.left + bdr.left + ibox.x + m.margin_left;
+                            let rel_y = pad.top + bdr.top + ibox.y + m.margin_top;
+                            placed.push((cid, rel_x, rel_y));
+                        }
+                    }
+                }
+            }
+            for (cid, rel_x, rel_y) in placed {
+                if let Some(node) = dom.nodes.get_mut(cid) {
+                    node.final_layout.location = taffy::Point { x: rel_x, y: rel_y };
+                }
+                crate::compute_abs_rects(
+                    dom,
+                    cid,
+                    container_x - container_scroll[0],
+                    container_y - container_scroll[1],
+                    container_clip,
+                    is_root,
+                    viewport_rect,
+                    container_rect,
+                );
             }
         }
     }

@@ -7,11 +7,13 @@ struct GpuLayer {
     transform_opacity: vec4<f32>, // dx, dy, opacity, clip_enabled
     clip_rect: vec4<f32>,         // min_x, min_y, max_x, max_y (CSS px)
     clip_radii: vec4<f32>,        // tl, tr, br, bl (CSS px)
+    affine: vec4<f32>,            // m00, m01, m10, m11
 }
 
 struct GpuGradient {
-    params: vec4<f32>,                 // angle_rad, stop_count, repeating, opacity
-    stop_colors: array<vec4<f32>, 8>,  // rgba 0..1
+    params: vec4<f32>,                   // angle_rad, stop_count, flags (bit0=repeating, bit1=radial), opacity
+    extra: vec4<f32>,                    // radial: [cx_from_center, cy_from_center, rx, ry]
+    stop_colors: array<vec4<f32>, 8>,    // rgba 0..1
     stop_positions: array<vec4<f32>, 2>, // stops 0..3 in [0], stops 4..7 in [1]
 }
 
@@ -43,11 +45,13 @@ struct VsOut {
     @location(7) @interpolate(flat) clip_rect: vec4<f32>,
     @location(8) @interpolate(flat) clip_radii: vec4<f32>,
     @location(9) @interpolate(flat) layer_info: vec2<f32>, // clip_enabled, layer_opacity
-    @location(10) @interpolate(flat) quad_meta: vec2<u32>, // gradient_id, quad_kind
+    @location(10) @interpolate(flat) quad_meta: vec3<u32>, // gradient_id, quad_kind, flags
 }
 
 const NO_GRADIENT: u32 = 0xffffffffu;
 const QUAD_KIND_SHADOW: u32 = 1u;
+const QUAD_KIND_INSET_SHADOW: u32 = 2u;
+const QUAD_KIND_CHECKMARK: u32 = 3u;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32, inst: QuadInstance) -> VsOut {
@@ -63,7 +67,11 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: QuadInstance) -> VsOut {
     let max_idx = arrayLength(&layers) - 1u;
     let layer = layers[min(inst.quad_info.x, max_idx)];
     let size = inst.bounds.zw;
-    let pos = inst.bounds.xy + layer.transform_opacity.xy + c * size;
+    let raw_pos = inst.bounds.xy + c * size;
+    let pos = vec2<f32>(
+        layer.affine.x * raw_pos.x + layer.affine.y * raw_pos.y + layer.transform_opacity.x,
+        layer.affine.z * raw_pos.x + layer.affine.w * raw_pos.y + layer.transform_opacity.y,
+    );
     let ndc = vec2<f32>(
         (pos.x / u.viewport.x) * 2.0 - 1.0,
         1.0 - (pos.y / u.viewport.y) * 2.0,
@@ -82,7 +90,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: QuadInstance) -> VsOut {
     out.clip_rect = layer.clip_rect;
     out.clip_radii = layer.clip_radii;
     out.layer_info = vec2<f32>(layer.transform_opacity.w, layer_opacity);
-    out.quad_meta = vec2<u32>(inst.quad_info.y, inst.quad_info.z);
+    out.quad_meta = vec3<u32>(inst.quad_info.y, inst.quad_info.z, inst.quad_info.w);
     return out;
 }
 
@@ -147,19 +155,29 @@ fn stop_pos(p0: vec4<f32>, p1: vec4<f32>, idx: u32) -> f32 {
     }
 }
 
-fn evaluate_linear_gradient(grad_idx: u32, p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+fn evaluate_gradient(grad_idx: u32, p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
     let safe_idx = min(grad_idx, arrayLength(&gradients) - 1u);
     let params = gradients[safe_idx].params;
     let count = u32(clamp(params.y, 1.0, 8.0));
-    let angle = params.x;
-    let repeating = params.z > 0.5;
+    let flags_u = u32(max(params.z, 0.0) + 0.5);
+    let repeating = (flags_u & 1u) != 0u;
+    let is_radial = (flags_u & 2u) != 0u;
     let grad_opacity = params.w;
 
-    let sin_a = sin(angle);
-    let cos_a = cos(angle);
-    let grad_len = abs(size.x * sin_a) + abs(size.y * cos_a);
-    let dir = vec2<f32>(sin_a, -cos_a);
-    var t = dot(p, dir) / max(grad_len, 1e-5) + 0.5;
+    var t: f32;
+    if is_radial {
+        let extra = gradients[safe_idx].extra;
+        let center = extra.xy;
+        let radii = max(extra.zw, vec2<f32>(1e-5, 1e-5));
+        t = length((p - center) / radii);
+    } else {
+        let angle = params.x;
+        let sin_a = sin(angle);
+        let cos_a = cos(angle);
+        let grad_len = abs(size.x * sin_a) + abs(size.y * cos_a);
+        let dir = vec2<f32>(sin_a, -cos_a);
+        t = dot(p, dir) / max(grad_len, 1e-5) + 0.5;
+    }
 
     let p0 = gradients[safe_idx].stop_positions[0];
     let p1 = gradients[safe_idx].stop_positions[1];
@@ -200,6 +218,22 @@ fn evaluate_linear_gradient(grad_idx: u32, p: vec2<f32>, size: vec2<f32>) -> vec
 
     let c = gradients[safe_idx].stop_colors[count - 1u];
     return vec4<f32>(c.rgb, c.a * grad_opacity);
+}
+
+fn sdf_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn unpack_u8_radii(packed: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(packed & 0xffu),
+        f32((packed >> 8u) & 0xffu),
+        f32((packed >> 16u) & 0xffu),
+        f32((packed >> 24u) & 0xffu),
+    );
 }
 
 // Fast Abramowitz & Stegun error function approximation (Evan Wallace / GPUI shadow shader).
@@ -272,8 +306,9 @@ fn select_border_color(
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let half_size = in.size * 0.5;
     let p = in.local_pos - half_size;
-    // Compute screen-space derivative in uniform control flow before any clip/kind discard.
-    let aa = max(max(fwidth(in.world_pos.x), fwidth(in.world_pos.y)), 0.5);
+    // Compute screen-space derivatives in uniform control flow before any clip/kind discard.
+    let aa_world = max(max(fwidth(in.world_pos.x), fwidth(in.world_pos.y)), 0.5);
+    let aa = max(max(fwidth(in.local_pos.x), fwidth(in.local_pos.y)), 0.25);
 
     var clip_alpha = 1.0;
     if in.layer_info.x > 0.5 {
@@ -289,17 +324,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let clip_half = (in.clip_rect.zw - in.clip_rect.xy) * 0.5;
             let clip_center = (in.clip_rect.xy + in.clip_rect.zw) * 0.5;
             let clip_dist = sdf_rounded_rect(in.world_pos - clip_center, clip_half, in.clip_radii);
-            clip_alpha = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, clip_dist);
+            clip_alpha = 1.0 - smoothstep(-aa_world * 0.5, aa_world * 0.5, clip_dist);
             if clip_alpha <= 0.001 {
                 discard;
             }
         }
     }
 
-    // Analytic Gaussian-blurred rounded-rect box-shadow quad.
+    // Analytic Gaussian-blurred rounded-rect outer box-shadow quad (masked outside element's own border-box).
     if in.quad_meta.y == QUAD_KIND_SHADOW {
         let shadow_half = in.border_width.xy;
         let blur_radius = in.border_width.z;
+        let spread = in.border_width.w;
         var shadow_cov: f32;
         if blur_radius <= 0.5 {
             let d = sdf_rounded_rect(p, shadow_half, in.radii);
@@ -314,7 +350,84 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let clamped_r = min(corner_r, min(shadow_half.x, shadow_half.y));
             shadow_cov = rounded_box_shadow(p, shadow_half, sigma, clamped_r);
         }
+        // Mask out interior of the element's own rounded border-box (CSS Backgrounds §7.1).
+        let box_off = vec2<f32>(bitcast<f32>(in.border_colors.x), bitcast<f32>(in.border_colors.y));
+        let box_half = vec2<f32>(bitcast<f32>(in.border_colors.z), bitcast<f32>(in.border_colors.w));
+        if box_half.x > 0.0 && box_half.y > 0.0 {
+            var elem_radii: vec4<f32>;
+            if spread < 0.0 {
+                elem_radii = unpack_u8_radii(in.quad_meta.z);
+            } else {
+                elem_radii = vec4<f32>(
+                    select(0.0, max(in.radii.x - spread, 0.0), in.radii.x > 0.001),
+                    select(0.0, max(in.radii.y - spread, 0.0), in.radii.y > 0.001),
+                    select(0.0, max(in.radii.z - spread, 0.0), in.radii.z > 0.001),
+                    select(0.0, max(in.radii.w - spread, 0.0), in.radii.w > 0.001),
+                );
+            }
+            let d_box = sdf_rounded_rect(p - box_off, box_half, elem_radii);
+            let outside_mask = smoothstep(-aa * 0.5, aa * 0.5, d_box);
+            shadow_cov *= outside_mask;
+        }
         let out_a = in.bg_color.a * shadow_cov * clip_alpha;
+        if out_a <= 0.001 {
+            discard;
+        }
+        return vec4<f32>(in.bg_color.rgb, out_a);
+    }
+
+    // Analytic Gaussian-blurred rounded-rect inset box-shadow quad (clipped inside padding-box).
+    if in.quad_meta.y == QUAD_KIND_INSET_SHADOW {
+        let pad_half = in.border_width.xy;
+        let blur_radius = in.border_width.z;
+        let spread = in.border_width.w;
+        let d_pad = sdf_rounded_rect(p, pad_half, in.radii);
+        let inside_pad = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d_pad);
+        if inside_pad <= 0.001 {
+            discard;
+        }
+        let offset = vec2<f32>(bitcast<f32>(in.border_colors.x), bitcast<f32>(in.border_colors.y));
+        let cutout_half = vec2<f32>(bitcast<f32>(in.border_colors.z), bitcast<f32>(in.border_colors.w));
+        let p_cut = p - offset;
+        let cutout_radii = vec4<f32>(
+            select(0.0, max(in.radii.x - spread, 0.0), in.radii.x > 0.001),
+            select(0.0, max(in.radii.y - spread, 0.0), in.radii.y > 0.001),
+            select(0.0, max(in.radii.z - spread, 0.0), in.radii.z > 0.001),
+            select(0.0, max(in.radii.w - spread, 0.0), in.radii.w > 0.001),
+        );
+        var shadow_cov: f32;
+        if cutout_half.x <= 0.0 || cutout_half.y <= 0.0 {
+            shadow_cov = 1.0;
+        } else if blur_radius <= 0.5 {
+            let d_cut = sdf_rounded_rect(p_cut, cutout_half, cutout_radii);
+            shadow_cov = smoothstep(-aa * 0.5, aa * 0.5, d_cut);
+        } else {
+            let sigma = blur_radius * 0.5;
+            let corner_r = select(
+                select(cutout_radii.x, cutout_radii.w, p_cut.y > 0.0),
+                select(cutout_radii.y, cutout_radii.z, p_cut.y > 0.0),
+                p_cut.x > 0.0
+            );
+            let clamped_r = min(corner_r, min(cutout_half.x, cutout_half.y));
+            shadow_cov = 1.0 - rounded_box_shadow(p_cut, cutout_half, sigma, clamped_r);
+        }
+        let out_a = in.bg_color.a * shadow_cov * inside_pad * clip_alpha;
+        if out_a <= 0.001 {
+            discard;
+        }
+        return vec4<f32>(in.bg_color.rgb, out_a);
+    }
+
+    // Crisp anti-aliased checkmark SDF for native checked `<input type="checkbox">`.
+    if in.quad_meta.y == QUAD_KIND_CHECKMARK {
+        let min_dim = max(min(in.size.x, in.size.y), 1.0);
+        let a = in.size * vec2<f32>(0.22, 0.53);
+        let b = in.size * vec2<f32>(0.42, 0.73);
+        let c_pt = in.size * vec2<f32>(0.78, 0.29);
+        let d = min(sdf_segment(in.local_pos, a, b), sdf_segment(in.local_pos, b, c_pt));
+        let half_stroke = max(min_dim * 0.09, 0.9);
+        let cov = 1.0 - smoothstep(half_stroke - aa * 0.6, half_stroke + aa * 0.6, d);
+        let out_a = in.bg_color.a * cov * clip_alpha;
         if out_a <= 0.001 {
             discard;
         }
@@ -327,10 +440,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Background fill: solid bg_color, optionally with a linear-gradient composited over it.
+    // Background fill: solid bg_color, optionally with a linear or radial gradient composited over it.
     var bg_premul = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
     if in.quad_meta.x != NO_GRADIENT {
-        let g = evaluate_linear_gradient(in.quad_meta.x, p, in.size);
+        let g = evaluate_gradient(in.quad_meta.x, p, in.size);
         let g_a = g.a * in.layer_info.y;
         let g_premul = vec4<f32>(g.rgb * g_a, g_a);
         bg_premul = g_premul + bg_premul * (1.0 - g_a);

@@ -1,4 +1,4 @@
-use crate::KeelLayoutTree;
+use crate::{KeelLayoutTree, resolve_stylo_calc_value};
 use keel_dom::{Dom, NodeId, NodeKind};
 use style::values::computed::BorderCollapse;
 use style::values::specified::box_::DisplayInside;
@@ -78,8 +78,8 @@ fn collect_row_cells(dom: &Dom, tr_id: NodeId) -> Vec<TableCellInfo> {
         let span = parse_colspan(dom, c);
         let w = node.taffy_style.size.width;
         let explicit_px = if !w.is_auto() {
-            let resolved_0 = w.maybe_resolve(0.0, |_, _| 0.0);
-            let resolved_100 = w.maybe_resolve(100.0, |_, _| 0.0);
+            let resolved_0 = w.maybe_resolve(0.0, resolve_stylo_calc_value);
+            let resolved_100 = w.maybe_resolve(100.0, resolve_stylo_calc_value);
             match (resolved_0, resolved_100) {
                 (Some(a), Some(b)) if (a - b).abs() < 1e-3 => Some(a.max(0.0)),
                 _ => None,
@@ -88,8 +88,8 @@ fn collect_row_cells(dom: &Dom, tr_id: NodeId) -> Vec<TableCellInfo> {
             None
         };
         let explicit_pct = if explicit_px.is_none() && !w.is_auto() {
-            let resolved_100 = w.maybe_resolve(100.0, |_, _| 0.0);
-            let resolved_0 = w.maybe_resolve(0.0, |_, _| 0.0);
+            let resolved_100 = w.maybe_resolve(100.0, resolve_stylo_calc_value);
+            let resolved_0 = w.maybe_resolve(0.0, resolve_stylo_calc_value);
             match (resolved_0, resolved_100) {
                 (Some(a), Some(b)) if (b - a).abs() > 1e-3 => Some(((b - a) / 100.0).clamp(0.0, 1.0)),
                 _ => None,
@@ -230,10 +230,10 @@ fn table_border_spacing(dom: &Dom, table_id: NodeId) -> (f32, f32) {
 fn resolve_lp_rect(rect: taffy::Rect<LengthPercentage>, basis: Option<f32>) -> taffy::Rect<f32> {
     let b = basis.unwrap_or(0.0);
     taffy::Rect {
-        left: rect.left.resolve_or_zero(Some(b), |_, _| 0.0),
-        right: rect.right.resolve_or_zero(Some(b), |_, _| 0.0),
-        top: rect.top.resolve_or_zero(Some(b), |_, _| 0.0),
-        bottom: rect.bottom.resolve_or_zero(Some(b), |_, _| 0.0),
+        left: rect.left.resolve_or_zero(Some(b), resolve_stylo_calc_value),
+        right: rect.right.resolve_or_zero(Some(b), resolve_stylo_calc_value),
+        top: rect.top.resolve_or_zero(Some(b), resolve_stylo_calc_value),
+        bottom: rect.bottom.resolve_or_zero(Some(b), resolve_stylo_calc_value),
     }
 }
 
@@ -258,13 +258,13 @@ pub(crate) fn compute_table_layout(
         let w = inputs
             .known_dimensions
             .width
-            .or_else(|| table_style.size.width.maybe_resolve(parent_w, |_, _| 0.0))
+            .or_else(|| table_style.size.width.maybe_resolve(parent_w, resolve_stylo_calc_value))
             .unwrap_or(table_pad_bdr_h)
             .max(table_pad_bdr_h);
         let h = inputs
             .known_dimensions
             .height
-            .or_else(|| table_style.size.height.maybe_resolve(parent_h, |_, _| 0.0))
+            .or_else(|| table_style.size.height.maybe_resolve(parent_h, resolve_stylo_calc_value))
             .unwrap_or(table_pad_bdr_v)
             .max(table_pad_bdr_v);
         return LayoutOutput::from_outer_size(Size {
@@ -370,15 +370,15 @@ pub(crate) fn compute_table_layout(
     let min_table_w = sum_min + h_spacing + table_pad_bdr_h;
     let max_table_w = sum_max + h_spacing + table_pad_bdr_h;
 
-    let style_w = table_style.size.width.maybe_resolve(parent_w, |_, _| 0.0);
+    let style_w = table_style.size.width.maybe_resolve(parent_w, resolve_stylo_calc_value);
     let min_style_w = table_style
         .min_size
         .width
-        .maybe_resolve(parent_w, |_, _| 0.0);
+        .maybe_resolve(parent_w, resolve_stylo_calc_value);
     let max_style_w = table_style
         .max_size
         .width
-        .maybe_resolve(parent_w, |_, _| 0.0);
+        .maybe_resolve(parent_w, resolve_stylo_calc_value);
 
     let mut table_outer_w = if let Some(kw) = inputs.known_dimensions.width {
         kw.max(min_table_w)
@@ -463,7 +463,7 @@ pub(crate) fn compute_table_layout(
                 .taffy_style
                 .size
                 .height
-                .maybe_resolve(parent_h, |_, _| 0.0)
+                .maybe_resolve(parent_h, resolve_stylo_calc_value)
                 .unwrap_or(0.0);
 
             for cell in &row.cells {
@@ -616,7 +616,7 @@ pub(crate) fn compute_table_layout(
     let mut table_outer_h = content_h + table_pad_bdr_v;
     if let Some(kh) = inputs.known_dimensions.height {
         table_outer_h = table_outer_h.max(kh);
-    } else if let Some(sh) = table_style.size.height.maybe_resolve(parent_h, |_, _| 0.0) {
+    } else if let Some(sh) = table_style.size.height.maybe_resolve(parent_h, resolve_stylo_calc_value) {
         table_outer_h = table_outer_h.max(sh);
     }
 

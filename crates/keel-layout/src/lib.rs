@@ -4,11 +4,14 @@ pub mod scroll;
 mod table;
 
 use fonts::{FontBootInfo, SystemFontManager};
+pub use inline::extract_pseudo_content_text;
 use inline::{
-    CachedFontStyle, IfcBuildPlan, InlineSpanRange, KeelLineHeight, TextStyleSpec,
-    apply_ifc_span_rects, build_ifc_plan, is_inline_formatting_context, prepare_leaf_text,
-    push_style_properties_default, push_style_properties_range, text_alignment_for_node,
-    text_style_for_node,
+    AtomicInlineMetric, CachedFontStyle, IfcBuildPlan, InlineSpanRange, KeelLineHeight,
+    TextStyleSpec, apply_ifc_span_rects, build_ifc_plan, collect_ifc_atomic_children,
+    ellipsis_string_for_node, inline_inflow_pseudo_text, is_atomic_inline_element,
+    is_inline_formatting_context, is_nowrap_for_node, parley_alignment_from_computed,
+    prepare_leaf_text, push_style_properties_default, push_style_properties_range,
+    text_alignment_for_node, text_style_for_node, text_style_from_cv,
 };
 use keel_dom::{Dom, NodeId, NodeKind, Rect, char_index_to_byte_index};
 pub use scroll::{hit_test_nearest_scroll_container, hit_test_scroll_container, update_scroll_sizes};
@@ -17,19 +20,20 @@ use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamilyName, FontStyle, GenericFamily,
     Layout as ParleyLayout, LayoutContext, PositionedLayoutItem,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use style::color::ColorSpace;
 use style::properties::ComputedValues;
 use style::values::specified::box_::DisplayInside;
+use style::values::specified::text::{TextWrapMode, WhiteSpaceCollapse};
 use stylo_taffy::Atom;
 use taffy::prelude::*;
 use taffy::{
     CacheTree, LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer,
-    LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, RoundTree, RunMode,
-    SizingMode, TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
-    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_leaf_layout,
-    compute_oof_layout, compute_root_layout, round_layout,
+    LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, MaybeResolve, ResolveOrZero,
+    RoundTree, RunMode, SizingMode, TraversePartialTree, TraverseTree, compute_block_layout,
+    compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
+    compute_leaf_layout, compute_oof_layout, compute_root_layout, round_layout,
 };
 
 pub type TextBrush = [u8; 4];
@@ -155,15 +159,21 @@ struct TextMeasureKey {
 
 struct CachedLayoutMeta {
     shape_key: TextShapeKey,
+    spec: TextStyleSpec,
     broken_max_width_bits: Option<u32>,
     alignment: Alignment,
+    untruncated_dims: (f32, f32),
+    ellipsis_width_bits: Option<u32>,
     last_pass: u64,
 }
 
 struct CachedIfcMeta {
     shape_key: IfcShapeKey,
+    plan: IfcBuildPlan,
     broken_max_width_bits: Option<u32>,
     alignment: Alignment,
+    untruncated_dims: (f32, f32),
+    ellipsis_width_bits: Option<u32>,
     last_pass: u64,
 }
 
@@ -179,12 +189,32 @@ pub struct ImeVisualMetrics {
     pub preedit_rect: Option<Rect>,
 }
 
+/// Pre-shaped list marker (`•`, `◦`, `▪`, `1.`, etc.) positioned alongside an `<li>` element.
+pub struct ListMarkerLayout {
+    pub layout: ParleyLayout<TextBrush>,
+    pub origin_x: f32,
+    pub origin_y: f32,
+}
+
+/// Laid-out CSS `::before` or `::after` pseudo-element box and optional shaped text layout.
+pub struct PseudoElementLayout {
+    pub rect: Rect,
+    pub text_origin_x: f32,
+    pub text_origin_y: f32,
+    pub layout: Option<ParleyLayout<TextBrush>>,
+    pub is_absolute: bool,
+}
+
 pub struct TextContext {
     pub font_cx: FontContext,
     pub layout_cx: LayoutContext<TextBrush>,
     pub layouts: HashMap<NodeId, ParleyLayout<TextBrush>>,
+    pub list_markers: HashMap<NodeId, ListMarkerLayout>,
+    pub pseudo_elements: HashMap<(NodeId, bool), PseudoElementLayout>,
     pub ime_metrics: Option<ImeVisualMetrics>,
     pub(crate) ifc_spans: HashMap<NodeId, Vec<InlineSpanRange>>,
+    pub(crate) ifc_atomics: HashMap<NodeId, HashMap<NodeId, AtomicInlineMetric>>,
+    ifc_folded_pseudos: HashMap<NodeId, Vec<(NodeId, bool)>>,
     font_manager: SystemFontManager,
     layout_meta: HashMap<NodeId, CachedLayoutMeta>,
     ifc_meta: HashMap<NodeId, CachedIfcMeta>,
@@ -207,8 +237,12 @@ impl TextContext {
             font_cx,
             layout_cx: LayoutContext::new(),
             layouts: HashMap::new(),
+            list_markers: HashMap::new(),
+            pseudo_elements: HashMap::new(),
             ime_metrics: None,
             ifc_spans: HashMap::new(),
+            ifc_atomics: HashMap::new(),
+            ifc_folded_pseudos: HashMap::new(),
             font_manager,
             layout_meta: HashMap::new(),
             ifc_meta: HashMap::new(),
@@ -227,8 +261,12 @@ impl TextContext {
             font_cx,
             layout_cx: LayoutContext::new(),
             layouts: HashMap::new(),
+            list_markers: HashMap::new(),
+            pseudo_elements: HashMap::new(),
             ime_metrics: None,
             ifc_spans: HashMap::new(),
+            ifc_atomics: HashMap::new(),
+            ifc_folded_pseudos: HashMap::new(),
             font_manager,
             layout_meta: HashMap::new(),
             ifc_meta: HashMap::new(),
@@ -294,11 +332,24 @@ impl TextContext {
         self.ime_metrics
     }
 
+    /// Returns `true` when `child_id` is an atomic inline element (`inline-block`, `<input>`, etc.)
+    /// positioned inside `container_id`'s Inline Formatting Context.
+    #[inline]
+    pub fn is_ifc_atomic_child(&self, container_id: NodeId, child_id: NodeId) -> bool {
+        self.ifc_atomics
+            .get(&container_id)
+            .is_some_and(|m| m.contains_key(&child_id))
+    }
+
     pub fn clear_layouts(&mut self) {
         self.layouts.clear();
+        self.list_markers.clear();
+        self.pseudo_elements.clear();
         self.layout_meta.clear();
         self.ifc_meta.clear();
         self.ifc_spans.clear();
+        self.ifc_atomics.clear();
+        self.ifc_folded_pseudos.clear();
         self.measure_cache.clear();
         self.ime_metrics = None;
     }
@@ -321,10 +372,14 @@ impl TextContext {
         });
         let layout_meta = &self.layout_meta;
         let ifc_spans = &mut self.ifc_spans;
+        let ifc_atomics = &mut self.ifc_atomics;
+        let ifc_folded = &mut self.ifc_folded_pseudos;
         self.ifc_meta.retain(|id, meta| {
             let keep = meta.last_pass == pass;
             if !keep {
                 ifc_spans.remove(id);
+                ifc_atomics.remove(id);
+                ifc_folded.remove(id);
                 if !layout_meta.contains_key(id) {
                     layouts.remove(id);
                 }
@@ -485,9 +540,12 @@ impl TextContext {
                     if store_for_render {
                         meta.last_pass = self.layout_pass;
                     }
+                    if meta.ellipsis_width_bits.is_some() {
+                        return meta.untruncated_dims;
+                    }
                     return layout_measured_dims(existing, available_width);
                 }
-            } else {
+            } else if meta.ellipsis_width_bits.is_none() {
                 // Same shaped text, different `max_width`: check intrinsic measure cache first
                 // for sizing probes so we don't disturb the final broken layout.
                 if run_mode != RunMode::PerformLayout {
@@ -511,6 +569,7 @@ impl TextContext {
                     let dims = layout_measured_dims(existing, available_width);
                     meta.broken_max_width_bits = max_width_bits;
                     meta.alignment = Alignment::Start;
+                    meta.untruncated_dims = dims;
                     if store_for_render {
                         meta.last_pass = self.layout_pass;
                     }
@@ -558,13 +617,18 @@ impl TextContext {
 
         self.ifc_meta.remove(&id);
         self.ifc_spans.remove(&id);
+        self.ifc_atomics.remove(&id);
+        self.ifc_folded_pseudos.remove(&id);
         self.layouts.insert(id, layout);
         self.layout_meta.insert(
             id,
             CachedLayoutMeta {
                 shape_key,
+                spec: spec.clone(),
                 broken_max_width_bits: max_width_bits,
                 alignment: Alignment::Start,
+                untruncated_dims: dims,
+                ellipsis_width_bits: None,
                 last_pass: if store_for_render {
                     self.layout_pass
                 } else {
@@ -594,17 +658,31 @@ impl TextContext {
             && meta.shape_key == shape_key
             && let Some(existing) = self.layouts.get_mut(&id)
         {
-            if meta.broken_max_width_bits != max_width_bits {
-                existing.set_alignment(Alignment::Start, AlignmentOptions::default());
-                existing.break_all_lines(max_width);
-                meta.broken_max_width_bits = max_width_bits;
-                meta.alignment = Alignment::Start;
+            if meta.ellipsis_width_bits.is_some() && meta.broken_max_width_bits == max_width_bits {
+                if store_for_render {
+                    meta.last_pass = self.layout_pass;
+                    self.ifc_spans.insert(id, plan.spans);
+                    self.ifc_atomics.insert(id, plan.atomics);
+                    self.ifc_folded_pseudos.insert(id, plan.folded_pseudos);
+                }
+                return meta.untruncated_dims;
             }
-            if store_for_render {
-                meta.last_pass = self.layout_pass;
-                self.ifc_spans.insert(id, plan.spans);
+            if meta.ellipsis_width_bits.is_none() {
+                if meta.broken_max_width_bits != max_width_bits {
+                    existing.set_alignment(Alignment::Start, AlignmentOptions::default());
+                    existing.break_all_lines(max_width);
+                    meta.broken_max_width_bits = max_width_bits;
+                    meta.alignment = Alignment::Start;
+                    meta.untruncated_dims = layout_measured_dims(existing, available_width);
+                }
+                if store_for_render {
+                    meta.last_pass = self.layout_pass;
+                    self.ifc_spans.insert(id, plan.spans);
+                    self.ifc_atomics.insert(id, plan.atomics);
+                    self.ifc_folded_pseudos.insert(id, plan.folded_pseudos);
+                }
+                return layout_measured_dims(existing, available_width);
             }
-            return layout_measured_dims(existing, available_width);
         }
 
         let layout = self.shape_ifc_plan(&plan, max_width);
@@ -613,14 +691,20 @@ impl TextContext {
         self.layout_meta.remove(&id);
         self.layouts.insert(id, layout);
         if store_for_render {
-            self.ifc_spans.insert(id, plan.spans);
+            self.ifc_spans.insert(id, plan.spans.clone());
+            self.ifc_atomics.insert(id, plan.atomics.clone());
+            self.ifc_folded_pseudos
+                .insert(id, plan.folded_pseudos.clone());
         }
         self.ifc_meta.insert(
             id,
             CachedIfcMeta {
                 shape_key,
+                plan,
                 broken_max_width_bits: max_width_bits,
                 alignment: Alignment::Start,
+                untruncated_dims: dims,
+                ellipsis_width_bits: None,
                 last_pass: if store_for_render {
                     self.layout_pass
                 } else {
@@ -753,6 +837,13 @@ fn is_text_only_container(dom: &Dom, id: NodeId) -> bool {
         ) {
             return false;
         }
+    }
+    // Defer containers with in-flow inline `::before`/`::after` text to IFC so generated
+    // pseudo-element text shapes inline with its own style alongside child text.
+    if inline_inflow_pseudo_text(dom, id, false).is_some()
+        || inline_inflow_pseudo_text(dom, id, true).is_some()
+    {
+        return false;
     }
     let mut has_text = false;
     for &c in &node.children {
@@ -921,6 +1012,14 @@ impl<'a> CacheTree for KeelLayoutTree<'a> {
     }
 }
 
+#[inline]
+pub(crate) fn resolve_stylo_calc_value(val: taffy::CalcHandle, basis: f32) -> f32 {
+    if val.ptr().is_null() {
+        return 0.0;
+    }
+    stylo_taffy::convert::resolve_calc_value(val, basis)
+}
+
 impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
     type CoreContainerStyle<'b>
         = &'b taffy::Style<Atom>
@@ -934,6 +1033,10 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
         self.dom.nodes[Self::to_dom_id(node_id)].unrounded_layout = *layout;
+    }
+
+    fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
+        resolve_stylo_calc_value(val, basis)
     }
 
     fn compute_child_layout(
@@ -981,9 +1084,12 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                 return compute_leaf_layout(
                     inputs,
                     &style,
-                    |_val, _basis| 0.0,
+                    resolve_stylo_calc_value,
                     |known_dimensions, available_space| {
-                        if text.trim().is_empty() {
+                        let is_empty_text = text.is_empty()
+                            || (text_style.white_space_collapse == WhiteSpaceCollapse::Collapse
+                                && text.trim().is_empty());
+                        if is_empty_text {
                             if is_input {
                                 return Size {
                                     width: known_dimensions.width.unwrap_or(180.0),
@@ -994,11 +1100,16 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                             }
                             return Size::ZERO;
                         }
-                        let max_width = match (known_dimensions.width, available_space.width) {
-                            (Some(w), _) => Some(w),
-                            (None, AvailableSpace::Definite(w)) => Some(w.max(1.0)),
-                            (None, AvailableSpace::MinContent) => Some(0.0),
-                            (None, AvailableSpace::MaxContent) => None,
+                        let nowrap = text_style.text_wrap_mode == TextWrapMode::Nowrap;
+                        let max_width = if nowrap {
+                            None
+                        } else {
+                            match (known_dimensions.width, available_space.width) {
+                                (Some(w), _) => Some(w),
+                                (None, AvailableSpace::Definite(w)) => Some(w.max(1.0)),
+                                (None, AvailableSpace::MinContent) => Some(0.0),
+                                (None, AvailableSpace::MaxContent) => None,
+                            }
                         };
                         let (layout_w, layout_h) = tree.text.measure_or_cache_layout(
                             id,
@@ -1032,24 +1143,135 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
             }
 
             if is_inline_formatting_context(tree.dom, id) {
-                let plan = build_ifc_plan(tree.dom, id);
+                let atomic_ids = collect_ifc_atomic_children(tree.dom, id);
                 let style = tree.dom.nodes[id].taffy_style.clone();
+                let mut atomics: HashMap<NodeId, AtomicInlineMetric> =
+                    HashMap::with_capacity(atomic_ids.len());
+
+                if !atomic_ids.is_empty() {
+                    let parent_basis_w = inputs.parent_size.width.unwrap_or(0.0);
+                    let pad_l = style.padding.left.resolve_or_zero(Some(parent_basis_w), resolve_stylo_calc_value);
+                    let pad_r = style.padding.right.resolve_or_zero(Some(parent_basis_w), resolve_stylo_calc_value);
+                    let bdr_l = style.border.left.resolve_or_zero(Some(parent_basis_w), resolve_stylo_calc_value);
+                    let bdr_r = style.border.right.resolve_or_zero(Some(parent_basis_w), resolve_stylo_calc_value);
+                    let pad_bdr_h = pad_l + pad_r + bdr_l + bdr_r;
+                    let inner_avail_w = inputs
+                        .known_dimensions
+                        .width
+                        .or_else(|| {
+                            style
+                                .size
+                                .width
+                                .maybe_resolve(inputs.parent_size.width, resolve_stylo_calc_value)
+                        })
+                        .or(match inputs.available_space.width {
+                            AvailableSpace::Definite(w) => Some(w),
+                            _ => None,
+                        })
+                        .map(|w| (w - pad_bdr_h).max(0.0));
+                    let child_avail_w = match inner_avail_w {
+                        Some(w) => AvailableSpace::Definite(w),
+                        None => inputs.available_space.width,
+                    };
+
+                    for cid in atomic_ids {
+                        let cid_tid = Self::to_taffy_id(cid);
+                        let c_out = tree.compute_child_layout(
+                            cid_tid,
+                            LayoutInput {
+                                run_mode: inputs.run_mode,
+                                sizing_mode: SizingMode::InherentSize,
+                                axis: taffy::RequestedAxis::Both,
+                                known_dimensions: Size::NONE,
+                                known_dimensions_are_definite: Size {
+                                    width: false,
+                                    height: false,
+                                },
+                                parent_size: Size {
+                                    width: inner_avail_w,
+                                    height: inputs.parent_size.height,
+                                },
+                                available_space: Size {
+                                    width: child_avail_w,
+                                    height: inputs.available_space.height,
+                                },
+                                vertical_margins_are_collapsible: Line::FALSE,
+                            },
+                        );
+                        let c_style = tree.dom.nodes[cid].taffy_style.clone();
+                        let basis = inner_avail_w.unwrap_or(0.0);
+                        let ml = c_style.margin.left.resolve_or_zero(Some(basis), resolve_stylo_calc_value);
+                        let mr = c_style.margin.right.resolve_or_zero(Some(basis), resolve_stylo_calc_value);
+                        let mt = c_style.margin.top.resolve_or_zero(Some(basis), resolve_stylo_calc_value);
+                        let mb = c_style.margin.bottom.resolve_or_zero(Some(basis), resolve_stylo_calc_value);
+                        if inputs.run_mode == RunMode::PerformLayout {
+                            let c_pad = taffy::Rect {
+                                left: c_style.padding.left.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                                right: c_style.padding.right.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                                top: c_style.padding.top.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                                bottom: c_style.padding.bottom.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                            };
+                            let c_bdr = taffy::Rect {
+                                left: c_style.border.left.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                                right: c_style.border.right.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                                top: c_style.border.top.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                                bottom: c_style.border.bottom.resolve_or_zero(Some(basis), resolve_stylo_calc_value),
+                            };
+                            tree.set_unrounded_layout(
+                                cid_tid,
+                                &taffy::Layout {
+                                    order: 0,
+                                    location: taffy::Point::ZERO,
+                                    size: c_out.size,
+                                    scrollable_overflow_rect: c_out.scrollable_overflow_rect,
+                                    padding: c_pad,
+                                    border: c_bdr,
+                                    margin: taffy::Rect {
+                                        left: ml,
+                                        right: mr,
+                                        top: mt,
+                                        bottom: mb,
+                                    },
+                                    ..taffy::Layout::new()
+                                },
+                            );
+                        }
+                        atomics.insert(
+                            cid,
+                            AtomicInlineMetric {
+                                width: c_out.size.width,
+                                height: c_out.size.height,
+                                margin_left: ml,
+                                margin_right: mr,
+                                margin_top: mt,
+                                margin_bottom: mb,
+                            },
+                        );
+                    }
+                }
+
+                let plan = build_ifc_plan(tree.dom, id, atomics);
                 return compute_leaf_layout(
                     inputs,
                     &style,
-                    |_val, _basis| 0.0,
+                    resolve_stylo_calc_value,
                     |known_dimensions, available_space| {
-                        if plan.text.is_empty() {
+                        if plan.text.is_empty() && plan.inline_boxes.is_empty() {
                             return Size {
                                 width: known_dimensions.width.unwrap_or(0.0),
                                 height: known_dimensions.height.unwrap_or(0.0),
                             };
                         }
-                        let max_width = match (known_dimensions.width, available_space.width) {
-                            (Some(w), _) => Some(w),
-                            (None, AvailableSpace::Definite(w)) => Some(w.max(1.0)),
-                            (None, AvailableSpace::MinContent) => Some(0.0),
-                            (None, AvailableSpace::MaxContent) => None,
+                        let nowrap = plan.default_style.text_wrap_mode == TextWrapMode::Nowrap;
+                        let max_width = if nowrap {
+                            None
+                        } else {
+                            match (known_dimensions.width, available_space.width) {
+                                (Some(w), _) => Some(w),
+                                (None, AvailableSpace::Definite(w)) => Some(w.max(1.0)),
+                                (None, AvailableSpace::MinContent) => Some(0.0),
+                                (None, AvailableSpace::MaxContent) => None,
+                            }
                         };
                         let (layout_w, layout_h) = tree.text.measure_or_cache_ifc_layout(
                             id,
@@ -1085,13 +1307,22 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                     Display::Grid => compute_grid_layout(tree, node_id, inputs),
                     Display::Block | Display::FlowRoot => {
                         if has_children {
-                            compute_block_layout(tree, node_id, inputs, None)
+                            let mut blk_out = compute_block_layout(tree, node_id, inputs, None);
+                            if inputs.run_mode == RunMode::PerformLayout {
+                                flow_consecutive_inline_blocks(tree, id, &mut blk_out);
+                            }
+                            blk_out
                         } else {
                             let style = tree.dom.nodes[id].taffy_style.clone();
-                            compute_leaf_layout(inputs, &style, |_, _| 0.0, |known, _| Size {
-                                width: known.width.unwrap_or(0.0),
-                                height: known.height.unwrap_or(0.0),
-                            })
+                            compute_leaf_layout(
+                                inputs,
+                                &style,
+                                resolve_stylo_calc_value,
+                                |known, _| Size {
+                                    width: known.width.unwrap_or(0.0),
+                                    height: known.height.unwrap_or(0.0),
+                                },
+                            )
                         }
                     }
                 }
@@ -1256,16 +1487,185 @@ pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height
     text.end_layout_pass();
     align_final_layouts(dom, text);
     update_scroll_sizes(dom, html_id);
-    compute_abs_rects(dom, html_id, 0.0, 0.0, None, true);
-    apply_ifc_span_rects(dom, text);
+    let viewport_rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width,
+        height,
+    };
+    compute_abs_rects(dom, html_id, 0.0, 0.0, None, true, viewport_rect, viewport_rect);
+    apply_ifc_span_rects(dom, text, viewport_rect);
+    compute_list_markers(dom, text);
+    compute_pseudo_elements(dom, text, viewport_rect);
     text.ime_metrics = dom
         .active_element
         .filter(|&id| dom.is_ime_editable(id))
         .and_then(|id| compute_ime_visual_metrics(dom, text, id));
 }
 
-/// Applies CSS `text-align` to every finalized Parley text layout using its node's final
-/// inner content box width (`final_layout.size.width - padding - border`).
+fn apply_ellipsis_for_leaf(
+    text: &mut TextContext,
+    id: NodeId,
+    inner_w: f32,
+    ellipsis: &str,
+) {
+    let inner_w_bits = f32_cache_bits(inner_w);
+    let (orig_text, spec, untrunc_w) = match text.layout_meta.get(&id) {
+        Some(meta) => {
+            if meta.ellipsis_width_bits == Some(inner_w_bits) {
+                return;
+            }
+            (meta.shape_key.text.clone(), meta.spec.clone(), meta.untruncated_dims.0)
+        }
+        None => return,
+    };
+
+    if untrunc_w <= inner_w + 0.5 {
+        if let Some(meta) = text.layout_meta.get_mut(&id) {
+            if meta.ellipsis_width_bits.is_some() {
+                let restored = text.shape_text_with_spec(&orig_text, &spec, None);
+                text.layouts.insert(id, restored);
+                if let Some(m) = text.layout_meta.get_mut(&id) {
+                    m.ellipsis_width_bits = None;
+                    m.alignment = Alignment::Start;
+                }
+            }
+        }
+        return;
+    }
+
+    // Only truncate the first line (nowrap single-line text; if pre has newlines, truncate before first `\n`).
+    let line_src = orig_text.split('\n').next().unwrap_or(&orig_text);
+    let mut boundaries: Vec<usize> = line_src.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(line_src.len());
+
+    let ellipsis_only = text.shape_text_with_spec(ellipsis, &spec, None);
+    let mut best_layout = ellipsis_only;
+    if best_layout.width() <= inner_w + 0.25 && boundaries.len() > 1 {
+        let mut lo = 0usize;
+        let mut hi = boundaries.len() - 1;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cut = boundaries[mid];
+            let mut cand = String::with_capacity(cut + ellipsis.len());
+            cand.push_str(&line_src[..cut]);
+            cand.push_str(ellipsis);
+            let cand_layout = text.shape_text_with_spec(&cand, &spec, None);
+            if cand_layout.width() <= inner_w + 0.25 {
+                best_layout = cand_layout;
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+
+    text.layouts.insert(id, best_layout);
+    if let Some(meta) = text.layout_meta.get_mut(&id) {
+        meta.ellipsis_width_bits = Some(inner_w_bits);
+        meta.alignment = Alignment::Start;
+    }
+}
+
+fn apply_ellipsis_for_ifc(
+    text: &mut TextContext,
+    id: NodeId,
+    inner_w: f32,
+    ellipsis: &str,
+) {
+    let inner_w_bits = f32_cache_bits(inner_w);
+    let (plan, untrunc_w) = match text.ifc_meta.get(&id) {
+        Some(meta) => {
+            if meta.ellipsis_width_bits == Some(inner_w_bits) {
+                return;
+            }
+            (meta.plan.clone(), meta.untruncated_dims.0)
+        }
+        None => return,
+    };
+
+    if untrunc_w <= inner_w + 0.5 {
+        if let Some(meta) = text.ifc_meta.get_mut(&id) {
+            if meta.ellipsis_width_bits.is_some() {
+                let restored = text.shape_ifc_plan(&plan, None);
+                text.layouts.insert(id, restored);
+                if let Some(m) = text.ifc_meta.get_mut(&id) {
+                    m.ellipsis_width_bits = None;
+                    m.alignment = Alignment::Start;
+                }
+            }
+        }
+        return;
+    }
+
+    let mut boundaries: Vec<usize> = plan.text.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(plan.text.len());
+
+    let build_truncated_plan = |cut: usize| -> IfcBuildPlan {
+        let mut trunc_text = String::with_capacity(cut + ellipsis.len());
+        trunc_text.push_str(&plan.text[..cut]);
+        let ell_start = trunc_text.len();
+        trunc_text.push_str(ellipsis);
+        let ell_end = trunc_text.len();
+
+        let mut style_ranges = Vec::with_capacity(plan.style_ranges.len() + 1);
+        let mut last_style = plan.default_style.clone();
+        for (r, s) in &plan.style_ranges {
+            if r.start >= cut {
+                break;
+            }
+            let end = r.end.min(cut);
+            if end > r.start {
+                style_ranges.push((r.start..end, s.clone()));
+                last_style = s.clone();
+            }
+        }
+        style_ranges.push((ell_start..ell_end, last_style));
+
+        let inline_boxes = plan
+            .inline_boxes
+            .iter()
+            .filter(|b| b.index < cut)
+            .cloned()
+            .collect();
+
+        IfcBuildPlan {
+            text: trunc_text,
+            default_style: plan.default_style.clone(),
+            style_ranges,
+            inline_boxes,
+            spans: plan.spans.clone(),
+            atomics: plan.atomics.clone(),
+            folded_pseudos: plan.folded_pseudos.clone(),
+        }
+    };
+
+    let mut best_layout = text.shape_ifc_plan(&build_truncated_plan(0), None);
+    if best_layout.width() <= inner_w + 0.25 && boundaries.len() > 1 {
+        let mut lo = 0usize;
+        let mut hi = boundaries.len() - 1;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cand_plan = build_truncated_plan(boundaries[mid]);
+            let cand_layout = text.shape_ifc_plan(&cand_plan, None);
+            if cand_layout.width() <= inner_w + 0.25 {
+                best_layout = cand_layout;
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+
+    text.layouts.insert(id, best_layout);
+    if let Some(meta) = text.ifc_meta.get_mut(&id) {
+        meta.ellipsis_width_bits = Some(inner_w_bits);
+        meta.alignment = Alignment::Start;
+    }
+}
+
+/// Applies CSS `text-overflow: ellipsis` and `text-align` to every finalized Parley text layout
+/// using its node's final inner content box width (`final_layout.size.width - padding - border`).
 fn align_final_layouts(dom: &Dom, text: &mut TextContext) {
     let ids: Vec<NodeId> = text.layouts.keys().copied().collect();
     for id in ids {
@@ -1287,14 +1687,28 @@ fn align_final_layouts(dom: &Dom, text: &mut TextContext) {
         if inner_w <= 0.0 {
             continue;
         }
+
+        if let Some(ellipsis) = ellipsis_string_for_node(dom, id) {
+            if text.layout_meta.contains_key(&id) {
+                apply_ellipsis_for_leaf(text, id, inner_w, &ellipsis);
+            } else if text.ifc_meta.contains_key(&id) {
+                apply_ellipsis_for_ifc(text, id, inner_w, &ellipsis);
+            }
+        }
+
         let alignment = text_alignment_for_node(dom, id);
+        let nowrap = is_nowrap_for_node(dom, id);
         let needs_align = !matches!(alignment, Alignment::Start | Alignment::Left);
         let Some(layout) = text.layouts.get_mut(&id) else {
             continue;
         };
         let prev_align = layout.alignment().unwrap_or(Alignment::Start);
-        let align_w = if layout.lines().count() <= 1 && inner_w >= layout.width() - 1.0 {
-            inner_w.max(layout.width())
+        // Never soft-wrap `white-space: nowrap` text when applying `text-align`.
+        if nowrap && inner_w < layout.width() - 0.5 {
+            continue;
+        }
+        let align_w = if nowrap || (layout.lines().count() <= 1 && inner_w >= layout.width() - 1.0) {
+            inner_w.max(layout.width() + 0.5)
         } else {
             inner_w
         };
@@ -1487,9 +1901,60 @@ pub fn compute_ime_visual_metrics(
     })
 }
 
+/// Returns `true` when `cv` specifies any 2D/3D linear transform (rotate, scale, skew, or
+/// non-identity matrix) that must be applied via GPU compositor layer rather than simple layout translation.
+pub fn has_non_translation_transform(cv: &ComputedValues) -> bool {
+    use style::values::generics::transform::{
+        GenericRotate, GenericScale, GenericTransformOperation,
+    };
+
+    let box_style = cv.get_box();
+    if !matches!(box_style.rotate, GenericRotate::None) {
+        return true;
+    }
+    if !matches!(box_style.scale, GenericScale::None) {
+        return true;
+    }
+    for op in box_style.transform.0.iter() {
+        match op {
+            GenericTransformOperation::Translate(_, _)
+            | GenericTransformOperation::Translate3D(_, _, _)
+            | GenericTransformOperation::TranslateX(_)
+            | GenericTransformOperation::TranslateY(_)
+            | GenericTransformOperation::TranslateZ(_) => {}
+            GenericTransformOperation::Matrix(m) => {
+                if (m.a - 1.0).abs() > 1e-5
+                    || m.b.abs() > 1e-5
+                    || m.c.abs() > 1e-5
+                    || (m.d - 1.0).abs() > 1e-5
+                {
+                    return true;
+                }
+            }
+            GenericTransformOperation::Matrix3D(m) => {
+                if (m.m11 - 1.0).abs() > 1e-5
+                    || m.m12.abs() > 1e-5
+                    || m.m21.abs() > 1e-5
+                    || (m.m22 - 1.0).abs() > 1e-5
+                {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 fn transform_translation(cv: &ComputedValues, width: f32, height: f32) -> (f32, f32) {
     use style::values::computed::Length;
     use style::values::generics::transform::{GenericTransformOperation, GenericTranslate};
+
+    // When a non-translation linear transform (rotate/scale/skew) is present, the GPU compositor
+    // layer applies the complete ordered 2D affine matrix around `transform-origin`.
+    if has_non_translation_transform(cv) {
+        return (0.0, 0.0);
+    }
 
     let mut dx = 0.0f32;
     let mut dy = 0.0f32;
@@ -1535,15 +2000,172 @@ fn is_node_out_of_flow(dom: &Dom, id: NodeId) -> bool {
     style.display != Display::None && style.position.is_out_of_flow()
 }
 
-fn compute_abs_rects(
+/// Flows contiguous runs of 2+ consecutive in-flow atomic inline children (`inline-block`,
+/// `inline-flex`, `inline-grid`, `<input>`, `<button>`) horizontally inside a mixed block
+/// container (wrapping at inner width and honoring `text-align`), adjusting subsequent siblings'
+/// vertical offsets and the container's height when height is auto.
+fn flow_consecutive_inline_blocks(
+    tree: &mut KeelLayoutTree<'_>,
+    container_id: NodeId,
+    output: &mut LayoutOutput,
+) {
+    let children = tree.dom.nodes[container_id].children.clone();
+    if children.len() < 2 {
+        return;
+    }
+
+    // Quick check: do we have at least 2 consecutive atomic inline elements?
+    let mut consecutive = 0usize;
+    let mut has_run = false;
+    for &c in &children {
+        match &tree.dom.nodes[c].kind {
+            NodeKind::Comment(_) => {}
+            NodeKind::Text(s) if s.trim().is_empty() => {}
+            NodeKind::Element(_) if tree.dom.nodes[c].taffy_style.display == Display::None => {}
+            NodeKind::Element(_) if tree.dom.nodes[c].taffy_style.position.is_out_of_flow() => {}
+            NodeKind::Element(_) if is_atomic_inline_element(tree.dom, c) => {
+                consecutive += 1;
+                if consecutive >= 2 {
+                    has_run = true;
+                    break;
+                }
+            }
+            _ => consecutive = 0,
+        }
+    }
+    if !has_run {
+        return;
+    }
+
+    let c_style = tree.dom.nodes[container_id].taffy_style.clone();
+    let outer_w = output.size.width;
+    let pad_l = c_style.padding.left.resolve_or_zero(Some(outer_w), resolve_stylo_calc_value);
+    let pad_r = c_style.padding.right.resolve_or_zero(Some(outer_w), resolve_stylo_calc_value);
+    let bdr_l = c_style.border.left.resolve_or_zero(Some(outer_w), resolve_stylo_calc_value);
+    let bdr_r = c_style.border.right.resolve_or_zero(Some(outer_w), resolve_stylo_calc_value);
+    let content_left = pad_l + bdr_l;
+    let inner_w = (outer_w - pad_l - pad_r - bdr_l - bdr_r).max(0.0);
+    let align = text_alignment_for_node(tree.dom, container_id);
+
+    let mut total_delta_y = 0.0f32;
+    let mut i = 0usize;
+    while i < children.len() {
+        let cid = children[i];
+        if !is_atomic_inline_element(tree.dom, cid) {
+            if total_delta_y.abs() > 1e-4
+                && tree.dom.nodes[cid].taffy_style.display != Display::None
+                && !tree.dom.nodes[cid].taffy_style.position.is_out_of_flow()
+            {
+                tree.dom.nodes[cid].unrounded_layout.location.y += total_delta_y;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Gather contiguous run of atomic inline elements (skipping empty text/comments/display:none).
+        let mut run = vec![cid];
+        let mut j = i + 1;
+        while j < children.len() {
+            let nc = children[j];
+            match &tree.dom.nodes[nc].kind {
+                NodeKind::Comment(_) => j += 1,
+                NodeKind::Text(s) if s.trim().is_empty() => j += 1,
+                NodeKind::Element(_)
+                    if tree.dom.nodes[nc].taffy_style.display == Display::None =>
+                {
+                    j += 1;
+                }
+                NodeKind::Element(_) if is_atomic_inline_element(tree.dom, nc) => {
+                    run.push(nc);
+                    j += 1;
+                }
+                _ => break,
+            }
+        }
+
+        if run.len() >= 2 {
+            let first_l = tree.dom.nodes[run[0]].unrounded_layout;
+            let last_l = tree.dom.nodes[*run.last().unwrap()].unrounded_layout;
+            let run_start_y = first_l.location.y - first_l.margin.top + total_delta_y;
+            let old_end_y = last_l.location.y + last_l.size.height + last_l.margin.bottom + total_delta_y;
+
+            // Break run into horizontal lines fitting within `inner_w`.
+            let mut lines: Vec<(Vec<(NodeId, f32, f32, f32, f32)>, f32, f32)> = Vec::new();
+            let mut cur_line: Vec<(NodeId, f32, f32, f32, f32)> = Vec::new();
+            let mut cur_x = 0.0f32;
+            let mut cur_h = 0.0f32;
+
+            for &item_id in &run {
+                let il = tree.dom.nodes[item_id].unrounded_layout;
+                let item_w = il.margin.left + il.size.width + il.margin.right;
+                let item_h = il.margin.top + il.size.height + il.margin.bottom;
+                if !cur_line.is_empty() && inner_w > 0.0 && cur_x + item_w > inner_w + 0.5 {
+                    lines.push((std::mem::take(&mut cur_line), cur_x, cur_h));
+                    cur_x = 0.0;
+                    cur_h = 0.0;
+                }
+                cur_line.push((item_id, cur_x, il.margin.left, il.margin.top, item_h));
+                cur_x += item_w;
+                cur_h = cur_h.max(item_h);
+            }
+            if !cur_line.is_empty() {
+                lines.push((cur_line, cur_x, cur_h));
+            }
+
+            let mut line_y = run_start_y;
+            for (items, line_w, line_h) in lines {
+                let align_x = match align {
+                    Alignment::Center => ((inner_w - line_w) * 0.5).max(0.0),
+                    Alignment::End | Alignment::Right => (inner_w - line_w).max(0.0),
+                    _ => 0.0,
+                };
+                for (item_id, rel_x, ml, mt, _item_h) in items {
+                    tree.dom.nodes[item_id].unrounded_layout.location = taffy::Point {
+                        x: content_left + align_x + rel_x + ml,
+                        y: line_y + mt,
+                    };
+                }
+                line_y += line_h;
+            }
+            total_delta_y += line_y - old_end_y;
+        } else if total_delta_y.abs() > 1e-4 {
+            tree.dom.nodes[cid].unrounded_layout.location.y += total_delta_y;
+        }
+
+        i = j;
+    }
+
+    if total_delta_y.abs() > 1e-4 && c_style.size.height.is_auto() {
+        output.size.height = (output.size.height + total_delta_y).max(0.0);
+    }
+}
+
+pub(crate) fn compute_abs_rects(
     dom: &mut Dom,
     id: NodeId,
     parent_x: f32,
     parent_y: f32,
     active_clip: Option<Rect>,
     parent_is_root: bool,
+    scroll_viewport: Rect,
+    containing_block: Rect,
 ) {
-    let (x, y, w, h, scroll_off, is_viewport_fixed, clips_children, children, hoisted) = {
+    let (
+        x,
+        y,
+        w,
+        h,
+        scroll_off,
+        is_viewport_fixed,
+        clips_children,
+        is_scroll,
+        pad,
+        bdr,
+        scroll_size,
+        client_size,
+        children,
+        hoisted,
+    ) = {
         let n = &dom.nodes[id];
         if n.taffy_style.display == Display::None {
             (
@@ -1554,32 +2176,101 @@ fn compute_abs_rects(
                 [0.0, 0.0],
                 false,
                 false,
+                false,
+                taffy::Rect::zero(),
+                taffy::Rect::zero(),
+                [0.0, 0.0],
+                [0.0, 0.0],
                 Vec::new(),
                 Vec::new(),
             )
         } else {
             let l = n.final_layout;
-            let (base_x, base_y, tx, ty, is_viewport_fixed) = if let Some(cv) = n.computed_values()
-            {
-                let fixed = cv.get_box().position
-                    == style::properties::longhands::position::computed_value::T::Fixed;
-                let (dx, dy) = transform_translation(&cv, l.size.width, l.size.height);
-                if fixed && parent_is_root {
-                    (0.0, 0.0, dx, dy, true)
+            let (base_x, base_y, tx, ty, is_viewport_fixed, is_sticky) =
+                if let Some(cv) = n.computed_values() {
+                    let pos_kind = cv.get_box().position;
+                    let fixed = pos_kind
+                        == style::properties::longhands::position::computed_value::T::Fixed;
+                    let sticky = pos_kind
+                        == style::properties::longhands::position::computed_value::T::Sticky;
+                    let (dx, dy) = transform_translation(&cv, l.size.width, l.size.height);
+                    if fixed && parent_is_root {
+                        (0.0, 0.0, dx, dy, true, false)
+                    } else {
+                        (parent_x, parent_y, dx, dy, false, sticky)
+                    }
                 } else {
-                    (parent_x, parent_y, dx, dy, false)
+                    (parent_x, parent_y, 0.0, 0.0, false, false)
+                };
+
+            let mut flow_x = base_x + l.location.x;
+            let mut flow_y = base_y + l.location.y;
+
+            if is_sticky && let Some(cv) = n.computed_values() {
+                use style::values::computed::Length;
+                use style::values::generics::position::GenericInset;
+                let pos = cv.get_position();
+                let resolve_v = |inset: &style::values::computed::Inset| -> Option<f32> {
+                    match inset {
+                        GenericInset::LengthPercentage(lp) => {
+                            Some(lp.resolve(Length::new(scroll_viewport.height)).px())
+                        }
+                        _ => None,
+                    }
+                };
+                let resolve_h = |inset: &style::values::computed::Inset| -> Option<f32> {
+                    match inset {
+                        GenericInset::LengthPercentage(lp) => {
+                            Some(lp.resolve(Length::new(scroll_viewport.width)).px())
+                        }
+                        _ => None,
+                    }
+                };
+
+                if let Some(t) = resolve_v(&pos.top) {
+                    let min_y = scroll_viewport.y + t;
+                    let max_y = (containing_block.y + containing_block.height - l.size.height)
+                        .max(flow_y);
+                    if min_y > flow_y {
+                        flow_y = min_y.min(max_y);
+                    }
+                } else if let Some(b) = resolve_v(&pos.bottom) {
+                    let max_y = scroll_viewport.y + scroll_viewport.height - b - l.size.height;
+                    let min_y = containing_block.y.min(flow_y);
+                    if max_y < flow_y {
+                        flow_y = max_y.max(min_y);
+                    }
                 }
-            } else {
-                (parent_x, parent_y, 0.0, 0.0, false)
-            };
+
+                if let Some(left) = resolve_h(&pos.left) {
+                    let min_x = scroll_viewport.x + left;
+                    let max_x = (containing_block.x + containing_block.width - l.size.width)
+                        .max(flow_x);
+                    if min_x > flow_x {
+                        flow_x = min_x.min(max_x);
+                    }
+                } else if let Some(right) = resolve_h(&pos.right) {
+                    let max_x = scroll_viewport.x + scroll_viewport.width - right - l.size.width;
+                    let min_x = containing_block.x.min(flow_x);
+                    if max_x < flow_x {
+                        flow_x = max_x.max(min_x);
+                    }
+                }
+            }
+
             (
-                base_x + l.location.x + tx,
-                base_y + l.location.y + ty,
+                flow_x + tx,
+                flow_y + ty,
                 l.size.width,
                 l.size.height,
                 n.scroll_offset,
                 is_viewport_fixed,
                 n.is_overflow_clipped(),
+                dom.is_scroll_container(id),
+                l.padding,
+                l.border,
+                n.scroll_size,
+                n.client_size(),
                 n.children.clone(),
                 n.hoisted_children
                     .iter()
@@ -1602,30 +2293,557 @@ fn compute_abs_rects(
         node.clip_rect = node_clip;
     }
 
+    let own_pad_box = dom.nodes[id].padding_box_rect();
     let child_clip = if clips_children {
-        let own_clip = dom.nodes[id].padding_box_rect();
         Some(match node_clip {
-            Some(anc) => anc.intersect(own_clip),
-            None => own_clip,
+            Some(anc) => anc.intersect(own_pad_box),
+            None => own_pad_box,
         })
     } else {
         node_clip
     };
 
+    let is_root = id == dom.html_id;
+    let next_scroll_viewport = if is_root {
+        scroll_viewport
+    } else if is_scroll {
+        own_pad_box
+    } else {
+        scroll_viewport
+    };
+
+    let content_w = (w - bdr.left - bdr.right - pad.left - pad.right).max(0.0);
+    let content_h = (h - bdr.top - bdr.bottom - pad.top - pad.bottom).max(0.0);
+    let cb_w = if is_scroll || is_root {
+        scroll_size[0].max(client_size[0]).max(content_w)
+    } else {
+        content_w
+    };
+    let cb_h = if is_scroll || is_root {
+        scroll_size[1].max(client_size[1]).max(content_h)
+    } else {
+        content_h
+    };
+    let child_cb = Rect {
+        x: x + bdr.left + pad.left - scroll_off[0],
+        y: y + bdr.top + pad.top - scroll_off[1],
+        width: cb_w,
+        height: cb_h,
+    };
+
     let child_origin_x = x - scroll_off[0];
     let child_origin_y = y - scroll_off[1];
-    let is_root = id == dom.html_id;
 
     // Visit in-flow children relative to their DOM parent; out-of-flow (absolute/fixed)
     // children are visited below via their claiming containing block's `hoisted_children`.
     for c in children {
         if !is_node_out_of_flow(dom, c) {
-            compute_abs_rects(dom, c, child_origin_x, child_origin_y, child_clip, is_root);
+            compute_abs_rects(
+                dom,
+                c,
+                child_origin_x,
+                child_origin_y,
+                child_clip,
+                is_root,
+                next_scroll_viewport,
+                child_cb,
+            );
         }
     }
-    for h in hoisted {
-        compute_abs_rects(dom, h, child_origin_x, child_origin_y, child_clip, is_root);
+    for h_id in hoisted {
+        compute_abs_rects(
+            dom,
+            h_id,
+            child_origin_x,
+            child_origin_y,
+            child_clip,
+            is_root,
+            next_scroll_viewport,
+            child_cb,
+        );
     }
+}
+
+fn to_alpha_marker(mut n: i32, upper: bool) -> String {
+    if n <= 0 {
+        return n.to_string();
+    }
+    let base = if upper { b'A' } else { b'a' };
+    let mut chars = Vec::new();
+    while n > 0 {
+        n -= 1;
+        chars.push((base + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+fn to_roman_marker(mut n: i32, upper: bool) -> String {
+    if !(1..=3999).contains(&n) {
+        return n.to_string();
+    }
+    const TABLE: &[(i32, &str)] = &[
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut out = String::new();
+    for &(val, sym) in TABLE {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    if upper {
+        out.to_ascii_uppercase()
+    } else {
+        out
+    }
+}
+
+fn list_marker_text(cv: &ComputedValues, item_index: i32) -> Option<String> {
+    use style::counter_style::CounterStyle;
+    match &cv.get_list().list_style_type.0 {
+        CounterStyle::None => None,
+        CounterStyle::String(s) => Some(s.as_ref().to_string()),
+        CounterStyle::Name(ident) => match ident.0.as_ref() {
+            "disc" => Some("\u{2022}".to_string()),
+            "circle" => Some("\u{25E6}".to_string()),
+            "square" => Some("\u{25AA}".to_string()),
+            "decimal" => Some(format!("{item_index}.")),
+            "decimal-leading-zero" => Some(format!("{item_index:02}.")),
+            "lower-alpha" | "lower-latin" => Some(format!("{}.", to_alpha_marker(item_index, false))),
+            "upper-alpha" | "upper-latin" => Some(format!("{}.", to_alpha_marker(item_index, true))),
+            "lower-roman" => Some(format!("{}.", to_roman_marker(item_index, false))),
+            "upper-roman" => Some(format!("{}.", to_roman_marker(item_index, true))),
+            _ => Some("\u{2022}".to_string()),
+        },
+        CounterStyle::Symbols { .. } => Some("\u{2022}".to_string()),
+    }
+}
+
+/// Computes pre-shaped list markers (`•`, `◦`, `▪`, `1.`, `2.`, ...) for visible `<li>` /
+/// `display: list-item` elements whose `list-style-type` is not `none`.
+fn compute_list_markers(dom: &Dom, text: &mut TextContext) {
+    text.list_markers.clear();
+
+    fn walk(dom: &Dom, id: NodeId, text: &mut TextContext) {
+        let Some(node) = dom.nodes.get(id) else {
+            return;
+        };
+        if node.taffy_style.display == Display::None {
+            return;
+        }
+        let start_index = node
+            .as_element()
+            .filter(|el| el.raw_tag == "ol")
+            .and_then(|el| el.get_attr("start"))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(1);
+        let mut next_index = start_index;
+
+        for &cid in &node.children {
+            let Some(cn) = dom.nodes.get(cid) else {
+                continue;
+            };
+            if cn.taffy_style.display == Display::None {
+                continue;
+            }
+            if let Some(el) = cn.as_element()
+                && let Some(cv) = cn.computed_values()
+            {
+                let disp = cv.get_box().display;
+                let is_li = disp.is_list_item()
+                    || (el.raw_tag == "li"
+                        && disp.outside()
+                            == style::values::specified::box_::DisplayOutside::Block
+                        && matches!(disp.inside(), DisplayInside::Flow | DisplayInside::FlowRoot));
+                if is_li {
+                    if let Some(explicit) = el
+                        .get_attr("value")
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                    {
+                        next_index = explicit;
+                    }
+                    let idx = next_index;
+                    next_index += 1;
+
+                    if let Some(marker_str) = list_marker_text(&cv, idx)
+                        && !marker_str.is_empty()
+                    {
+                        let spec = text_style_from_cv(&cv);
+                        let marker_layout = text.shape_text_with_spec(&marker_str, &spec, None);
+                        let r = cn.abs_rect;
+                        let pad = cn.final_layout.padding;
+                        let bdr = cn.final_layout.border;
+                        let gap = (spec.font_size * 0.45).max(5.0);
+                        let origin_x = r.x - marker_layout.width() - gap;
+                        let origin_y = r.y + pad.top + bdr.top;
+                        text.list_markers.insert(
+                            cid,
+                            ListMarkerLayout {
+                                layout: marker_layout,
+                                origin_x,
+                                origin_y,
+                            },
+                        );
+                    }
+                }
+            }
+            walk(dom, cid, text);
+        }
+    }
+
+    walk(dom, dom.body_id, text);
+}
+
+/// Computes layout rectangles and shaped text for CSS `::before` and `::after` pseudo-elements
+/// that were not already folded inline into an IFC text run (covering `position: absolute`/`fixed`,
+/// flex/block containers, and decorative `content: ""` pseudo-elements).
+fn compute_pseudo_elements(dom: &Dom, text: &mut TextContext, viewport_rect: Rect) {
+    text.pseudo_elements.clear();
+
+    let mut folded: HashSet<(NodeId, bool)> = HashSet::new();
+    for entries in text.ifc_folded_pseudos.values() {
+        for &pair in entries {
+            folded.insert(pair);
+        }
+    }
+
+    fn nearest_positioned_cb(dom: &Dom, id: NodeId, viewport_rect: Rect) -> Rect {
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            if let Some(node) = dom.nodes.get(nid)
+                && let Some(cv) = node.computed_values()
+            {
+                if cv.get_box().position
+                    != style::properties::longhands::position::computed_value::T::Static
+                {
+                    return node.abs_rect;
+                }
+            }
+            cur = dom.nodes.get(nid).and_then(|n| n.parent);
+        }
+        viewport_rect
+    }
+
+    fn walk(
+        dom: &Dom,
+        id: NodeId,
+        text: &mut TextContext,
+        folded: &HashSet<(NodeId, bool)>,
+        viewport_rect: Rect,
+    ) {
+        let Some(node) = dom.nodes.get(id) else {
+            return;
+        };
+        if node.taffy_style.display == Display::None {
+            return;
+        }
+        if matches!(node.kind, NodeKind::Element(_)) {
+            for (is_after, pseudo) in [
+                (false, style::selector_parser::PseudoElement::Before),
+                (true, style::selector_parser::PseudoElement::After),
+            ] {
+                if folded.contains(&(id, is_after)) {
+                    continue;
+                }
+                let Some(pcv) = node.pseudo_computed_values(&pseudo) else {
+                    continue;
+                };
+                let Some(raw_text) = extract_pseudo_content_text(&pcv) else {
+                    continue;
+                };
+
+                let box_s = pcv.get_box();
+                let pos_kind = box_s.position;
+                let is_fixed = pos_kind
+                    == style::properties::longhands::position::computed_value::T::Fixed;
+                let is_abs = pos_kind
+                    == style::properties::longhands::position::computed_value::T::Absolute;
+                let is_oof = is_abs || is_fixed;
+
+                let r = node.abs_rect;
+                let parent_pad = node.final_layout.padding;
+                let parent_bdr = node.final_layout.border;
+                let content_box = Rect {
+                    x: r.x + parent_bdr.left + parent_pad.left - node.scroll_offset[0],
+                    y: r.y + parent_bdr.top + parent_pad.top - node.scroll_offset[1],
+                    width: (r.width
+                        - parent_bdr.left
+                        - parent_bdr.right
+                        - parent_pad.left
+                        - parent_pad.right)
+                        .max(0.0),
+                    height: (r.height
+                        - parent_bdr.top
+                        - parent_bdr.bottom
+                        - parent_pad.top
+                        - parent_pad.bottom)
+                        .max(0.0),
+                };
+
+                let cb = if is_fixed {
+                    viewport_rect
+                } else if is_abs {
+                    nearest_positioned_cb(dom, id, viewport_rect)
+                } else {
+                    content_box
+                };
+
+                let p_taffy = stylo_taffy::to_taffy_style(&pcv);
+                let pad_l = p_taffy
+                    .padding
+                    .left
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let pad_r = p_taffy
+                    .padding
+                    .right
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let pad_t = p_taffy
+                    .padding
+                    .top
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let pad_b = p_taffy
+                    .padding
+                    .bottom
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let bdr_l = p_taffy
+                    .border
+                    .left
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let bdr_r = p_taffy
+                    .border
+                    .right
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let bdr_t = p_taffy
+                    .border
+                    .top
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let bdr_b = p_taffy
+                    .border
+                    .bottom
+                    .resolve_or_zero(Some(cb.width), resolve_stylo_calc_value);
+                let pad_bdr_h = pad_l + pad_r + bdr_l + bdr_r;
+                let pad_bdr_v = pad_t + pad_b + bdr_t + bdr_b;
+
+                let explicit_w = p_taffy
+                    .size
+                    .width
+                    .maybe_resolve(Some(cb.width), resolve_stylo_calc_value);
+                let explicit_h = p_taffy
+                    .size
+                    .height
+                    .maybe_resolve(Some(cb.height), resolve_stylo_calc_value);
+                let ins_l = p_taffy
+                    .inset
+                    .left
+                    .maybe_resolve(Some(cb.width), resolve_stylo_calc_value);
+                let ins_r = p_taffy
+                    .inset
+                    .right
+                    .maybe_resolve(Some(cb.width), resolve_stylo_calc_value);
+                let ins_t = p_taffy
+                    .inset
+                    .top
+                    .maybe_resolve(Some(cb.height), resolve_stylo_calc_value);
+                let ins_b = p_taffy
+                    .inset
+                    .bottom
+                    .maybe_resolve(Some(cb.height), resolve_stylo_calc_value);
+
+                let is_border_box = p_taffy.box_sizing == taffy::BoxSizing::BorderBox;
+                let resolved_explicit_w = explicit_w.map(|w| {
+                    if is_border_box {
+                        w.max(pad_bdr_h)
+                    } else {
+                        w + pad_bdr_h
+                    }
+                });
+                let resolved_explicit_h = explicit_h.map(|h| {
+                    if is_border_box {
+                        h.max(pad_bdr_v)
+                    } else {
+                        h + pad_bdr_v
+                    }
+                });
+
+                let spec = text_style_from_cv(&pcv);
+                let prepared = prepare_leaf_text(&raw_text, &spec, true);
+                let nowrap = spec.text_wrap_mode == TextWrapMode::Nowrap;
+
+                let max_text_w = if nowrap {
+                    None
+                } else {
+                    resolved_explicit_w
+                        .or_else(|| match (is_oof, ins_l, ins_r) {
+                            (true, Some(l), Some(ri)) => Some((cb.width - l - ri).max(0.0)),
+                            _ => None,
+                        })
+                        .map(|w| (w - pad_bdr_h).max(1.0))
+                };
+
+                let mut shaped = if !prepared.is_empty() {
+                    Some(text.shape_text_with_spec(&prepared, &spec, max_text_w))
+                } else {
+                    None
+                };
+
+                let text_w = shaped.as_ref().map(|l| l.width()).unwrap_or(0.0);
+                let text_h = shaped.as_ref().map(|l| l.height()).unwrap_or(0.0);
+
+                let pw = resolved_explicit_w.unwrap_or_else(|| {
+                    if is_oof {
+                        if let (Some(l), Some(ri)) = (ins_l, ins_r) {
+                            (cb.width - l - ri).max(0.0)
+                        } else {
+                            text_w + pad_bdr_h
+                        }
+                    } else if box_s.display.outside()
+                        == style::values::specified::box_::DisplayOutside::Block
+                        && node.taffy_style.display != Display::Flex
+                    {
+                        cb.width.max(text_w + pad_bdr_h)
+                    } else {
+                        text_w + pad_bdr_h
+                    }
+                });
+
+                let ph = resolved_explicit_h.unwrap_or_else(|| {
+                    if is_oof {
+                        if let (Some(t), Some(b)) = (ins_t, ins_b) {
+                            (cb.height - t - b).max(0.0)
+                        } else {
+                            text_h + pad_bdr_v
+                        }
+                    } else {
+                        text_h + pad_bdr_v
+                    }
+                });
+
+                // Apply `text-align` to the pseudo-element's text layout within its inner width.
+                let inner_pw = (pw - pad_bdr_h).max(0.0);
+                let align = parley_alignment_from_computed(&pcv);
+                if let Some(ref mut layout) = shaped
+                    && inner_pw > 0.0
+                    && !matches!(align, Alignment::Start | Alignment::Left)
+                    && !(nowrap && inner_pw < layout.width() - 0.5)
+                {
+                    let align_w = inner_pw.max(layout.width() + 0.5);
+                    layout.set_alignment(align, AlignmentOptions::default());
+                    layout.break_all_lines(Some(align_w));
+                }
+
+                let (mut px, mut py) = if is_oof {
+                    let x = if let Some(l) = ins_l {
+                        cb.x + l
+                    } else if let Some(ri) = ins_r {
+                        cb.x + cb.width - ri - pw
+                    } else {
+                        cb.x
+                    };
+                    let y = if let Some(t) = ins_t {
+                        cb.y + t
+                    } else if let Some(b) = ins_b {
+                        cb.y + cb.height - b - ph
+                    } else {
+                        cb.y
+                    };
+                    (x, y)
+                } else if node.taffy_style.display == Display::Flex {
+                    let jc = node.taffy_style.justify_content.keyword;
+                    let ai = node.taffy_style.align_items.keyword;
+                    let is_col = matches!(
+                        node.taffy_style.flex_direction,
+                        FlexDirection::Column | FlexDirection::ColumnReverse
+                    );
+                    let x = if !is_col {
+                        match jc {
+                            taffy::AlignContentKeyword::Center => cb.x + (cb.width - pw) * 0.5,
+                            taffy::AlignContentKeyword::End
+                            | taffy::AlignContentKeyword::FlexEnd => cb.x + cb.width - pw,
+                            _ => cb.x,
+                        }
+                    } else {
+                        match ai {
+                            taffy::AlignItemsKeyword::Center => cb.x + (cb.width - pw) * 0.5,
+                            taffy::AlignItemsKeyword::End | taffy::AlignItemsKeyword::FlexEnd => {
+                                cb.x + cb.width - pw
+                            }
+                            _ => cb.x,
+                        }
+                    };
+                    let y = if !is_col {
+                        match ai {
+                            taffy::AlignItemsKeyword::Center => cb.y + (cb.height - ph) * 0.5,
+                            taffy::AlignItemsKeyword::End | taffy::AlignItemsKeyword::FlexEnd => {
+                                cb.y + cb.height - ph
+                            }
+                            _ => cb.y,
+                        }
+                    } else {
+                        match jc {
+                            taffy::AlignContentKeyword::Center => cb.y + (cb.height - ph) * 0.5,
+                            taffy::AlignContentKeyword::End
+                            | taffy::AlignContentKeyword::FlexEnd => cb.y + cb.height - ph,
+                            _ => cb.y,
+                        }
+                    };
+                    (x, y)
+                } else {
+                    let parent_align = text_alignment_for_node(dom, id);
+                    let x = match parent_align {
+                        Alignment::Center => cb.x + ((cb.width - pw) * 0.5).max(0.0),
+                        Alignment::End | Alignment::Right => cb.x + (cb.width - pw).max(0.0),
+                        _ => cb.x,
+                    };
+                    let y = if is_after {
+                        cb.y + (cb.height - ph).max(0.0)
+                    } else {
+                        cb.y
+                    };
+                    (x, y)
+                };
+
+                let (tx, ty) = transform_translation(&pcv, pw, ph);
+                px += tx;
+                py += ty;
+
+                text.pseudo_elements.insert(
+                    (id, is_after),
+                    PseudoElementLayout {
+                        rect: Rect {
+                            x: px,
+                            y: py,
+                            width: pw,
+                            height: ph,
+                        },
+                        text_origin_x: px + bdr_l + pad_l,
+                        text_origin_y: py + bdr_t + pad_t,
+                        layout: shaped,
+                        is_absolute: is_oof,
+                    },
+                );
+            }
+        }
+
+        for &cid in &node.children {
+            walk(dom, cid, text, folded, viewport_rect);
+        }
+    }
+
+    walk(dom, dom.body_id, text, &folded, viewport_rect);
 }
 
 pub fn hit_test(dom: &Dom, px: f32, py: f32) -> Option<NodeId> {
@@ -2864,5 +4082,384 @@ mod tests {
         );
         #[cfg(not(target_os = "macos"))]
         let _ = (c_small, c_large);
+    }
+
+    #[test]
+    fn mixed_percent_px_calc_clamp_min_max_resolve_exact_widths() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            * { box-sizing: border-box; }
+            body { margin: 0; }
+            .parent-400 { width: 400px; }
+            .parent-200 { width: 200px; }
+            .parent-100 { width: 100px; }
+            .c-sub { width: calc(100% - 40px); height: 20px; }
+            .c-clamp { width: clamp(80px, 50%, 150px); height: 20px; }
+            .c-min { width: min(120px, 90%); height: 20px; }
+            .c-max { width: max(140px, 30%); height: 20px; }
+            .c-text-leaf { width: calc(100% - 60px); font-size: 16px; }
+            "#,
+        );
+
+        let p400 = dom.create_element("div");
+        dom.set_attribute(p400, "class", "parent-400");
+        dom.append_child(dom.body_id, p400);
+
+        let sub = dom.create_element("div");
+        dom.set_attribute(sub, "class", "c-sub");
+        let clamp_wide = dom.create_element("div");
+        dom.set_attribute(clamp_wide, "class", "c-clamp");
+        let min_wide = dom.create_element("div");
+        dom.set_attribute(min_wide, "class", "c-min");
+        let max_wide = dom.create_element("div");
+        dom.set_attribute(max_wide, "class", "c-max");
+        let leaf = dom.create_element("div");
+        dom.set_attribute(leaf, "class", "c-text-leaf");
+        let leaf_t = dom.create_text("Calc text leaf");
+        dom.append_child(leaf, leaf_t);
+        for c in [sub, clamp_wide, min_wide, max_wide, leaf] {
+            dom.append_child(p400, c);
+        }
+
+        let p200 = dom.create_element("div");
+        dom.set_attribute(p200, "class", "parent-200");
+        dom.append_child(dom.body_id, p200);
+        let clamp_mid = dom.create_element("div");
+        dom.set_attribute(clamp_mid, "class", "c-clamp");
+        dom.append_child(p200, clamp_mid);
+
+        let p100 = dom.create_element("div");
+        dom.set_attribute(p100, "class", "parent-100");
+        dom.append_child(dom.body_id, p100);
+        let clamp_narrow = dom.create_element("div");
+        dom.set_attribute(clamp_narrow, "class", "c-clamp");
+        let min_narrow = dom.create_element("div");
+        dom.set_attribute(min_narrow, "class", "c-min");
+        let max_narrow = dom.create_element("div");
+        dom.set_attribute(max_narrow, "class", "c-max");
+        for c in [clamp_narrow, min_narrow, max_narrow] {
+            dom.append_child(p100, c);
+        }
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // In 400px parent:
+        assert!((dom.get_bounding_client_rect(sub).width - 360.0).abs() <= 0.5);
+        assert!((dom.get_bounding_client_rect(clamp_wide).width - 150.0).abs() <= 0.5); // 50%=200 clamped to 150
+        assert!((dom.get_bounding_client_rect(min_wide).width - 120.0).abs() <= 0.5); // min(120, 360)=120
+        assert!((dom.get_bounding_client_rect(max_wide).width - 140.0).abs() <= 0.5); // max(140, 120)=140
+        assert!((dom.get_bounding_client_rect(leaf).width - 340.0).abs() <= 0.5); // calc(100%-60px)=340
+
+        // In 200px parent: clamp(80, 100, 150) = 100
+        assert!((dom.get_bounding_client_rect(clamp_mid).width - 100.0).abs() <= 0.5);
+
+        // In 100px parent:
+        assert!((dom.get_bounding_client_rect(clamp_narrow).width - 80.0).abs() <= 0.5); // 50%=50 clamped to 80
+        assert!((dom.get_bounding_client_rect(min_narrow).width - 90.0).abs() <= 0.5); // min(120, 90)=90
+        assert!((dom.get_bounding_client_rect(max_narrow).width - 140.0).abs() <= 0.5); // max(140, 30)=140
+    }
+
+    #[test]
+    fn white_space_pre_nowrap_and_text_overflow_ellipsis() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { margin: 0; font-size: 16px; }
+            .pre-box { width: 300px; }
+            .pre-line { width: 300px; white-space: pre-line; }
+            .nowrap { width: 80px; white-space: nowrap; }
+            .truncate { width: 100px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+            "#,
+        );
+
+        let pre = dom.create_element("pre");
+        dom.set_attribute(pre, "class", "pre-box");
+        let pre_txt = dom.create_text("line1\n    indented\nline3");
+        dom.append_child(pre, pre_txt);
+        dom.append_child(dom.body_id, pre);
+
+        let pre_line = dom.create_element("div");
+        dom.set_attribute(pre_line, "class", "pre-line");
+        let pl_txt = dom.create_text("first   word\n   second   line");
+        dom.append_child(pre_line, pl_txt);
+        dom.append_child(dom.body_id, pre_line);
+
+        let nowrap = dom.create_element("div");
+        dom.set_attribute(nowrap, "class", "nowrap");
+        let nw_txt = dom.create_text("This very long sentence must stay on one single line");
+        dom.append_child(nowrap, nw_txt);
+        dom.append_child(dom.body_id, nowrap);
+
+        let trunc = dom.create_element("div");
+        dom.set_attribute(trunc, "class", "truncate");
+        let tr_txt = dom.create_text("Long truncatable headline that exceeds one hundred pixels");
+        dom.append_child(trunc, tr_txt);
+        dom.append_child(dom.body_id, trunc);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // `<pre>` preserves all 3 lines AND leading indentation spaces on line 2.
+        let pre_layout = &text_ctx.layouts[&pre];
+        assert_eq!(pre_layout.lines().count(), 3, "<pre> must preserve 3 lines");
+        let l1_w = pre_layout.get(0).unwrap().metrics().advance;
+        let l2_w = pre_layout.get(1).unwrap().metrics().advance;
+        assert!(
+            l2_w > l1_w + 20.0,
+            "indented line2 ({l2_w}) should preserve leading spaces vs line1 ({l1_w})"
+        );
+
+        // `white-space: pre-line` preserves 2 lines while collapsing internal spaces.
+        assert_eq!(
+            text_ctx.layouts[&pre_line].lines().count(),
+            2,
+            "pre-line must preserve explicit newline"
+        );
+
+        // `white-space: nowrap` keeps strictly 1 line despite 80px box width.
+        let nw_layout = &text_ctx.layouts[&nowrap];
+        assert_eq!(nw_layout.lines().count(), 1, "nowrap must stay single-line");
+        assert!(nw_layout.width() > 200.0);
+
+        // `text-overflow: ellipsis` truncates to fit <= 100px on 1 line.
+        let tr_layout = &text_ctx.layouts[&trunc];
+        assert_eq!(tr_layout.lines().count(), 1);
+        assert!(
+            tr_layout.width() <= 100.5 && tr_layout.width() > 40.0,
+            "truncated ellipsis layout must fit inside 100px box, got {}",
+            tr_layout.width()
+        );
+        // Verify ellipsis glyph count is strictly fewer than untruncated nowrap text.
+        assert!(collect_glyph_ids(tr_layout).len() < collect_glyph_ids(nw_layout).len());
+    }
+
+    #[test]
+    fn inline_block_siblings_flow_horizontally_and_checkbox_stays_inline() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            * { box-sizing: border-box; }
+            body { margin: 0; font-size: 16px; }
+            .scores { width: 220px; }
+            .chip { display: inline-block; width: 90px; height: 40px; margin-right: 10px; }
+            .task-list { list-style-type: none; padding-left: 0; }
+            "#,
+        );
+
+        // 3 inline-block chips (100px each including margin) in 220px container -> chip0 & chip1
+        // sit side-by-side on row 1, chip2 wraps onto row 2!
+        let scores = dom.create_element("div");
+        dom.set_attribute(scores, "class", "scores");
+        let c0 = dom.create_element("div");
+        dom.set_attribute(c0, "class", "chip");
+        let c0_t = dom.create_text("128");
+        dom.append_child(c0, c0_t);
+        let c1 = dom.create_element("div");
+        dom.set_attribute(c1, "class", "chip");
+        let c1_t = dom.create_text("512");
+        dom.append_child(c1, c1_t);
+        let c2 = dom.create_element("div");
+        dom.set_attribute(c2, "class", "chip");
+        let c2_t = dom.create_text("1024");
+        dom.append_child(c2, c2_t);
+        for c in [c0, c1, c2] {
+            dom.append_child(scores, c);
+        }
+        dom.append_child(dom.body_id, scores);
+
+        // GFM task list item: `<li><input type="checkbox" checked> Ship Wave 1B</li>`
+        let ul = dom.create_element("ul");
+        dom.set_attribute(ul, "class", "task-list");
+        let li = dom.create_element("li");
+        let cb = dom.create_element("input");
+        dom.set_attribute(cb, "type", "checkbox");
+        dom.set_attribute(cb, "checked", "");
+        let task_txt = dom.create_text(" Ship Wave 1B");
+        dom.append_child(li, cb);
+        dom.append_child(li, task_txt);
+        dom.append_child(ul, li);
+        dom.append_child(dom.body_id, ul);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let r0 = dom.get_bounding_client_rect(c0);
+        let r1 = dom.get_bounding_client_rect(c1);
+        let r2 = dom.get_bounding_client_rect(c2);
+        assert!(
+            r1.x >= r0.x + r0.width + 8.0,
+            "chip1 ({r1:?}) must sit to the right of chip0 ({r0:?})"
+        );
+        assert!(
+            (r1.y - r0.y).abs() <= 2.0,
+            "chip0 and chip1 must share row 1: r0={r0:?}, r1={r1:?}"
+        );
+        assert!(
+            r2.y >= r0.y + r0.height - 1.0 && r2.x < 10.0,
+            "chip2 ({r2:?}) must wrap onto row 2 under chip0 ({r0:?})"
+        );
+
+        // Checkbox inside <li> stays inline beside text on a single line!
+        let li_r = dom.get_bounding_client_rect(li);
+        let cb_r = dom.get_bounding_client_rect(cb);
+        assert_eq!(
+            text_ctx.layouts[&li].lines().count(),
+            1,
+            "checkbox + task text must stay on a single inline row"
+        );
+        assert!(
+            li_r.height < 35.0,
+            "inline checkbox li height should be single line, got {}",
+            li_r.height
+        );
+        assert!(
+            (cb_r.width - 13.0).abs() <= 1.0 && (cb_r.height - 13.0).abs() <= 1.0,
+            "checkbox should stay 13x13 inside IFC, got {cb_r:?}"
+        );
+    }
+
+    #[test]
+    fn list_markers_sticky_clamping_and_pseudo_elements_layout() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r##"
+            * { box-sizing: border-box; }
+            body { margin: 0; font-size: 16px; }
+            .no-marker { list-style-type: none; }
+            .scroller { width: 300px; height: 200px; overflow-y: auto; }
+            .section { width: 280px; height: 300px; }
+            .sticky-spacer { height: 50px; }
+            .sticky-hdr { position: sticky; top: 10px; height: 40px; }
+            .filler { height: 600px; }
+            .score-box { position: relative; width: 120px; height: 55px; padding-top: 25px; text-align: center; }
+            .score-box::after { content: "SCORE"; position: absolute; top: 8px; left: 0; width: 100%; font-size: 13px; text-align: center; }
+            .badge::before { content: "#"; }
+            "##,
+        );
+
+        // 1. Lists: <ul>, <ol>, and list-style-type: none
+        let ul = dom.create_element("ul");
+        let ul_li = dom.create_element("li");
+        let ul_t = dom.create_text("Bullet");
+        dom.append_child(ul_li, ul_t);
+        dom.append_child(ul, ul_li);
+        dom.append_child(dom.body_id, ul);
+
+        let ol = dom.create_element("ol");
+        let ol_li1 = dom.create_element("li");
+        let ol_t1 = dom.create_text("First");
+        dom.append_child(ol_li1, ol_t1);
+        let ol_li2 = dom.create_element("li");
+        let ol_t2 = dom.create_text("Second");
+        dom.append_child(ol_li2, ol_t2);
+        dom.append_child(ol, ol_li1);
+        dom.append_child(ol, ol_li2);
+        dom.append_child(dom.body_id, ol);
+
+        let none_ul = dom.create_element("ul");
+        dom.set_attribute(none_ul, "class", "no-marker");
+        let none_li = dom.create_element("li");
+        let none_t = dom.create_text("Plain");
+        dom.append_child(none_li, none_t);
+        dom.append_child(none_ul, none_li);
+        dom.append_child(dom.body_id, none_ul);
+
+        // 2. Sticky header inside section inside scroller (with 50px spacer above so scroll=0 is un-stuck)
+        let scroller = dom.create_element("div");
+        dom.set_attribute(scroller, "class", "scroller");
+        let section = dom.create_element("div");
+        dom.set_attribute(section, "class", "section");
+        let spacer = dom.create_element("div");
+        dom.set_attribute(spacer, "class", "sticky-spacer");
+        dom.append_child(section, spacer);
+        let sticky = dom.create_element("div");
+        dom.set_attribute(sticky, "class", "sticky-hdr");
+        let st_t = dom.create_text("Sticky");
+        dom.append_child(sticky, st_t);
+        dom.append_child(section, sticky);
+        dom.append_child(scroller, section);
+        let filler = dom.create_element("div");
+        dom.set_attribute(filler, "class", "filler");
+        dom.append_child(scroller, filler);
+        dom.append_child(dom.body_id, scroller);
+
+        // 3. ::after absolute (2048 SCORE) + ::before inline (#)
+        let score = dom.create_element("div");
+        dom.set_attribute(score, "class", "score-box");
+        let sc_t = dom.create_text("2048");
+        dom.append_child(score, sc_t);
+        dom.append_child(dom.body_id, score);
+
+        let badge = dom.create_element("div");
+        dom.set_attribute(badge, "class", "badge");
+        let b_t = dom.create_text("keel");
+        dom.append_child(badge, b_t);
+        dom.append_child(dom.body_id, badge);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // Verify list markers exist and sit to the left of <li>, skipped for list-style: none.
+        let ul_m = text_ctx.list_markers.get(&ul_li).expect("ul li marker");
+        assert!(ul_m.origin_x < dom.get_bounding_client_rect(ul_li).x);
+        assert!(text_ctx.list_markers.contains_key(&ol_li1));
+        assert!(text_ctx.list_markers.contains_key(&ol_li2));
+        assert!(!text_ctx.list_markers.contains_key(&none_li));
+
+        // Verify sticky clamping at scroll=0 (un-stuck at +50), scroll=120 (clamped at +10), and scroll=290 (pushed by section bottom).
+        let scroller_r = dom.get_bounding_client_rect(scroller);
+        let sticky_0 = dom.get_bounding_client_rect(sticky);
+        assert!(
+            (sticky_0.y - (scroller_r.y + 50.0)).abs() <= 1.5,
+            "un-stuck sticky at scroll=0 should sit at scroller.y + 50 ({}), got {}",
+            scroller_r.y + 50.0,
+            sticky_0.y
+        );
+
+        dom.set_scroll_offset(scroller, 0.0, 120.0);
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let sticky_120 = dom.get_bounding_client_rect(sticky);
+        assert!(
+            (sticky_120.y - (scroller_r.y + 10.0)).abs() <= 1.5,
+            "sticky should clamp at scroller.y + 10 ({}), got {}",
+            scroller_r.y + 10.0,
+            sticky_120.y
+        );
+
+        // Section height=300, sticky height=40 -> at scroll=290, section bottom is scroller.y + 10,
+        // so sticky must be pushed up to section_bottom - 40 = scroller.y - 30!
+        dom.set_scroll_offset(scroller, 0.0, 290.0);
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let sticky_290 = dom.get_bounding_client_rect(sticky);
+        assert!(
+            (sticky_290.y - (scroller_r.y - 30.0)).abs() <= 1.5,
+            "sticky should be pushed out by section bottom ({}), got {}",
+            scroller_r.y - 30.0,
+            sticky_290.y
+        );
+
+        // Verify ::after absolute pseudo-element ("SCORE") positioned at score.y + 8 and full 120px width.
+        let score_r = dom.get_bounding_client_rect(score);
+        let after_pl = text_ctx
+            .pseudo_elements
+            .get(&(score, true))
+            .expect("::after pseudo layout");
+        assert!((after_pl.rect.y - (score_r.y + 8.0)).abs() <= 1.0);
+        assert!((after_pl.rect.width - 120.0).abs() <= 1.0);
+        assert!(after_pl.layout.is_some());
+
+        // Verify ::before inline ("#") folded into `.badge` IFC layout (wider than "keel" alone).
+        let badge_layout = &text_ctx.layouts[&badge];
+        assert_eq!(collect_glyph_ids(badge_layout).len(), 5, "'#keel' should have 5 glyphs");
     }
 }
