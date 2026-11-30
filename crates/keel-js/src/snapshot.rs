@@ -2,14 +2,16 @@ use crate::fast_api::*;
 use crate::{
     DOM_PRELUDE_JS, cb_compare_document_position, cb_contains, cb_create_comment,
     cb_create_element, cb_create_element_ns, cb_create_text, cb_get_active_element,
-    cb_get_attribute, cb_get_attribute_names, cb_get_child_count, cb_get_computed_style,
-    cb_get_element_by_id, cb_get_first_child, cb_get_input_value, cb_get_last_child,
-    cb_get_next_sibling, cb_get_node_type, cb_get_parent, cb_get_prev_sibling, cb_get_rect_h,
-    cb_get_rect_w, cb_get_rect_x, cb_get_rect_y, cb_get_tag_name, cb_get_text, cb_has_attribute,
-    cb_has_attributes, cb_insert_before, cb_is_connected, cb_is_focusable, cb_is_svg, cb_log,
-    cb_mark_wrapped, cb_next_tab_target, cb_now_ms, cb_on_wrapper_gc, cb_remove_attribute,
-    cb_remove_child, cb_set_attribute, cb_set_focus, cb_set_input_value, cb_set_text,
-    eval_in_scope, init_v8_once, install_host_bindings,
+    cb_get_attribute, cb_get_attribute_names, cb_get_child_count, cb_get_client_height,
+    cb_get_client_width, cb_get_computed_style, cb_get_element_by_id, cb_get_first_child,
+    cb_get_input_value, cb_get_last_child, cb_get_next_sibling, cb_get_node_type, cb_get_parent,
+    cb_get_prev_sibling, cb_get_rect_h, cb_get_rect_w, cb_get_rect_x, cb_get_rect_y,
+    cb_get_scroll_height, cb_get_scroll_left, cb_get_scroll_top, cb_get_scroll_width,
+    cb_get_tag_name, cb_get_text, cb_has_attribute, cb_has_attributes, cb_insert_before,
+    cb_is_connected, cb_is_focusable, cb_is_svg, cb_log, cb_mark_wrapped, cb_next_tab_target,
+    cb_now_ms, cb_on_wrapper_gc, cb_remove_attribute, cb_remove_child, cb_set_attribute,
+    cb_set_focus, cb_set_input_value, cb_set_scroll_offset, cb_set_text, eval_in_scope,
+    init_v8_once, install_host_bindings,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -104,6 +106,15 @@ pub fn external_references() -> &'static [ExternalReference] {
             push_fast_refs!(v, cb_has_attributes, fast_has_attributes, INFO_HAS_ATTRIBUTES, OVERLOADS_HAS_ATTRIBUTES);
             push_fast_refs!(v, cb_mark_wrapped, fast_mark_wrapped, INFO_MARK_WRAPPED, OVERLOADS_MARK_WRAPPED);
             push_fast_refs!(v, cb_on_wrapper_gc, fast_on_wrapper_gc, INFO_ON_WRAPPER_GC, OVERLOADS_ON_WRAPPER_GC);
+
+            // Scroll geometry & offset Fast API bindings
+            push_fast_refs!(v, cb_get_scroll_left, fast_get_scroll_left, INFO_GET_SCROLL_LEFT, OVERLOADS_GET_SCROLL_LEFT);
+            push_fast_refs!(v, cb_get_scroll_top, fast_get_scroll_top, INFO_GET_SCROLL_TOP, OVERLOADS_GET_SCROLL_TOP);
+            push_fast_refs!(v, cb_set_scroll_offset, fast_set_scroll_offset, INFO_SET_SCROLL_OFFSET, OVERLOADS_SET_SCROLL_OFFSET);
+            push_fast_refs!(v, cb_get_scroll_width, fast_get_scroll_width, INFO_GET_SCROLL_WIDTH, OVERLOADS_GET_SCROLL_WIDTH);
+            push_fast_refs!(v, cb_get_scroll_height, fast_get_scroll_height, INFO_GET_SCROLL_HEIGHT, OVERLOADS_GET_SCROLL_HEIGHT);
+            push_fast_refs!(v, cb_get_client_width, fast_get_client_width, INFO_GET_CLIENT_WIDTH, OVERLOADS_GET_CLIENT_WIDTH);
+            push_fast_refs!(v, cb_get_client_height, fast_get_client_height, INFO_GET_CLIENT_HEIGHT, OVERLOADS_GET_CLIENT_HEIGHT);
 
             // Tier 2: SeqOneByteString Fast API bindings
             push_fast_refs!(v, cb_create_element, fast_create_element, INFO_CREATE_ELEMENT, OVERLOADS_CREATE_ELEMENT);

@@ -347,3 +347,43 @@ fn snapshot_boot_runs_radix_dialog_and_reclaims_unmounted_slab_nodes() {
     );
     app.assert_no_js_errors();
 }
+
+#[test]
+fn react18_controlled_input_receives_korean_hangul_ime_commit() {
+    let mut app = TestHarness::boot("examples/radix-shadcn", 1120.0, 740.0);
+    app.assert_no_js_errors();
+
+    // Open Radix Dialog which auto-focuses React 18 controlled <input id="dialog-name-input" />
+    app.click_id("dialog-trigger");
+    let input_id = app
+        .dom
+        .get_element_by_id("dialog-name-input")
+        .expect("dialog-name-input");
+    assert_eq!(app.dom.active_element, Some(input_id));
+
+    // Clear initial controlled value via JS/DOM, then compose Korean Hangul "간" + "다"
+    let w = app.width;
+    let h = app.height;
+    {
+        let dom = &mut app.dom;
+        let style = &mut app.style;
+        let text = &mut app.text;
+        app.js
+            .with_layout_context(style, text, w, h, |rt| {
+                rt.dispatch_ime_preedit(dom, "ㄱ", Some((0, "ㄱ".len())))?;
+                rt.dispatch_ime_preedit(dom, "가", Some((0, "가".len())))?;
+                rt.dispatch_ime_preedit(dom, "간", Some((0, "간".len())))?;
+                rt.dispatch_ime_preedit(dom, "", None)?;
+                rt.dispatch_ime_commit(dom, "간")
+            })
+            .expect("korean ime commit");
+    }
+    app.sync();
+
+    assert_eq!(app.dom.input_value(input_id), "Keel Desktop간");
+
+    // Click Save button to prove React 18's controlled component state received the committed Hangul!
+    app.click_id("dialog-save");
+    assert_eq!(app.text_of("dialog-status-readout"), "Saved: Keel Desktop간");
+    app.assert_no_js_errors();
+}

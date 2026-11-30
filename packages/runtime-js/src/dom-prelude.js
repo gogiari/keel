@@ -10,6 +10,8 @@
   let _wrappers = null;        // Map<NodeId, WeakRef<Node>>
   let _wrapperRegistry = null; // FinalizationRegistry<{ id, ref }>
   let _listenerPins = null;    // Set<Node> for connected nodes with active listeners
+  let _imeComposing = false;
+  let _imeTarget = null;
   let doc = null;
 
   function _registerWrapper(id, node) {
@@ -278,6 +280,13 @@
       this.data = init.data ?? null;
       this.inputType = init.inputType || 'insertText';
       this.isComposing = Boolean(init.isComposing);
+    }
+  }
+
+  class CompositionEvent extends UIEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.data = init.data !== undefined && init.data !== null ? String(init.data) : '';
     }
   }
 
@@ -2098,42 +2107,70 @@
     get offsetHeight() { return Math.round(this._id >= 0 ? g.__keel.getRectH(this._id) : 0); }
     get clientLeft() { return 0; }
     get clientTop() { return 0; }
-    get clientWidth() { return Math.round(this._id >= 0 ? g.__keel.getRectW(this._id) : 0); }
-    get clientHeight() { return Math.round(this._id >= 0 ? g.__keel.getRectH(this._id) : 0); }
-    get scrollWidth() { return this.clientWidth; }
-    get scrollHeight() {
-      let maxBottom = this.getBoundingClientRect().bottom;
-      let c = this.firstElementChild;
-      while (c) {
-        const cb = c.getBoundingClientRect().bottom;
-        if (cb > maxBottom) maxBottom = cb;
-        c = c.nextElementSibling;
+    get clientWidth() { return Math.round(this._id >= 0 ? g.__keel.getClientWidth(this._id) : 0); }
+    get clientHeight() { return Math.round(this._id >= 0 ? g.__keel.getClientHeight(this._id) : 0); }
+    get scrollWidth() { return Math.round(this._id >= 0 ? g.__keel.getScrollWidth(this._id) : 0); }
+    get scrollHeight() { return Math.round(this._id >= 0 ? g.__keel.getScrollHeight(this._id) : 0); }
+    get scrollTop() { return this._id >= 0 ? g.__keel.getScrollTop(this._id) : this._scrollTop; }
+    set scrollTop(v) {
+      const top = Number(v);
+      const nextTop = Number.isFinite(top) ? top : 0;
+      if (this._id < 0) {
+        this._scrollTop = Math.max(0, nextTop);
+        return;
       }
-      const ownTop = this.getBoundingClientRect().top;
-      return Math.max(this.clientHeight, Math.round(maxBottom - ownTop));
+      const left = g.__keel.getScrollLeft(this._id);
+      if (g.__keel.setScrollOffset(this._id, left, nextTop)) {
+        const bubbles = Boolean(doc && (this === doc.documentElement || this === doc.body));
+        this.dispatchEvent(new Event('scroll', { bubbles, cancelable: false }));
+      }
     }
-    get scrollTop() { return this._scrollTop; }
-    set scrollTop(v) { this._scrollTop = Math.max(0, Number(v) || 0); }
-    get scrollLeft() { return this._scrollLeft; }
-    set scrollLeft(v) { this._scrollLeft = Math.max(0, Number(v) || 0); }
+    get scrollLeft() { return this._id >= 0 ? g.__keel.getScrollLeft(this._id) : this._scrollLeft; }
+    set scrollLeft(v) {
+      const left = Number(v);
+      const nextLeft = Number.isFinite(left) ? left : 0;
+      if (this._id < 0) {
+        this._scrollLeft = Math.max(0, nextLeft);
+        return;
+      }
+      const top = g.__keel.getScrollTop(this._id);
+      if (g.__keel.setScrollOffset(this._id, nextLeft, top)) {
+        const bubbles = Boolean(doc && (this === doc.documentElement || this === doc.body));
+        this.dispatchEvent(new Event('scroll', { bubbles, cancelable: false }));
+      }
+    }
     scrollIntoView() {}
     scrollTo(x, y) {
+      let nextLeft = this.scrollLeft;
+      let nextTop = this.scrollTop;
       if (typeof x === 'object' && x !== null) {
-        if (x.left !== undefined) this.scrollLeft = x.left;
-        if (x.top !== undefined) this.scrollTop = x.top;
+        if (x.left !== undefined) nextLeft = Number(x.left) || 0;
+        if (x.top !== undefined) nextTop = Number(x.top) || 0;
       } else {
-        if (x !== undefined) this.scrollLeft = x;
-        if (y !== undefined) this.scrollTop = y;
+        if (x !== undefined) nextLeft = Number(x) || 0;
+        if (y !== undefined) nextTop = Number(y) || 0;
+      }
+      if (this._id < 0) {
+        this._scrollLeft = Math.max(0, nextLeft);
+        this._scrollTop = Math.max(0, nextTop);
+        return;
+      }
+      if (g.__keel.setScrollOffset(this._id, nextLeft, nextTop)) {
+        const bubbles = Boolean(doc && (this === doc.documentElement || this === doc.body));
+        this.dispatchEvent(new Event('scroll', { bubbles, cancelable: false }));
       }
     }
     scrollBy(x, y) {
+      let dx = 0;
+      let dy = 0;
       if (typeof x === 'object' && x !== null) {
-        this.scrollLeft += Number(x.left) || 0;
-        this.scrollTop += Number(x.top) || 0;
+        dx = Number(x.left) || 0;
+        dy = Number(x.top) || 0;
       } else {
-        this.scrollLeft += Number(x) || 0;
-        this.scrollTop += Number(y) || 0;
+        dx = Number(x) || 0;
+        dy = Number(y) || 0;
       }
+      this.scrollTo(this.scrollLeft + dx, this.scrollTop + dy);
     }
     setPointerCapture(pointerId) {
       if (!this._capturedPointers) this._capturedPointers = new Set();
@@ -2149,6 +2186,12 @@
       if (this.disabled || !this.isConnected || !doc) return;
       const prev = doc.activeElement;
       if (prev === this) return;
+      if (_imeComposing && _imeTarget && _imeTarget !== this) {
+        const oldIme = _imeTarget;
+        _imeComposing = false;
+        _imeTarget = null;
+        oldIme.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: false, composed: true, data: '', isTrusted: true }));
+      }
       doc.activeElement = this;
       g.__keel.setFocus(this._id);
       if (prev && prev !== doc.body && typeof prev.dispatchEvent === 'function') {
@@ -2160,6 +2203,11 @@
     }
     blur() {
       if (!doc || doc.activeElement !== this) return;
+      if (_imeComposing && _imeTarget === this) {
+        _imeComposing = false;
+        _imeTarget = null;
+        this.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: false, composed: true, data: '', isTrusted: true }));
+      }
       doc.activeElement = doc.body;
       g.__keel.setFocus(-1);
       this.dispatchEvent(new FocusEvent('blur', { bubbles: false, relatedTarget: null }));
@@ -2566,12 +2614,14 @@
   g.outerWidth = 1024;
   g.outerHeight = 768;
   g.devicePixelRatio = 1;
-  g.scrollX = 0;
-  g.scrollY = 0;
-  g.pageXOffset = 0;
-  g.pageYOffset = 0;
-  g.scrollTo = () => {};
-  g.scrollBy = () => {};
+  Object.defineProperties(g, {
+    scrollX: { configurable: true, enumerable: true, get: () => (doc && doc.scrollingElement ? doc.scrollingElement.scrollLeft : 0) },
+    scrollY: { configurable: true, enumerable: true, get: () => (doc && doc.scrollingElement ? doc.scrollingElement.scrollTop : 0) },
+    pageXOffset: { configurable: true, enumerable: true, get: () => (doc && doc.scrollingElement ? doc.scrollingElement.scrollLeft : 0) },
+    pageYOffset: { configurable: true, enumerable: true, get: () => (doc && doc.scrollingElement ? doc.scrollingElement.scrollTop : 0) },
+  });
+  g.scrollTo = (x, y) => { if (doc && doc.scrollingElement) doc.scrollingElement.scrollTo(x, y); };
+  g.scrollBy = (x, y) => { if (doc && doc.scrollingElement) doc.scrollingElement.scrollBy(x, y); };
   g.visualViewport = {
     get width() { return g.innerWidth; },
     get height() { return g.innerHeight; },
@@ -2609,6 +2659,7 @@
   g.KeyboardEvent = KeyboardEvent;
   g.FocusEvent = FocusEvent;
   g.InputEvent = InputEvent;
+  g.CompositionEvent = CompositionEvent;
   g.CustomEvent = CustomEvent;
   g.AbortController = AbortController;
   g.AbortSignal = AbortSignal;
@@ -2665,6 +2716,8 @@
   g.__keelBootDocument = (docId, htmlId, headId, bodyId, width, height, dpr) => {
     _wrappers = new Map();
     _listenerPins = new Set();
+    _imeComposing = false;
+    _imeTarget = null;
     _wrapperRegistry = new FinalizationRegistry((held) => {
       if (_wrappers && _wrappers.get(held.id) === held.ref) {
         _wrappers.delete(held.id);
@@ -2867,6 +2920,111 @@
         }
       }
     }
+  };
+
+  g.__keelDispatchImePreedit = (text, _cursorStart, _cursorEnd) => {
+    const target = (doc && doc.activeElement && doc.activeElement.isConnected)
+      ? doc.activeElement
+      : (doc ? doc.body : null);
+    if (!target) return;
+    const s = String(text ?? '');
+    // `winit` emits `Ime::Preedit("", None)` immediately before `Ime::Commit(s)`.
+    // Visual preedit is already cleared in Rust DOM; avoid prematurely firing `compositionend`.
+    if (s.length === 0) return;
+
+    if (!_imeComposing || _imeTarget !== target) {
+      if (_imeComposing && _imeTarget && _imeTarget !== target) {
+        _imeTarget.dispatchEvent(new CompositionEvent('compositionend', {
+          bubbles: true,
+          cancelable: false,
+          composed: true,
+          data: '',
+          isTrusted: true,
+        }));
+      }
+      _imeComposing = true;
+      _imeTarget = target;
+      target.dispatchEvent(new CompositionEvent('compositionstart', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        data: '',
+        isTrusted: true,
+      }));
+    }
+
+    target.dispatchEvent(new CompositionEvent('compositionupdate', {
+      bubbles: true,
+      cancelable: false,
+      composed: true,
+      data: s,
+      isTrusted: true,
+    }));
+    target.dispatchEvent(new InputEvent('input', {
+      bubbles: true,
+      cancelable: false,
+      composed: true,
+      data: s,
+      inputType: 'insertCompositionText',
+      isComposing: true,
+      isTrusted: true,
+    }));
+  };
+
+  g.__keelDispatchImeCommit = (text) => {
+    const target = (_imeTarget && _imeTarget.isConnected)
+      ? _imeTarget
+      : ((doc && doc.activeElement && doc.activeElement.isConnected)
+        ? doc.activeElement
+        : (doc ? doc.body : null));
+    const wasComposing = _imeComposing;
+    _imeComposing = false;
+    _imeTarget = null;
+    if (!target) return;
+    const s = String(text ?? '');
+    if (wasComposing) {
+      target.dispatchEvent(new CompositionEvent('compositionend', {
+        bubbles: true,
+        cancelable: false,
+        composed: true,
+        data: s,
+        isTrusted: true,
+      }));
+    }
+    target.dispatchEvent(new InputEvent('input', {
+      bubbles: true,
+      cancelable: false,
+      composed: true,
+      data: s,
+      inputType: 'insertText',
+      isComposing: false,
+      isTrusted: true,
+    }));
+  };
+
+  g.__keelDispatchImeCancel = () => {
+    const target = (_imeTarget && _imeTarget.isConnected)
+      ? _imeTarget
+      : (doc ? doc.activeElement : null);
+    const wasComposing = _imeComposing;
+    _imeComposing = false;
+    _imeTarget = null;
+    if (wasComposing && target) {
+      target.dispatchEvent(new CompositionEvent('compositionend', {
+        bubbles: true,
+        cancelable: false,
+        composed: true,
+        data: '',
+        isTrusted: true,
+      }));
+    }
+  };
+
+  g.__keelDispatchScroll = (targetId, _scrollLeft, _scrollTop) => {
+    const target = wrapNode(targetId) || (doc ? doc.scrollingElement : null);
+    if (!target) return;
+    const bubbles = Boolean(doc && (target === doc.documentElement || target === doc.body));
+    target.dispatchEvent(new Event('scroll', { bubbles, cancelable: false, isTrusted: true }));
   };
 
   g.__keelNotifyLayout = () => {

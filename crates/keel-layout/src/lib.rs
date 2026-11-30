@@ -1,7 +1,9 @@
 pub mod fonts;
+pub mod scroll;
 
 use fonts::{FontBootInfo, SystemFontManager, font_families_from_computed};
-use keel_dom::{Dom, NodeId, NodeKind, Rect};
+use keel_dom::{Dom, NodeId, NodeKind, Rect, char_index_to_byte_index};
+pub use scroll::{hit_test_nearest_scroll_container, hit_test_scroll_container, update_scroll_sizes};
 use parley::{
     FontContext, FontFamily, FontFamilyName, FontWeight, GenericFamily, Layout as ParleyLayout,
     LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
@@ -93,10 +95,23 @@ struct CachedLayoutMeta {
     last_pass: u64,
 }
 
+/// Visual metrics in viewport CSS pixels for the currently focused editable node's
+/// IME caret and active Hangul/CJK preedit span.
+///
+/// Used both for OS candidate popup placement (`winit::Window::set_ime_cursor_area`)
+/// and GPU IME overlay rendering (preedit underline + caret quad).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ImeVisualMetrics {
+    pub node_id: NodeId,
+    pub caret_rect: Rect,
+    pub preedit_rect: Option<Rect>,
+}
+
 pub struct TextContext {
     pub font_cx: FontContext,
     pub layout_cx: LayoutContext<TextBrush>,
     pub layouts: HashMap<NodeId, ParleyLayout<TextBrush>>,
+    pub ime_metrics: Option<ImeVisualMetrics>,
     font_manager: SystemFontManager,
     layout_meta: HashMap<NodeId, CachedLayoutMeta>,
     measure_cache: HashMap<TextMeasureKey, (f32, f32)>,
@@ -118,6 +133,7 @@ impl TextContext {
             font_cx,
             layout_cx: LayoutContext::new(),
             layouts: HashMap::new(),
+            ime_metrics: None,
             font_manager,
             layout_meta: HashMap::new(),
             measure_cache: HashMap::new(),
@@ -135,6 +151,7 @@ impl TextContext {
             font_cx,
             layout_cx: LayoutContext::new(),
             layouts: HashMap::new(),
+            ime_metrics: None,
             font_manager,
             layout_meta: HashMap::new(),
             measure_cache: HashMap::new(),
@@ -193,10 +210,17 @@ impl TextContext {
         self.shape_count
     }
 
+    /// Returns the latest computed IME caret and preedit rectangles for the focused editable node.
+    #[inline]
+    pub fn ime_visual_metrics(&self) -> Option<ImeVisualMetrics> {
+        self.ime_metrics
+    }
+
     pub fn clear_layouts(&mut self) {
         self.layouts.clear();
         self.layout_meta.clear();
         self.measure_cache.clear();
+        self.ime_metrics = None;
     }
 
     fn begin_layout_pass(&mut self) {
@@ -473,8 +497,9 @@ fn input_display_text(dom: &Dom, id: NodeId) -> (String, bool) {
     let Some(el) = dom.nodes.get(id).and_then(|n| n.as_element()) else {
         return (String::new(), false);
     };
-    if !el.input_value.is_empty() {
-        return (el.input_value.clone(), false);
+    let (visual, preedit_range) = dom.editable_visual_text(id);
+    if !visual.is_empty() || preedit_range.is_some() {
+        return (visual, false);
     }
     if let Some(ph) = el.get_attr("placeholder")
         && !ph.is_empty()
@@ -886,7 +911,165 @@ pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height
     }
 
     text.end_layout_pass();
-    compute_abs_rects(dom, html_id, 0.0, 0.0);
+    update_scroll_sizes(dom, html_id);
+    compute_abs_rects(dom, html_id, 0.0, 0.0, None);
+    text.ime_metrics = dom
+        .active_element
+        .filter(|&id| dom.is_ime_editable(id))
+        .and_then(|id| compute_ime_visual_metrics(dom, text, id));
+}
+
+/// Computes the exact caret rectangle and optional active preedit underline bounding box
+/// for an editable DOM node from its shaped Parley layout.
+pub fn compute_ime_visual_metrics(
+    dom: &Dom,
+    text: &TextContext,
+    id: NodeId,
+) -> Option<ImeVisualMetrics> {
+    let node = dom.nodes.get(id)?;
+    if node.taffy_style.display == Display::None || !dom.is_ime_editable(id) {
+        return None;
+    }
+
+    let style_spec = text_style_for_node(dom, id);
+    let pad = node.final_layout.padding;
+    let bdr = node.final_layout.border;
+    let origin_x = node.abs_rect.x + pad.left + bdr.left - node.scroll_offset[0];
+    let origin_y = node.abs_rect.y + pad.top + bdr.top - node.scroll_offset[1];
+    let default_line_h = style_spec.line_height.max(style_spec.font_size).max(14.0);
+    const CARET_WIDTH: f32 = 1.5;
+
+    let base_text = if dom.is_form_text_control(id) {
+        dom.input_value(id).to_string()
+    } else {
+        dom.collect_text(id)
+    };
+    let preedit = dom.active_preedit_for(id);
+    let caret_chars = preedit
+        .map(|p| p.caret_chars)
+        .unwrap_or(dom.ime_caret_chars())
+        .min(base_text.chars().count());
+    let base_caret_byte = char_index_to_byte_index(&base_text, caret_chars);
+
+    let (preedit_range, cursor_byte) = match preedit {
+        Some(p) if !p.text.is_empty() => {
+            let start = base_caret_byte;
+            let end = start + p.text.len();
+            let rel_cursor = p
+                .cursor_bytes
+                .map(|(_, c_end)| c_end.min(p.text.len()))
+                .unwrap_or(p.text.len());
+            (Some((start, end)), start + rel_cursor)
+        }
+        _ => (None, base_caret_byte),
+    };
+
+    // If the node has no text and no preedit (empty or placeholder-only), place caret at start.
+    let has_editable_content = !base_text.is_empty() || preedit_range.is_some();
+    let Some(layout) = text.layouts.get(&id).filter(|_| has_editable_content) else {
+        return Some(ImeVisualMetrics {
+            node_id: id,
+            caret_rect: Rect {
+                x: origin_x,
+                y: origin_y,
+                width: CARET_WIDTH,
+                height: default_line_h,
+            },
+            preedit_rect: None,
+        });
+    };
+
+    let mut caret_x = 0.0f32;
+    let mut caret_y = 0.0f32;
+    let mut caret_h = default_line_h;
+    let mut caret_found = false;
+
+    let mut pre_min_x = f32::INFINITY;
+    let mut pre_max_x = f32::NEG_INFINITY;
+    let mut pre_y = 0.0f32;
+    let mut pre_h = default_line_h;
+
+    for line in layout.lines() {
+        let lm = line.metrics();
+        let line_top = lm.block_min_coord;
+        let line_h = (lm.block_max_coord - lm.block_min_coord)
+            .max(lm.line_height)
+            .max(style_spec.font_size);
+
+        if !caret_found && cursor_byte == 0 {
+            caret_x = lm.offset;
+            caret_y = line_top;
+            caret_h = line_h;
+            caret_found = true;
+        }
+
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                let mut cluster_x = glyph_run.offset();
+                for cluster in glyph_run.run().visual_clusters() {
+                    let range = cluster.text_range();
+                    let adv = cluster.advance();
+
+                    if !caret_found {
+                        if cursor_byte <= range.start {
+                            caret_x = cluster_x;
+                            caret_y = line_top;
+                            caret_h = line_h;
+                            caret_found = true;
+                        } else if cursor_byte <= range.end {
+                            caret_x = cluster_x + adv;
+                            caret_y = line_top;
+                            caret_h = line_h;
+                            caret_found = true;
+                        }
+                    }
+
+                    if let Some((ps, pe)) = preedit_range
+                        && range.end > ps
+                        && range.start < pe
+                    {
+                        pre_min_x = pre_min_x.min(cluster_x);
+                        pre_max_x = pre_max_x.max(cluster_x + adv);
+                        pre_y = line_top;
+                        pre_h = line_h;
+                    }
+
+                    cluster_x += adv;
+                }
+            }
+        }
+
+        if !caret_found {
+            // Track the end of the last line as fallback when cursor_byte is at end of text.
+            caret_x = lm.offset + lm.advance;
+            caret_y = line_top;
+            caret_h = line_h;
+        }
+    }
+
+    let preedit_rect = preedit_range.and_then(|_| {
+        if pre_min_x.is_finite() && pre_max_x.is_finite() {
+            Some(Rect {
+                x: origin_x + pre_min_x,
+                y: origin_y + pre_y,
+                width: (pre_max_x - pre_min_x).max(2.0),
+                height: pre_h,
+            })
+        } else {
+            None
+        }
+    });
+
+    Some(ImeVisualMetrics {
+        node_id: id,
+        caret_rect: Rect {
+            x: origin_x + caret_x,
+            y: origin_y + caret_y,
+            width: CARET_WIDTH,
+            height: caret_h,
+        },
+        preedit_rect,
+    })
 }
 
 fn transform_translation(cv: &ComputedValues, width: f32, height: f32) -> (f32, f32) {
@@ -932,42 +1115,71 @@ fn transform_translation(cv: &ComputedValues, width: f32, height: f32) -> (f32, 
     (dx, dy)
 }
 
-fn compute_abs_rects(dom: &mut Dom, id: NodeId, parent_x: f32, parent_y: f32) {
-    let (x, y, w, h, children) = {
+fn compute_abs_rects(
+    dom: &mut Dom,
+    id: NodeId,
+    parent_x: f32,
+    parent_y: f32,
+    active_clip: Option<Rect>,
+) {
+    let (x, y, w, h, scroll_off, is_fixed, clips_children, children) = {
         let n = &dom.nodes[id];
         if n.taffy_style.display == Display::None {
-            (0.0, 0.0, 0.0, 0.0, Vec::new())
+            (0.0, 0.0, 0.0, 0.0, [0.0, 0.0], false, false, Vec::new())
         } else {
             let l = n.final_layout;
-            let (base_x, base_y, tx, ty) = if let Some(cv) = n.computed_values() {
-                let is_fixed = cv.get_box().position
+            let (base_x, base_y, tx, ty, is_fixed) = if let Some(cv) = n.computed_values() {
+                let fixed = cv.get_box().position
                     == style::properties::longhands::position::computed_value::T::Fixed;
                 let (dx, dy) = transform_translation(&cv, l.size.width, l.size.height);
-                if is_fixed {
-                    (0.0, 0.0, dx, dy)
+                if fixed {
+                    (0.0, 0.0, dx, dy, true)
                 } else {
-                    (parent_x, parent_y, dx, dy)
+                    (parent_x, parent_y, dx, dy, false)
                 }
             } else {
-                (parent_x, parent_y, 0.0, 0.0)
+                (parent_x, parent_y, 0.0, 0.0, false)
             };
             (
                 base_x + l.location.x + tx,
                 base_y + l.location.y + ty,
                 l.size.width,
                 l.size.height,
+                n.scroll_offset,
+                is_fixed,
+                n.is_overflow_clipped(),
                 n.children.clone(),
             )
         }
     };
-    dom.nodes[id].abs_rect = Rect {
+
+    let own_rect = Rect {
         x,
         y,
         width: w,
         height: h,
     };
+    let node_clip = if is_fixed { None } else { active_clip };
+    {
+        let node = &mut dom.nodes[id];
+        node.abs_rect = own_rect;
+        node.clip_rect = node_clip;
+    }
+
+    let child_clip = if clips_children {
+        let own_clip = dom.nodes[id].padding_box_rect();
+        Some(match node_clip {
+            Some(anc) => anc.intersect(own_clip),
+            None => own_clip,
+        })
+    } else {
+        node_clip
+    };
+
+    let child_origin_x = x - scroll_off[0];
+    let child_origin_y = y - scroll_off[1];
     for c in children {
-        compute_abs_rects(dom, c, x, y);
+        compute_abs_rects(dom, c, child_origin_x, child_origin_y, child_clip);
     }
 }
 
@@ -993,14 +1205,21 @@ fn hit_test_node(dom: &Dom, id: NodeId, px: f32, py: f32) -> Option<NodeId> {
         (true, true)
     };
 
-    // Walk children in reverse stacking/paint order so top-most overlays win.
-    let sorted = dom.paint_sorted_children(id);
-    for &c in sorted.iter().rev() {
-        if let Some(hit) = hit_test_node(dom, c, px, py) {
-            return Some(hit);
+    // Cull descendants outside a clipping ancestor's bounds (`overflow != visible`).
+    let clips = node.is_overflow_clipped();
+    let allow_children = !clips || node.abs_rect.contains(px, py);
+    if allow_children {
+        // Walk children in reverse stacking/paint order so top-most overlays win.
+        let sorted = dom.paint_sorted_children(id);
+        for &c in sorted.iter().rev() {
+            if let Some(hit) = hit_test_node(dom, c, px, py) {
+                return Some(hit);
+            }
         }
     }
-    if self_visible && self_pointer_enabled && node.abs_rect.contains(px, py) {
+
+    let within_clip = node.clip_rect.is_none_or(|clip| clip.contains(px, py));
+    if self_visible && self_pointer_enabled && within_clip && node.abs_rect.contains(px, py) {
         Some(id)
     } else {
         None
@@ -1397,5 +1616,136 @@ mod tests {
             "hidden node must be pruned from active layouts"
         );
         assert!(text_ctx.layouts.contains_key(&a));
+    }
+
+    #[test]
+    fn scroll_overflow_clipping_abs_rects_and_nested_scroll_chaining() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { margin: 0; padding: 0; }
+            .outer { width: 300px; height: 200px; overflow-y: auto; display: flex; flex-direction: column; }
+            .inner { width: 260px; height: 100px; overflow-y: scroll; flex-shrink: 0; display: flex; flex-direction: column; }
+            .inner-item { width: 240px; height: 80px; flex-shrink: 0; }
+            .outer-filler { width: 260px; height: 400px; flex-shrink: 0; }
+            "#,
+        );
+
+        let outer = dom.create_element("div");
+        dom.set_attribute(outer, "class", "outer");
+        dom.append_child(dom.body_id, outer);
+
+        let inner = dom.create_element("div");
+        dom.set_attribute(inner, "class", "inner");
+        dom.append_child(outer, inner);
+
+        let item0 = dom.create_element("div");
+        dom.set_attribute(item0, "class", "inner-item");
+        let item1 = dom.create_element("div");
+        dom.set_attribute(item1, "class", "inner-item");
+        let item2 = dom.create_element("div");
+        dom.set_attribute(item2, "class", "inner-item");
+        dom.append_child(inner, item0);
+        dom.append_child(inner, item1);
+        dom.append_child(inner, item2);
+
+        let filler = dom.create_element("div");
+        dom.set_attribute(filler, "class", "outer-filler");
+        dom.append_child(outer, filler);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // Taffy overflow populates scroll_size & max_scroll_offset
+        assert!(dom.is_scrollable(inner));
+        assert!(dom.is_scrollable(outer));
+        assert!(dom.scroll_size(inner)[1] >= 240.0);
+        assert!(dom.max_scroll_offset(inner)[1] >= 140.0);
+        assert!(dom.max_scroll_offset(outer)[1] >= 300.0);
+
+        // item2 (y=160..240) is clipped outside inner (y=0..100), so hit_test must NOT hit item2
+        let r2_before = dom.get_bounding_client_rect(item2);
+        assert!(r2_before.y >= 159.0);
+        assert_ne!(hit_test(&dom, 50.0, 180.0), Some(item2));
+        // Inside inner (y=20), hit_test hits item0
+        assert_eq!(hit_test(&dom, 50.0, 20.0), Some(item0));
+        // Inside inner, scroll down -> inner consumes delta first
+        assert_eq!(hit_test_scroll_container(&dom, 50.0, 50.0, 0.0, 30.0), Some(inner));
+
+        // Scroll inner to bottom -> item2 moves into view and is hit-testable!
+        let max_inner_y = dom.max_scroll_offset(inner)[1];
+        dom.set_scroll_offset(inner, 0.0, max_inner_y);
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let r2_after = dom.get_bounding_client_rect(item2);
+        assert!(
+            (r2_after.y - (r2_before.y - max_inner_y)).abs() < 1.5,
+            "expected item2 y shifted by -{max_inner_y}: before={r2_before:?}, after={r2_after:?}"
+        );
+        assert_eq!(hit_test(&dom, 50.0, 60.0), Some(item2));
+        // Nested scroll chaining: inner is at bottom, so dy > 0 chains to outer!
+        assert_eq!(hit_test_scroll_container(&dom, 50.0, 60.0, 0.0, 30.0), Some(outer));
+        // Scrolling up (dy < 0) still goes to inner since inner offset > 0
+        assert_eq!(hit_test_scroll_container(&dom, 50.0, 60.0, 0.0, -30.0), Some(inner));
+    }
+
+    #[test]
+    fn korean_ime_preedit_shapes_in_input_and_computes_caret_and_preedit_rects() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 2.0);
+        style.add_author_stylesheet(
+            r#"
+            body { margin: 0; padding: 20px; }
+            input { width: 260px; height: 36px; padding: 6px 10px; font-size: 16px; font-family: sans-serif; }
+            "#,
+        );
+
+        let input = dom.create_element("input");
+        dom.set_attribute(input, "placeholder", "입력하세요");
+        dom.append_child(dom.body_id, input);
+        dom.set_focus(Some(input));
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let empty_metrics = text_ctx
+            .ime_visual_metrics()
+            .expect("focused input should report caret metrics");
+        assert!(empty_metrics.preedit_rect.is_none());
+        let start_x = empty_metrics.caret_rect.x;
+
+        // Start Korean Hangul composition: "ㄱ" -> "가" -> "간"
+        assert!(dom.ime_preedit("ㄱ", Some((0, "ㄱ".len()))));
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let m_g = text_ctx.ime_visual_metrics().expect("metrics during ㄱ");
+        let pre_g = m_g.preedit_rect.expect("preedit_rect during ㄱ");
+        assert!(pre_g.width > 4.0 && pre_g.height >= 14.0);
+        assert!(m_g.caret_rect.x > start_x + 4.0);
+
+        // Verify Hangul glyph shaped with non-.notdef glyph IDs
+        let layout = text_ctx.layouts.get(&input).expect("input parley layout");
+        let glyphs = collect_glyph_ids(layout);
+        assert!(!glyphs.is_empty() && glyphs.iter().all(|&gid| gid != 0));
+
+        assert!(dom.ime_preedit("간", Some((0, "간".len()))));
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let m_gan = text_ctx.ime_visual_metrics().expect("metrics during 간");
+        let pre_gan = m_gan.preedit_rect.expect("preedit_rect during 간");
+        assert!(pre_gan.width > 6.0);
+        assert!(m_gan.caret_rect.x >= pre_gan.x + pre_gan.width - 1.0);
+
+        // Commit "간" -> preedit_rect clears, caret stays past "간"
+        assert_eq!(dom.ime_commit("간").as_deref(), Some("간"));
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let m_committed = text_ctx.ime_visual_metrics().expect("metrics after commit");
+        assert!(m_committed.preedit_rect.is_none());
+        assert!(
+            m_committed.caret_rect.x > start_x + 6.0,
+            "caret should remain past committed syllable: start={start_x}, after={:?}",
+            m_committed.caret_rect
+        );
     }
 }

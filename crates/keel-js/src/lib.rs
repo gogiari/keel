@@ -1,4 +1,5 @@
 pub mod fast_api;
+pub mod ime_events;
 pub mod snapshot;
 
 use crate::fast_api::*;
@@ -68,6 +69,21 @@ pub trait JsRuntime {
         dom: &mut Dom,
         event_type: &str,
         init: &KeyEventInit<'_>,
+    ) -> Result<(), String>;
+    fn dispatch_ime_preedit(
+        &mut self,
+        dom: &mut Dom,
+        text: &str,
+        cursor_bytes: Option<(usize, usize)>,
+    ) -> Result<(), String>;
+    fn dispatch_ime_commit(&mut self, dom: &mut Dom, text: &str) -> Result<(), String>;
+    fn dispatch_ime_cancel(&mut self, dom: &mut Dom) -> Result<(), String>;
+    fn dispatch_scroll(
+        &mut self,
+        dom: &mut Dom,
+        target_id: NodeId,
+        scroll_left: f32,
+        scroll_top: f32,
     ) -> Result<(), String>;
     fn notify_layout_updated(&mut self, dom: &mut Dom) -> Result<(), String>;
     fn notify_viewport_resize(
@@ -367,7 +383,7 @@ impl V8Runtime {
         }
     }
 
-    fn with_bound_dom<R>(
+    pub(crate) fn with_bound_dom<R>(
         &mut self,
         dom: &mut Dom,
         f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
@@ -528,6 +544,33 @@ impl JsRuntime for V8Runtime {
         })
     }
 
+    fn dispatch_ime_preedit(
+        &mut self,
+        dom: &mut Dom,
+        text: &str,
+        cursor_bytes: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        ime_events::dispatch_ime_preedit(self, dom, text, cursor_bytes)
+    }
+
+    fn dispatch_ime_commit(&mut self, dom: &mut Dom, text: &str) -> Result<(), String> {
+        ime_events::dispatch_ime_commit(self, dom, text)
+    }
+
+    fn dispatch_ime_cancel(&mut self, dom: &mut Dom) -> Result<(), String> {
+        ime_events::dispatch_ime_cancel(self, dom)
+    }
+
+    fn dispatch_scroll(
+        &mut self,
+        dom: &mut Dom,
+        target_id: NodeId,
+        scroll_left: f32,
+        scroll_top: f32,
+    ) -> Result<(), String> {
+        ime_events::dispatch_scroll(self, dom, target_id, scroll_left, scroll_top)
+    }
+
     fn notify_layout_updated(&mut self, dom: &mut Dom) -> Result<(), String> {
         self.mark_layout_generation(dom.generation);
         self.with_bound_dom(dom, |scope| {
@@ -679,7 +722,7 @@ pub(crate) fn eval_string_in_scope(
     Ok(val.to_rust_string_lossy(tc))
 }
 
-fn format_tc_error(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> String {
+pub(crate) fn format_tc_error(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> String {
     if let Some(exc) = tc.exception() {
         let stack = tc
             .stack_trace()
@@ -771,6 +814,15 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     set_fast_fn(scope, host, "hasAttributes", cb_has_attributes, &OVERLOADS_HAS_ATTRIBUTES.0);
     set_fast_fn(scope, host, "markWrapped", cb_mark_wrapped, &OVERLOADS_MARK_WRAPPED.0);
     set_fast_fn(scope, host, "onWrapperGc", cb_on_wrapper_gc, &OVERLOADS_ON_WRAPPER_GC.0);
+
+    // Scroll geometry & offset Fast API bindings
+    set_fast_fn(scope, host, "getScrollLeft", cb_get_scroll_left, &OVERLOADS_GET_SCROLL_LEFT.0);
+    set_fast_fn(scope, host, "getScrollTop", cb_get_scroll_top, &OVERLOADS_GET_SCROLL_TOP.0);
+    set_fast_fn(scope, host, "setScrollOffset", cb_set_scroll_offset, &OVERLOADS_SET_SCROLL_OFFSET.0);
+    set_fast_fn(scope, host, "getScrollWidth", cb_get_scroll_width, &OVERLOADS_GET_SCROLL_WIDTH.0);
+    set_fast_fn(scope, host, "getScrollHeight", cb_get_scroll_height, &OVERLOADS_GET_SCROLL_HEIGHT.0);
+    set_fast_fn(scope, host, "getClientWidth", cb_get_client_width, &OVERLOADS_GET_CLIENT_WIDTH.0);
+    set_fast_fn(scope, host, "getClientHeight", cb_get_client_height, &OVERLOADS_GET_CLIENT_HEIGHT.0);
 
     // Slow-only string/array/log bindings (zero JSON)
     set_slow_fn(scope, host, "getComputedStyle", cb_get_computed_style);
@@ -949,11 +1001,7 @@ pub(crate) fn cb_set_input_value(
     let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
     let val = args.get(1).to_rust_string_lossy(scope);
     scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
-        if let Some(el) = dom.node_mut(id).and_then(|n| n.as_element_mut()) {
-            el.input_value = val;
-            dom.mark_dirty_up(id);
-            dom.bump();
-        }
+        dom.set_input_value(id, &val);
     });
 }
 
@@ -1345,6 +1393,94 @@ pub(crate) fn cb_on_wrapper_gc(
     scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
         dom.on_wrapper_gc(id);
     });
+}
+
+pub(crate) fn cb_get_scroll_left(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let v = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.scroll_offset(id)[0]);
+    rv.set_double(v as f64);
+}
+
+pub(crate) fn cb_get_scroll_top(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let v = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.scroll_offset(id)[1]);
+    rv.set_double(v as f64);
+}
+
+pub(crate) fn cb_set_scroll_offset(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let x = args.get(1).number_value(scope).unwrap_or(0.0) as f32;
+    let y = args.get(2).number_value(scope).unwrap_or(0.0) as f32;
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let changed = slot.with_dom(|dom| dom.set_scroll_offset(id, x, y).1);
+    rv.set_bool(changed);
+}
+
+pub(crate) fn cb_get_scroll_width(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.scroll_size(id)[0]);
+    rv.set_double(v as f64);
+}
+
+pub(crate) fn cb_get_scroll_height(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.scroll_size(id)[1]);
+    rv.set_double(v as f64);
+}
+
+pub(crate) fn cb_get_client_width(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.client_size(id)[0]);
+    rv.set_double(v as f64);
+}
+
+pub(crate) fn cb_get_client_height(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.client_size(id)[1]);
+    rv.set_double(v as f64);
 }
 
 pub(crate) fn cb_log(
@@ -1810,6 +1946,177 @@ mod tests {
         assert_eq!(
             rt.eval_string(&mut dom, "undefined", "undef.js").unwrap(),
             "undefined"
+        );
+    }
+
+    #[test]
+    fn korean_hangul_ime_composition_commit_and_controlled_input_state() {
+        let mut dom = Dom::new();
+        let mut rt = V8Runtime::new(&mut dom, 800.0, 600.0, 2.0).unwrap();
+
+        rt.eval(
+            &mut dom,
+            r#"
+            globalThis.__events = [];
+            globalThis.__controlledState = '';
+
+            const input = document.createElement('input');
+            input.id = 'ko-input';
+            document.body.appendChild(input);
+
+            // Simulate React 18 valueTracker + controlled onChange handler
+            let trackedValue = '';
+            input.addEventListener('compositionstart', (e) => {
+                globalThis.__events.push('cs:' + (e instanceof CompositionEvent) + ':' + e.data);
+            });
+            input.addEventListener('compositionupdate', (e) => {
+                globalThis.__events.push('cu:' + e.data);
+            });
+            input.addEventListener('compositionend', (e) => {
+                globalThis.__events.push('ce:' + e.data);
+            });
+            input.addEventListener('input', (e) => {
+                globalThis.__events.push('in:' + e.data + ':' + e.inputType + ':' + e.isComposing);
+                // React 18 ChangeEventPlugin checks if target.value changed from trackedValue
+                if (input.value !== trackedValue) {
+                    trackedValue = input.value;
+                    globalThis.__controlledState = input.value;
+                    // React re-render reconciles controlled value back onto DOM node
+                    if (input.value !== globalThis.__controlledState) {
+                        input.value = globalThis.__controlledState;
+                    }
+                }
+            });
+
+            input.focus();
+            "#,
+            "ime_test.js",
+        )
+        .unwrap();
+
+        // Hangul composition sequence matching winit macOS/Windows IME:
+        // Preedit("ㄱ") -> Preedit("가") -> Preedit("간") -> Preedit("", None) -> Commit("간")
+        rt.dispatch_ime_preedit(&mut dom, "ㄱ", Some((0, "ㄱ".len())))
+            .unwrap();
+        rt.dispatch_ime_preedit(&mut dom, "가", Some((0, "가".len())))
+            .unwrap();
+        rt.dispatch_ime_preedit(&mut dom, "간", Some((0, "간".len())))
+            .unwrap();
+        // winit clears preedit right before Commit without firing compositionend
+        rt.dispatch_ime_preedit(&mut dom, "", None).unwrap();
+        rt.dispatch_ime_commit(&mut dom, "간").unwrap();
+
+        // Second syllable: ㄷ -> 다 -> Commit("다")
+        rt.dispatch_ime_preedit(&mut dom, "ㄷ", Some((0, "ㄷ".len())))
+            .unwrap();
+        rt.dispatch_ime_preedit(&mut dom, "다", Some((0, "다".len())))
+            .unwrap();
+        rt.dispatch_ime_preedit(&mut dom, "", None).unwrap();
+        rt.dispatch_ime_commit(&mut dom, "다").unwrap();
+
+        // Cancelled composition: ㅁ -> cancel
+        rt.dispatch_ime_preedit(&mut dom, "ㅁ", Some((0, "ㅁ".len())))
+            .unwrap();
+        rt.dispatch_ime_cancel(&mut dom).unwrap();
+
+        let input_id = dom.get_element_by_id("ko-input").unwrap();
+        assert_eq!(dom.input_value(input_id), "간다");
+        assert!(dom.preedit.is_none());
+
+        let state = rt
+            .eval_string(&mut dom, "globalThis.__controlledState", "check_state.js")
+            .unwrap();
+        assert_eq!(state, "간다");
+
+        let events = rt
+            .eval_string(&mut dom, "globalThis.__events.join('|')", "check_events.js")
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                "cs:true:",
+                "cu:ㄱ",
+                "in:ㄱ:insertCompositionText:true",
+                "cu:가",
+                "in:가:insertCompositionText:true",
+                "cu:간",
+                "in:간:insertCompositionText:true",
+                "ce:간",
+                "in:간:insertText:false",
+                "cs:true:",
+                "cu:ㄷ",
+                "in:ㄷ:insertCompositionText:true",
+                "cu:다",
+                "in:다:insertCompositionText:true",
+                "ce:다",
+                "in:다:insertText:false",
+                "cs:true:",
+                "cu:ㅁ",
+                "in:ㅁ:insertCompositionText:true",
+                "ce:",
+            ]
+            .join("|")
+        );
+    }
+
+    #[test]
+    fn scroll_apis_work_from_v8_snapshot_with_fast_api_and_scroll_events() {
+        let base = create_base_snapshot().expect("create base snapshot with scroll refs");
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { margin: 0; }
+            .scroller { width: 220px; height: 120px; overflow: auto; display: flex; flex-direction: column; }
+            .tall { width: 400px; height: 500px; flex-shrink: 0; }
+            "#,
+        );
+        let mut text = TextContext::new();
+        let mut rt = V8Runtime::from_snapshot_owned(base, &mut dom, 800.0, 600.0, 1.0).unwrap();
+
+        let summary = rt.with_layout_context(&mut style, &mut text, 800.0, 600.0, |rt| {
+            rt.eval(
+                &mut dom,
+                r#"
+                const box = document.createElement('div');
+                box.id = 'scroller';
+                box.className = 'scroller';
+                const tall = document.createElement('div');
+                tall.className = 'tall';
+                box.appendChild(tall);
+                document.body.appendChild(box);
+
+                globalThis.__scrollEvents = [];
+                box.addEventListener('scroll', () => {
+                    globalThis.__scrollEvents.push(box.scrollLeft + ',' + box.scrollTop);
+                });
+
+                const cw = box.clientWidth;
+                const ch = box.clientHeight;
+                const sw = box.scrollWidth;
+                const sh = box.scrollHeight;
+
+                box.scrollTop = 100;
+                box.scrollBy(50, 40);
+                box.scrollTo({ left: 9999, top: 9999 }); // clamps to max scroll
+                globalThis.__snapScrollSummary = [
+                    cw, ch, sw, sh, box.scrollLeft, box.scrollTop, globalThis.__scrollEvents.join('|')
+                ].join(';');
+                "#,
+                "scroll_snapshot_test.js",
+            )?;
+            let scroller_id = dom.get_element_by_id("scroller").unwrap();
+            rt.dispatch_scroll(&mut dom, scroller_id, 20.0, 60.0)?;
+            rt.eval_string(
+                &mut dom,
+                "globalThis.__snapScrollSummary + '||' + document.getElementById('scroller').scrollLeft + ',' + document.getElementById('scroller').scrollTop + '||' + globalThis.__scrollEvents.length",
+                "scroll_verify.js",
+            )
+        }).unwrap();
+
+        assert_eq!(
+            summary,
+            "220;120;400;500;180;380;0,100|50,140|180,380||20,60||4"
         );
     }
 }

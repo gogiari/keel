@@ -1,5 +1,9 @@
+pub mod ime;
 pub mod reclaim;
+pub mod scroll;
 pub mod stylo_impl;
+
+pub use ime::{PreeditState, char_index_to_byte_index};
 
 use serde::Serialize;
 use servo_arc::Arc as ServoArc;
@@ -115,6 +119,9 @@ pub struct Node {
     pub final_layout: taffy::Layout,
     pub hoisted_children: Vec<taffy::NodeId>,
     pub abs_rect: Rect,
+    pub scroll_offset: [f32; 2],
+    pub scroll_size: [f32; 2],
+    pub clip_rect: Option<Rect>,
 }
 
 // SAFETY: `dom_ptr` is only written sequentially before traversal and read-only during traversal.
@@ -141,6 +148,9 @@ impl Node {
             final_layout: taffy::Layout::new(),
             hoisted_children: Vec::new(),
             abs_rect: Rect::default(),
+            scroll_offset: [0.0, 0.0],
+            scroll_size: [0.0, 0.0],
+            clip_rect: None,
         }
     }
 
@@ -196,6 +206,8 @@ pub struct Dom {
     pub head_id: NodeId,
     pub body_id: NodeId,
     pub active_element: Option<NodeId>,
+    pub preedit: Option<PreeditState>,
+    pub ime_caret_chars: usize,
     pub shared_lock: SharedRwLock,
     pub url_extra_data: UrlExtraData,
     pub generation: u64,
@@ -233,6 +245,8 @@ impl Dom {
             head_id: 0,
             body_id: 0,
             active_element: None,
+            preedit: None,
+            ime_caret_chars: 0,
             shared_lock,
             url_extra_data,
             generation: 1,
@@ -454,6 +468,7 @@ impl Dom {
             });
         }
 
+        let mut value_updated = false;
         match lower.as_str() {
             "id" => {
                 el.id_attr = if value.is_empty() {
@@ -481,6 +496,7 @@ impl Dom {
             }
             "value" => {
                 el.input_value = value.to_string();
+                value_updated = true;
             }
             "disabled" => {
                 el.state.insert(ElementState::DISABLED);
@@ -490,6 +506,10 @@ impl Dom {
                 el.state.insert(ElementState::CHECKED);
             }
             _ => {}
+        }
+
+        if value_updated && self.active_element == Some(id) {
+            self.ime_caret_chars = value.chars().count();
         }
 
         self.invalidate_subtree_styles(id);
@@ -804,6 +824,10 @@ impl Dom {
             }
         }
         self.active_element = valid_target;
+        self.preedit = None;
+        self.ime_caret_chars = valid_target
+            .map(|next| self.editable_text_len_chars(next))
+            .unwrap_or(0);
         if let Some(next) = valid_target {
             self.set_element_state(next, ElementState::FOCUS | ElementState::FOCUSRING, true);
             for anc in self.ancestor_chain(next) {

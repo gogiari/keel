@@ -639,6 +639,179 @@ pub(crate) static OVERLOADS_ON_WRAPPER_GC: SyncOverloads<1> = SyncOverloads([CFu
     &INFO_ON_WRAPPER_GC.0,
 )]);
 
+// Scroll geometry & offset Fast API bindings (zero JSON)
+
+pub(crate) extern "C" fn fast_get_scroll_left(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    options: &FastApiCallbackOptions,
+) -> f64 {
+    host_slot(options).with_dom(|dom| dom.scroll_offset(id as usize)[0] as f64)
+}
+
+pub(crate) static INFO_GET_SCROLL_LEFT: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+    Type::Float64.as_info(),
+    &[
+        Type::V8Value.as_info(),
+        Type::Uint32.as_info(),
+        Type::CallbackOptions.as_info(),
+    ],
+    Int64Representation::Number,
+));
+pub(crate) static OVERLOADS_GET_SCROLL_LEFT: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_get_scroll_left as *const c_void,
+    &INFO_GET_SCROLL_LEFT.0,
+)]);
+
+pub(crate) extern "C" fn fast_get_scroll_top(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    options: &FastApiCallbackOptions,
+) -> f64 {
+    host_slot(options).with_dom(|dom| dom.scroll_offset(id as usize)[1] as f64)
+}
+
+pub(crate) static INFO_GET_SCROLL_TOP: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+    Type::Float64.as_info(),
+    &[
+        Type::V8Value.as_info(),
+        Type::Uint32.as_info(),
+        Type::CallbackOptions.as_info(),
+    ],
+    Int64Representation::Number,
+));
+pub(crate) static OVERLOADS_GET_SCROLL_TOP: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_get_scroll_top as *const c_void,
+    &INFO_GET_SCROLL_TOP.0,
+)]);
+
+pub(crate) extern "C" fn fast_set_scroll_offset(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    x: f64,
+    y: f64,
+    options: &FastApiCallbackOptions,
+) -> bool {
+    let slot = host_slot(options);
+    slot.ensure_layout_fresh();
+    slot.with_dom(|dom| dom.set_scroll_offset(id as usize, x as f32, y as f32).1)
+}
+
+pub(crate) static INFO_SET_SCROLL_OFFSET: SyncCFunctionInfo =
+    SyncCFunctionInfo(CFunctionInfo::new(
+        Type::Bool.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::Uint32.as_info(),
+            Type::Float64.as_info(),
+            Type::Float64.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::Number,
+    ));
+pub(crate) static OVERLOADS_SET_SCROLL_OFFSET: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_set_scroll_offset as *const c_void,
+    &INFO_SET_SCROLL_OFFSET.0,
+)]);
+
+pub(crate) extern "C" fn fast_get_scroll_width(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    options: &FastApiCallbackOptions,
+) -> f64 {
+    let slot = host_slot(options);
+    slot.ensure_layout_fresh();
+    slot.with_dom(|dom| dom.scroll_size(id as usize)[0] as f64)
+}
+
+pub(crate) static INFO_GET_SCROLL_WIDTH: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+    Type::Float64.as_info(),
+    &[
+        Type::V8Value.as_info(),
+        Type::Uint32.as_info(),
+        Type::CallbackOptions.as_info(),
+    ],
+    Int64Representation::Number,
+));
+pub(crate) static OVERLOADS_GET_SCROLL_WIDTH: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_get_scroll_width as *const c_void,
+    &INFO_GET_SCROLL_WIDTH.0,
+)]);
+
+pub(crate) extern "C" fn fast_get_scroll_height(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    options: &FastApiCallbackOptions,
+) -> f64 {
+    let slot = host_slot(options);
+    slot.ensure_layout_fresh();
+    slot.with_dom(|dom| dom.scroll_size(id as usize)[1] as f64)
+}
+
+pub(crate) static INFO_GET_SCROLL_HEIGHT: SyncCFunctionInfo =
+    SyncCFunctionInfo(CFunctionInfo::new(
+        Type::Float64.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::Uint32.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::Number,
+    ));
+pub(crate) static OVERLOADS_GET_SCROLL_HEIGHT: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_get_scroll_height as *const c_void,
+    &INFO_GET_SCROLL_HEIGHT.0,
+)]);
+
+pub(crate) extern "C" fn fast_get_client_width(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    options: &FastApiCallbackOptions,
+) -> f64 {
+    let slot = host_slot(options);
+    slot.ensure_layout_fresh();
+    slot.with_dom(|dom| dom.client_size(id as usize)[0] as f64)
+}
+
+pub(crate) static INFO_GET_CLIENT_WIDTH: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+    Type::Float64.as_info(),
+    &[
+        Type::V8Value.as_info(),
+        Type::Uint32.as_info(),
+        Type::CallbackOptions.as_info(),
+    ],
+    Int64Representation::Number,
+));
+pub(crate) static OVERLOADS_GET_CLIENT_WIDTH: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_get_client_width as *const c_void,
+    &INFO_GET_CLIENT_WIDTH.0,
+)]);
+
+pub(crate) extern "C" fn fast_get_client_height(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    options: &FastApiCallbackOptions,
+) -> f64 {
+    let slot = host_slot(options);
+    slot.ensure_layout_fresh();
+    slot.with_dom(|dom| dom.client_size(id as usize)[1] as f64)
+}
+
+pub(crate) static INFO_GET_CLIENT_HEIGHT: SyncCFunctionInfo =
+    SyncCFunctionInfo(CFunctionInfo::new(
+        Type::Float64.as_info(),
+        &[
+            Type::V8Value.as_info(),
+            Type::Uint32.as_info(),
+            Type::CallbackOptions.as_info(),
+        ],
+        Int64Representation::Number,
+    ));
+pub(crate) static OVERLOADS_GET_CLIENT_HEIGHT: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_get_client_height as *const c_void,
+    &INFO_GET_CLIENT_HEIGHT.0,
+)]);
+
 // ============================================================================
 // Tier 2: SeqOneByteString Fast API bindings (ASCII zero-copy, Latin-1 safe,
 // UTF-16/cons/sliced auto-fallback to slow callback)
@@ -881,11 +1054,7 @@ pub(crate) extern "C" fn fast_set_input_value(
 ) {
     with_one_byte_str(val, |val_str| {
         host_slot(options).with_dom(|dom| {
-            if let Some(el) = dom.node_mut(id as usize).and_then(|n| n.as_element_mut()) {
-                el.input_value = val_str.to_string();
-                dom.mark_dirty_up(id as usize);
-                dom.bump();
-            }
+            dom.set_input_value(id as usize, val_str);
         });
     });
 }

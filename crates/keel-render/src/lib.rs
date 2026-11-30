@@ -1,13 +1,21 @@
+pub mod compositor;
+pub mod ime_overlay;
+
 use bytemuck::{Pod, Zeroable};
-use keel_dom::{Dom, NodeId, NodeKind};
+pub use compositor::{CompositorLayer, GpuLayer, MAX_COMPOSITOR_LAYERS, pack_gpu_layers};
+pub use ime_overlay::{ImeOverlayStyle, append_ime_overlay, build_ime_overlay_quads};
+use keel_dom::{Dom, NodeId, NodeKind, Rect};
 use keel_layout::{TextContext, rgba_from_background};
 use parley::PositionedLayoutItem;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use style::color::ColorSpace;
+use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
-use swash::FontRef;
 use wgpu::util::DeviceExt;
 
 const ATLAS_SIZE: u32 = 2048;
@@ -27,6 +35,7 @@ pub struct QuadInstance {
     pub border_color: [f32; 4],
     pub radii: [f32; 4],
     pub border_width: [f32; 4],
+    pub layer_id: u32,
 }
 
 #[repr(C)]
@@ -35,6 +44,7 @@ pub struct GlyphInstance {
     pub bounds: [f32; 4],
     pub uv: [f32; 4],
     pub color: [f32; 4],
+    pub layer_id: u32,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -43,6 +53,17 @@ struct GlyphKey {
     font_index: u32,
     glyph_id: u16,
     size_q4: u32,
+    coords_hash: u64,
+}
+
+#[inline]
+fn hash_normalized_coords(coords: &[i16]) -> u64 {
+    if coords.is_empty() {
+        return 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    coords.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +98,7 @@ impl GlyphAtlas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_rasterize(
         &mut self,
         font_data: &[u8],
@@ -85,6 +107,7 @@ impl GlyphAtlas {
         glyph_id: u16,
         font_size_px: f32,
         dpr: f32,
+        normalized_coords: &[i16],
     ) -> Option<CachedGlyph> {
         let physical_size = (font_size_px * dpr).max(1.0);
         let key = GlyphKey {
@@ -92,18 +115,22 @@ impl GlyphAtlas {
             font_index,
             glyph_id,
             size_q4: (physical_size * 16.0).round() as u32,
+            coords_hash: hash_normalized_coords(normalized_coords),
         };
         if let Some(&cached) = self.cache.get(&key) {
             return Some(cached);
         }
 
         let font_ref = FontRef::from_index(font_data, font_index as usize)?;
-        let mut scaler = self
+        let mut builder = self
             .scale_cx
             .builder(font_ref)
             .size(physical_size)
-            .hint(true)
-            .build();
+            .hint(true);
+        if !normalized_coords.is_empty() {
+            builder = builder.normalized_coords(normalized_coords);
+        }
+        let mut scaler = builder.build();
         let img = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
@@ -179,18 +206,34 @@ pub struct DrawBatch {
     pub glyph_end: u32,
 }
 
-pub struct SceneList {
+pub struct DisplayList {
     pub quads: Vec<QuadInstance>,
     pub glyphs: Vec<GlyphInstance>,
     pub batches: Vec<DrawBatch>,
+    pub layers: Vec<CompositorLayer>,
     pub clear_color: [f64; 4],
 }
+
+impl DisplayList {
+    /// Finds the compositor layer index and layer entry associated with `node_id`.
+    pub fn layer_for_node(&self, node_id: NodeId) -> Option<(usize, &CompositorLayer)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .find(|(_, layer)| layer.node_id == node_id)
+    }
+}
+
+/// Backward-compatible alias for `DisplayList`.
+pub type SceneList = DisplayList;
 
 pub struct GpuRenderer {
     format: wgpu::TextureFormat,
     quad_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
+    layer_buf: wgpu::Buffer,
+    layers_overridden: Cell<bool>,
     quad_bind_group: wgpu::BindGroup,
     glyph_bind_group: wgpu::BindGroup,
     atlas_tex: wgpu::Texture,
@@ -208,27 +251,52 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let initial_layers = vec![GpuLayer::IDENTITY; MAX_COMPOSITOR_LAYERS];
+        let layer_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("keel-compositor-layers"),
+            contents: bytemuck::cast_slice(&initial_layers),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
         let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keel-quad-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let quad_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("keel-quad-bg"),
             layout: &quad_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: layer_buf.as_entire_binding(),
+                },
+            ],
         });
 
         let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -257,6 +325,7 @@ impl GpuRenderer {
                         2 => Float32x4,
                         3 => Float32x4,
                         4 => Float32x4,
+                        5 => Uint32,
                     ],
                 })],
                 compilation_options: Default::default(),
@@ -329,6 +398,16 @@ impl GpuRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -347,6 +426,10 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: layer_buf.as_entire_binding(),
                 },
             ],
         });
@@ -375,6 +458,7 @@ impl GpuRenderer {
                         0 => Float32x4,
                         1 => Float32x4,
                         2 => Float32x4,
+                        3 => Uint32,
                     ],
                 })],
                 compilation_options: Default::default(),
@@ -401,6 +485,8 @@ impl GpuRenderer {
             quad_pipeline,
             glyph_pipeline,
             uniform_buf,
+            layer_buf,
+            layers_overridden: Cell::new(false),
             quad_bind_group,
             glyph_bind_group,
             atlas_tex,
@@ -412,7 +498,15 @@ impl GpuRenderer {
         self.format
     }
 
-    pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> SceneList {
+    /// Uploads updated `CompositorLayer` transforms, scroll offsets, opacity, and clip rects
+    /// into the GPU storage buffer without rebuilding quads/glyphs or touching V8.
+    pub fn update_layers(&self, queue: &wgpu::Queue, layers: &[CompositorLayer]) {
+        let packed = pack_gpu_layers(layers);
+        queue.write_buffer(&self.layer_buf, 0, bytemuck::cast_slice(&packed));
+        self.layers_overridden.set(true);
+    }
+
+    pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> DisplayList {
         let mut quads = Vec::with_capacity(128);
         let mut glyphs = Vec::with_capacity(512);
         let mut batches = vec![DrawBatch {
@@ -421,6 +515,13 @@ impl GpuRenderer {
             glyph_start: 0,
             glyph_end: 0,
         }];
+        let html_rect = dom
+            .node(dom.html_id)
+            .map(|n| n.abs_rect)
+            .unwrap_or(Rect::default());
+        let mut layers = vec![CompositorLayer::root(dom.html_id, html_rect)];
+        let mut node_layers: HashMap<NodeId, u32> = HashMap::new();
+
         let clear = dom
             .node(dom.body_id)
             .and_then(|n| n.computed_values())
@@ -441,21 +542,32 @@ impl GpuRenderer {
             dom.html_id,
             dpr,
             1.0,
+            0,
             &mut quads,
             &mut glyphs,
             &mut batches,
+            &mut layers,
+            &mut node_layers,
         );
         if let Some(last) = batches.last_mut() {
             last.quad_end = quads.len() as u32;
             last.glyph_end = glyphs.len() as u32;
         }
         batches.retain(|b| b.quad_end > b.quad_start || b.glyph_end > b.glyph_start);
-        SceneList {
+        let mut scene = DisplayList {
             quads,
             glyphs,
             batches,
+            layers,
             clear_color: clear,
+        };
+
+        if let Some(metrics) = text.ime_visual_metrics() {
+            let layer_id = node_layers.get(&metrics.node_id).copied().unwrap_or(0);
+            append_ime_overlay(&mut scene, &metrics, layer_id, &ImeOverlayStyle::default());
         }
+
+        scene
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -466,9 +578,12 @@ impl GpuRenderer {
         id: NodeId,
         dpr: f32,
         parent_opacity: f32,
+        parent_layer_id: u32,
         quads: &mut Vec<QuadInstance>,
         glyphs: &mut Vec<GlyphInstance>,
         batches: &mut Vec<DrawBatch>,
+        layers: &mut Vec<CompositorLayer>,
+        node_layers: &mut HashMap<NodeId, u32>,
     ) {
         let Some(node) = dom.nodes.get(id) else {
             return;
@@ -482,6 +597,7 @@ impl GpuRenderer {
                 let cv = node.computed_values();
                 let mut opacity = parent_opacity;
                 let mut self_visible = true;
+                let mut is_fixed = false;
 
                 if let Some(ref cv) = cv {
                     opacity *= cv.get_effects().opacity.clamp(0.0, 1.0);
@@ -490,6 +606,8 @@ impl GpuRenderer {
                     }
                     self_visible = cv.get_inherited_box().visibility
                         == style::values::specified::box_::Visibility::Visible;
+                    is_fixed = cv.get_box().position
+                        == style::properties::longhands::position::computed_value::T::Fixed;
 
                     // Suppress VisuallyHidden / sr-only 1x1 clipped subtrees (Radix FocusGuard, BubbleSelect, VisuallyHidden)
                     let overflow_clipped = cv.get_box().overflow_x
@@ -500,6 +618,9 @@ impl GpuRenderer {
                         return;
                     }
                 }
+
+                // Fixed-position elements escape ancestor overflow/scroll compositor layers.
+                let active_layer_id = if is_fixed { 0 } else { parent_layer_id };
 
                 // Start a fresh draw batch when entering a positioned overlay / stacking layer
                 // if the current batch already has glyphs (so overlay quads cover underlying text).
@@ -563,21 +684,71 @@ impl GpuRenderer {
                                 border_color: bc,
                                 radii,
                                 border_width: bw,
+                                layer_id: active_layer_id,
                             });
                         }
                     }
                 }
+
+                // Allocate a child compositor layer for clipping or scrollable containers
+                // (container's own border/background stays in `active_layer_id`, while its
+                // inner text & descendants clip/scroll inside `child_layer_id`).
+                let clips = node.is_overflow_clipped();
+                let is_scroller = dom.is_scroll_container(id);
+                let child_layer_id = if (clips || is_scroller)
+                    && id != dom.html_id
+                    && layers.len() < MAX_COMPOSITOR_LAYERS
+                {
+                    let layer_idx = layers.len() as u32;
+                    let pad_box = node.padding_box_rect();
+                    layers.push(CompositorLayer {
+                        node_id: id,
+                        scroll_offset: node.scroll_offset,
+                        max_scroll: dom.max_scroll_offset(id),
+                        clip_rect: if clips { Some(pad_box) } else { None },
+                        translate: [0.0, 0.0],
+                        opacity: 1.0,
+                        viewport_rect: pad_box,
+                        parent_layer: active_layer_id,
+                        base_scroll_offset: node.scroll_offset,
+                    });
+                    layer_idx
+                } else {
+                    active_layer_id
+                };
+                node_layers.insert(id, child_layer_id);
+
                 if let Some(layout) = text.layouts.get(&id) {
                     if self_visible {
                         let pad = node.final_layout.padding;
                         let bdr = node.final_layout.border;
-                        let origin_x = r.x + pad.left + bdr.left;
-                        let origin_y = r.y + pad.top + bdr.top;
-                        self.emit_text_layout(layout, origin_x, origin_y, dpr, opacity, glyphs);
+                        let origin_x = r.x + pad.left + bdr.left - node.scroll_offset[0];
+                        let origin_y = r.y + pad.top + bdr.top - node.scroll_offset[1];
+                        self.emit_text_layout(
+                            layout,
+                            origin_x,
+                            origin_y,
+                            dpr,
+                            opacity,
+                            child_layer_id,
+                            glyphs,
+                        );
                     }
                 } else {
                     for c in dom.paint_sorted_children(id) {
-                        self.walk_paint(dom, text, c, dpr, opacity, quads, glyphs, batches);
+                        self.walk_paint(
+                            dom,
+                            text,
+                            c,
+                            dpr,
+                            opacity,
+                            child_layer_id,
+                            quads,
+                            glyphs,
+                            batches,
+                            layers,
+                            node_layers,
+                        );
                     }
                 }
             }
@@ -585,18 +756,39 @@ impl GpuRenderer {
                 if let Some(layout) = text.layouts.get(&id) {
                     let origin_x = node.abs_rect.x;
                     let origin_y = node.abs_rect.y;
-                    self.emit_text_layout(layout, origin_x, origin_y, dpr, parent_opacity, glyphs);
+                    self.emit_text_layout(
+                        layout,
+                        origin_x,
+                        origin_y,
+                        dpr,
+                        parent_opacity,
+                        parent_layer_id,
+                        glyphs,
+                    );
                 }
             }
             NodeKind::Document => {
                 for c in dom.paint_sorted_children(id) {
-                    self.walk_paint(dom, text, c, dpr, parent_opacity, quads, glyphs, batches);
+                    self.walk_paint(
+                        dom,
+                        text,
+                        c,
+                        dpr,
+                        parent_opacity,
+                        parent_layer_id,
+                        quads,
+                        glyphs,
+                        batches,
+                        layers,
+                        node_layers,
+                    );
                 }
             }
             NodeKind::Comment(_) => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_text_layout(
         &mut self,
         layout: &parley::Layout<[u8; 4]>,
@@ -604,6 +796,7 @@ impl GpuRenderer {
         origin_y: f32,
         dpr: f32,
         opacity: f32,
+        layer_id: u32,
         glyphs: &mut Vec<GlyphInstance>,
     ) {
         for line in layout.lines() {
@@ -612,6 +805,18 @@ impl GpuRenderer {
                     let run = glyph_run.run();
                     let font = run.font();
                     let font_size = run.font_size();
+                    let raw_coords = run.normalized_coords();
+                    let mut stack_coords = [0i16; 8];
+                    let heap_coords;
+                    let normalized_coords: &[i16] = if raw_coords.len() <= stack_coords.len() {
+                        for (dst, src) in stack_coords.iter_mut().zip(raw_coords.iter()) {
+                            *dst = src.to_bits();
+                        }
+                        &stack_coords[..raw_coords.len()]
+                    } else {
+                        heap_coords = raw_coords.iter().map(|c| c.to_bits()).collect::<Vec<i16>>();
+                        &heap_coords
+                    };
                     let color_u8 = glyph_run.style().brush;
                     let color = [
                         color_u8[0] as f32 / 255.0,
@@ -632,6 +837,7 @@ impl GpuRenderer {
                             glyph.id as u16,
                             font_size,
                             dpr,
+                            normalized_coords,
                         ) {
                             if cached.width > 0.0 && cached.height > 0.0 {
                                 glyphs.push(GlyphInstance {
@@ -643,6 +849,7 @@ impl GpuRenderer {
                                     ],
                                     uv: cached.uv,
                                     color,
+                                    layer_id,
                                 });
                             }
                         }
@@ -657,7 +864,7 @@ impl GpuRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view: &wgpu::TextureView,
-        scene: &SceneList,
+        scene: &DisplayList,
         width: f32,
         height: f32,
     ) {
@@ -669,6 +876,11 @@ impl GpuRenderer {
                 _pad: [0.0; 2],
             }),
         );
+
+        if !self.layers_overridden.replace(false) {
+            let packed = pack_gpu_layers(&scene.layers);
+            queue.write_buffer(&self.layer_buf, 0, bytemuck::cast_slice(&packed));
+        }
 
         if self.atlas.dirty {
             queue.write_texture(
@@ -893,11 +1105,226 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keel_layout::ImeVisualMetrics;
+
+    fn try_create_headless_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
 
     #[test]
     fn swizzle_bgra_to_rgba_swaps_red_and_blue_channels() {
         let mut buf = vec![0x10, 0x20, 0x30, 0xff, 0xaa, 0xbb, 0xcc, 0x80];
         swizzle_bgra_to_rgba(&mut buf);
         assert_eq!(buf, vec![0x30, 0x20, 0x10, 0xff, 0xcc, 0xbb, 0xaa, 0x80]);
+    }
+
+    #[test]
+    fn gpu_compositor_layer_update_clip_rect_and_ime_overlay_render() {
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        // Layer 0: root unclipped; Layer 1: clipped scroll viewport [10..90, 10..60]
+        let root_layer = CompositorLayer::root(
+            0,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 120.0,
+            },
+        );
+        let clip_layer = CompositorLayer {
+            node_id: 1,
+            scroll_offset: [0.0, 0.0],
+            max_scroll: [0.0, 100.0],
+            clip_rect: Some(Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 50.0,
+            }),
+            translate: [0.0, 0.0],
+            opacity: 1.0,
+            viewport_rect: Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 80.0,
+                height: 50.0,
+            },
+            parent_layer: 0,
+            base_scroll_offset: [0.0, 0.0],
+        };
+
+        // Red quad spans x=10..90, y=10..110 (bottom half y=60..110 MUST be discarded by clip_rect!)
+        let mut scene = DisplayList {
+            quads: vec![QuadInstance {
+                bounds: [10.0, 10.0, 80.0, 100.0],
+                bg_color: [1.0, 0.0, 0.0, 1.0],
+                border_color: [0.0; 4],
+                radii: [0.0; 4],
+                border_width: [0.0; 4],
+                layer_id: 1,
+            }],
+            glyphs: Vec::new(),
+            batches: vec![DrawBatch {
+                quad_start: 0,
+                quad_end: 1,
+                glyph_start: 0,
+                glyph_end: 0,
+            }],
+            layers: vec![root_layer, clip_layer],
+            clear_color: [1.0, 1.0, 1.0, 1.0],
+        };
+
+        // Append IME overlay on root layer (blue 1.5px underline at y=98..100 + dark caret at x=60, y=80..100)
+        let ime_metrics = ImeVisualMetrics {
+            node_id: 2,
+            caret_rect: Rect {
+                x: 60.0,
+                y: 80.0,
+                width: 2.0,
+                height: 20.0,
+            },
+            preedit_rect: Some(Rect {
+                x: 20.0,
+                y: 80.0,
+                width: 40.0,
+                height: 20.0,
+            }),
+        };
+        append_ime_overlay(&mut scene, &ime_metrics, 0, &ImeOverlayStyle::default());
+
+        // Frame 1: render with initial layers
+        let (w, h, rgba1) = renderer
+            .capture_rgba(&device, &queue, &scene, 120, 120, 1.0)
+            .expect("frame 1 offscreen capture");
+        assert_eq!((w, h), (120, 120));
+
+        // Inside clip rect (30, 30) -> solid red
+        let inside = pixel_at(&rgba1, w, 30, 30);
+        assert!(inside[0] > 240 && inside[1] < 20 && inside[2] < 20, "expected red inside clip, got {inside:?}");
+        // Below clip rect (30, 70) -> clipped away to white background!
+        let clipped = pixel_at(&rgba1, w, 30, 70);
+        assert!(clipped[0] > 240 && clipped[1] > 240 && clipped[2] > 240, "expected white outside clip, got {clipped:?}");
+        // IME preedit underline at (40, 99) -> blue accent
+        let underline = pixel_at(&rgba1, w, 40, 99);
+        assert!(underline[2] > 200 && underline[0] < 80, "expected blue IME underline, got {underline:?}");
+        // IME caret at (61, 88) -> dark slate caret
+        let caret = pixel_at(&rgba1, w, 61, 88);
+        assert!(caret[0] < 40 && caret[1] < 45 && caret[2] < 60, "expected dark IME caret, got {caret:?}");
+
+        // Frame 2: update ONLY the GPU layer buffer (scroll down 80px + opacity 0.5) WITHOUT rebuilding scene!
+        let mut updated_layers = scene.layers.clone();
+        updated_layers[1].scroll_offset = [0.0, 80.0];
+        updated_layers[1].opacity = 0.5;
+        renderer.update_layers(&queue, &updated_layers);
+
+        let (_, _, rgba2) = renderer
+            .capture_rgba(&device, &queue, &scene, 120, 120, 1.0)
+            .expect("frame 2 offscreen capture after update_layers");
+
+        // Quad [10..110] shifted by -80 becomes [-70..30], so y=20 is half-opacity red blended on white (~[255, 128, 128])
+        let scrolled_in = pixel_at(&rgba2, w, 30, 20);
+        assert!(
+            scrolled_in[0] > 230 && scrolled_in[1] > 100 && scrolled_in[1] < 160,
+            "expected 0.5-opacity red at (30, 20) after GPU layer scroll, got {scrolled_in:?}"
+        );
+        // y=45 is now below the shifted quad bottom (30), so it must be white!
+        let scrolled_past = pixel_at(&rgba2, w, 30, 45);
+        assert!(
+            scrolled_past[0] > 240 && scrolled_past[1] > 240 && scrolled_past[2] > 240,
+            "expected white at (30, 45) after GPU layer scroll, got {scrolled_past:?}"
+        );
+    }
+
+    #[test]
+    fn variable_font_normalized_coords_rasterize_distinct_glyph_weights() {
+        let mut text = TextContext::new();
+        let sfns = [parley::FontFamilyName::Named(std::borrow::Cow::Borrowed(".SF NS"))];
+        let reg = text.shape_text_with_families(
+            "H",
+            32.0,
+            400.0,
+            40.0,
+            [0, 0, 0, 255],
+            None,
+            &sfns,
+        );
+        let bold = text.shape_text_with_families(
+            "H",
+            32.0,
+            700.0,
+            40.0,
+            [0, 0, 0, 255],
+            None,
+            &sfns,
+        );
+
+        struct SampledGlyph {
+            data: Vec<u8>,
+            blob_id: u64,
+            index: u32,
+            glyph_id: u16,
+            coords: Vec<i16>,
+        }
+
+        let extract = |layout: &parley::Layout<[u8; 4]>| -> Option<SampledGlyph> {
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let PositionedLayoutItem::GlyphRun(gr) = item {
+                        let run = gr.run();
+                        let font = run.font();
+                        let glyph = gr.glyphs().next()?;
+                        let coords = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+                        return Some(SampledGlyph {
+                            data: font.data.as_ref().to_vec(),
+                            blob_id: font.data.id(),
+                            index: font.index,
+                            glyph_id: glyph.id as u16,
+                            coords,
+                        });
+                    }
+                }
+            }
+            None
+        };
+
+        let Some(r) = extract(&reg) else {
+            return;
+        };
+        let Some(b) = extract(&bold) else {
+            return;
+        };
+
+        let mut atlas = GlyphAtlas::new();
+        let r_glyph = atlas
+            .get_or_rasterize(&r.data, r.blob_id, r.index, r.glyph_id, 32.0, 2.0, &r.coords)
+            .expect("rasterize regular glyph");
+        let b_glyph = atlas
+            .get_or_rasterize(&b.data, b.blob_id, b.index, b.glyph_id, 32.0, 2.0, &b.coords)
+            .expect("rasterize bold glyph");
+
+        // When resolved to a variable font (e.g. macOS `.SF NS`), coords differ and must occupy distinct atlas entries.
+        if r.blob_id == b.blob_id && r.index == b.index && r.coords != b.coords {
+            assert_ne!(
+                r_glyph.uv, b_glyph.uv,
+                "variable font weights with distinct normalized_coords must not collide in GlyphAtlas"
+            );
+        }
     }
 }
