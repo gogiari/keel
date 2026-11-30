@@ -1,4 +1,5 @@
 pub mod aot_bindings;
+pub mod canvas2d;
 pub mod fast_api;
 pub mod html_parser;
 pub mod ime_events;
@@ -126,6 +127,7 @@ pub(crate) struct HostSlot {
     pub(crate) logs: std::cell::RefCell<Vec<(i32, String)>>,
     pub(crate) native_host: std::cell::RefCell<Arc<dyn NativeHostBridge>>,
     pub(crate) native_pool: crate::native_escape::NativeWorkerPool,
+    pub(crate) canvas2d: std::cell::RefCell<crate::canvas2d::Canvas2dState>,
 }
 
 impl HostSlot {
@@ -141,6 +143,7 @@ impl HostSlot {
             logs: std::cell::RefCell::new(Vec::new()),
             native_host: std::cell::RefCell::new(Arc::new(MemoryNativeHostBridge::new())),
             native_pool: crate::native_escape::NativeWorkerPool::new(),
+            canvas2d: std::cell::RefCell::new(crate::canvas2d::Canvas2dState::default()),
         }
     }
 
@@ -977,6 +980,7 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     crate::native_escape::install_escape_bindings(scope);
     crate::aot_bindings::install_aot_bindings(scope);
     crate::web_apis::install_web_api_bindings(scope);
+    crate::canvas2d::install_canvas2d_bindings(scope);
 }
 
 // ============================================================================
