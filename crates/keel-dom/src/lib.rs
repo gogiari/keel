@@ -6,10 +6,13 @@ use slab::Slab;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use style::data::ElementDataWrapper;
-use style::properties::{PropertyDeclarationBlock, parse_style_attribute};
+use style::properties::{
+    PropertyDeclarationBlock, PropertyDeclarationId, PropertyId, parse_style_attribute,
+};
 use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::UrlExtraData;
 use style::values::AtomIdent;
+use style::values::specified::box_::DisplayInside;
 use style_dom::ElementState;
 use url::Url;
 use web_atoms::LocalName;
@@ -189,6 +192,7 @@ pub struct Dom {
     pub html_id: NodeId,
     pub head_id: NodeId,
     pub body_id: NodeId,
+    pub active_element: Option<NodeId>,
     pub shared_lock: SharedRwLock,
     pub url_extra_data: UrlExtraData,
     pub generation: u64,
@@ -225,6 +229,7 @@ impl Dom {
             html_id: 0,
             head_id: 0,
             body_id: 0,
+            active_element: None,
             shared_lock,
             url_extra_data,
             generation: 1,
@@ -318,6 +323,11 @@ impl Dom {
             cnode.parent = None;
             cnode.prev_sibling = None;
             cnode.next_sibling = None;
+        }
+        if let Some(active) = self.active_element {
+            if self.contains(child, active) {
+                self.set_focus(None);
+            }
         }
         self.set_in_document_recursive(child, false);
         self.mark_dirty_up(parent);
@@ -461,6 +471,13 @@ impl Dom {
             "value" => {
                 el.input_value = value.to_string();
             }
+            "disabled" => {
+                el.state.insert(ElementState::DISABLED);
+                el.state.remove(ElementState::ENABLED);
+            }
+            "checked" => {
+                el.state.insert(ElementState::CHECKED);
+            }
             _ => {}
         }
 
@@ -484,6 +501,16 @@ impl Dom {
             "style" => {
                 el.inline_style = None;
                 el.inline_style_raw.clear();
+            }
+            "value" => {
+                el.input_value.clear();
+            }
+            "disabled" => {
+                el.state.remove(ElementState::DISABLED);
+                el.state.insert(ElementState::ENABLED);
+            }
+            "checked" => {
+                el.state.remove(ElementState::CHECKED);
             }
             _ => {}
         }
@@ -647,11 +674,368 @@ impl Dom {
         self.nodes.get(id).map(|n| n.abs_rect).unwrap_or_default()
     }
 
+    pub fn set_focus(&mut self, target: Option<NodeId>) {
+        let valid_target = target.filter(|&id| self.nodes.contains(id));
+        if self.active_element == valid_target {
+            return;
+        }
+        if let Some(prev) = self.active_element {
+            self.set_element_state(prev, ElementState::FOCUS | ElementState::FOCUSRING, false);
+            for anc in self.ancestor_chain(prev) {
+                self.set_element_state(anc, ElementState::FOCUS_WITHIN, false);
+            }
+        }
+        self.active_element = valid_target;
+        if let Some(next) = valid_target {
+            self.set_element_state(next, ElementState::FOCUS | ElementState::FOCUSRING, true);
+            for anc in self.ancestor_chain(next) {
+                self.set_element_state(anc, ElementState::FOCUS_WITHIN, true);
+            }
+        }
+    }
+
+    pub fn contains(&self, ancestor: NodeId, descendant: NodeId) -> bool {
+        let mut cur = Some(descendant);
+        while let Some(id) = cur {
+            if id == ancestor {
+                return true;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    /// W3C `Node.compareDocumentPosition` bitmask.
+    pub fn compare_document_position(&self, a: NodeId, b: NodeId) -> u16 {
+        const DISCONNECTED: u16 = 1;
+        const PRECEDING: u16 = 2;
+        const FOLLOWING: u16 = 4;
+        const CONTAINS: u16 = 8;
+        const CONTAINED_BY: u16 = 16;
+        const IMPLEMENTATION_SPECIFIC: u16 = 32;
+
+        if a == b {
+            return 0;
+        }
+        if !self.nodes.contains(a) || !self.nodes.contains(b) {
+            return DISCONNECTED | IMPLEMENTATION_SPECIFIC | if a < b { FOLLOWING } else { PRECEDING };
+        }
+        if self.contains(a, b) {
+            return CONTAINED_BY | FOLLOWING;
+        }
+        if self.contains(b, a) {
+            return CONTAINS | PRECEDING;
+        }
+
+        let mut chain_a = self.ancestor_chain(a);
+        let mut chain_b = self.ancestor_chain(b);
+        chain_a.reverse();
+        chain_b.reverse();
+
+        if chain_a.first() != chain_b.first() {
+            return DISCONNECTED | IMPLEMENTATION_SPECIFIC | if a < b { FOLLOWING } else { PRECEDING };
+        }
+
+        let mut i = 0;
+        while i < chain_a.len() && i < chain_b.len() && chain_a[i] == chain_b[i] {
+            i += 1;
+        }
+        if i == 0 {
+            return DISCONNECTED | IMPLEMENTATION_SPECIFIC | if a < b { FOLLOWING } else { PRECEDING };
+        }
+        let common_parent = chain_a[i - 1];
+        let child_a = chain_a[i];
+        let child_b = chain_b[i];
+        let children = &self.nodes[common_parent].children;
+        let pos_a = children.iter().position(|&c| c == child_a);
+        let pos_b = children.iter().position(|&c| c == child_b);
+        match (pos_a, pos_b) {
+            (Some(pa), Some(pb)) if pa < pb => FOLLOWING,
+            (Some(_), Some(_)) => PRECEDING,
+            _ => DISCONNECTED | IMPLEMENTATION_SPECIFIC,
+        }
+    }
+
+    fn is_hidden_or_inert(&self, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let Some(node) = self.nodes.get(nid) else {
+                return true;
+            };
+            if let Some(el) = node.as_element() {
+                if el.get_attr("hidden").is_some() || el.get_attr("inert").is_some() {
+                    return true;
+                }
+            }
+            if node.taffy_style.display == taffy::Display::None {
+                return true;
+            }
+            if let Some(cv) = node.computed_values() {
+                if cv.get_box().display.is_none()
+                    || cv.get_inherited_box().visibility
+                        != style::values::specified::box_::Visibility::Visible
+                {
+                    return true;
+                }
+            }
+            cur = node.parent;
+        }
+        false
+    }
+
+    pub fn is_focusable(&self, id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(id) else {
+            return false;
+        };
+        let Some(el) = node.as_element() else {
+            return false;
+        };
+        if !node.flag(FLAG_IN_DOCUMENT) || el.get_attr("disabled").is_some() {
+            return false;
+        }
+        if self.is_hidden_or_inert(id) {
+            return false;
+        }
+        if let Some(ti) = el.get_attr("tabindex") {
+            return ti.trim().parse::<i32>().is_ok();
+        }
+        match el.raw_tag.as_str() {
+            "button" | "input" | "select" | "textarea" => true,
+            "a" => el.get_attr("href").is_some(),
+            _ => false,
+        }
+    }
+
+    /// Returns document elements reachable via Tab navigation in standard HTML tab order.
+    pub fn tabbable_elements(&self) -> Vec<NodeId> {
+        let mut positive: Vec<(i32, usize, NodeId)> = Vec::new();
+        let mut normal: Vec<NodeId> = Vec::new();
+        let mut order = 0usize;
+
+        fn walk(
+            dom: &Dom,
+            id: NodeId,
+            positive: &mut Vec<(i32, usize, NodeId)>,
+            normal: &mut Vec<NodeId>,
+            order: &mut usize,
+        ) {
+            let Some(node) = dom.nodes.get(id) else {
+                return;
+            };
+            if let Some(el) = node.as_element() {
+                if el.get_attr("hidden").is_some() || el.get_attr("inert").is_some() {
+                    return;
+                }
+                if node.taffy_style.display == taffy::Display::None {
+                    return;
+                }
+                if dom.is_focusable(id) {
+                    let ti = el
+                        .get_attr("tabindex")
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .unwrap_or(0);
+                    if ti > 0 {
+                        positive.push((ti, *order, id));
+                        *order += 1;
+                    } else if ti == 0 {
+                        normal.push(id);
+                    }
+                }
+            }
+            for &c in &node.children {
+                walk(dom, c, positive, normal, order);
+            }
+        }
+
+        walk(self, self.body_id, &mut positive, &mut normal, &mut order);
+        positive.sort_by_key(|&(ti, seq, _)| (ti, seq));
+        let mut out: Vec<NodeId> = positive.into_iter().map(|(_, _, id)| id).collect();
+        out.extend(normal);
+        out
+    }
+
+    pub fn next_tab_target(&self, reverse: bool) -> Option<NodeId> {
+        let list = self.tabbable_elements();
+        if list.is_empty() {
+            return None;
+        }
+        let cur = self.active_element.and_then(|a| list.iter().position(|&id| id == a));
+        let idx = match cur {
+            Some(i) if !reverse => (i + 1) % list.len(),
+            Some(i) => (i + list.len() - 1) % list.len(),
+            None if !reverse => 0,
+            None => list.len() - 1,
+        };
+        Some(list[idx])
+    }
+
+    /// Reads a real Stylo computed CSS property value (longhands, `--custom`, and common shorthands).
+    pub fn get_computed_style_property(&self, id: NodeId, property: &str) -> String {
+        let Some(node) = self.nodes.get(id) else {
+            return String::new();
+        };
+        let Some(cv) = node.computed_values() else {
+            return String::new();
+        };
+        let prop = property.trim();
+        let Ok(prop_id) = PropertyId::parse_enabled_for_all_content(prop) else {
+            return String::new();
+        };
+        match prop_id.as_shorthand() {
+            Err(decl_id) => {
+                let val = cv.computed_value_to_string(decl_id);
+                // CSSOM resolved width/height for laid-out non-inline boxes
+                if val == "auto" && node.abs_rect.width > 0.0 && prop.eq_ignore_ascii_case("width")
+                {
+                    if cv.get_box().display.inside() != DisplayInside::Flow
+                        || cv.get_box().display.outside()
+                            == style::values::specified::box_::DisplayOutside::Block
+                    {
+                        return format!("{}px", node.abs_rect.width);
+                    }
+                }
+                if val == "auto" && node.abs_rect.height > 0.0 && prop.eq_ignore_ascii_case("height")
+                {
+                    if cv.get_box().display.inside() != DisplayInside::Flow
+                        || cv.get_box().display.outside()
+                            == style::values::specified::box_::DisplayOutside::Block
+                    {
+                        return format!("{}px", node.abs_rect.height);
+                    }
+                }
+                val
+            }
+            Ok(shorthand) => {
+                let mut vals: Vec<String> = shorthand
+                    .longhands()
+                    .map(|lh| cv.computed_value_to_string(PropertyDeclarationId::Longhand(lh)))
+                    .collect();
+                if vals.is_empty() {
+                    return String::new();
+                }
+                if vals.iter().all(|v| v == &vals[0]) {
+                    return vals.swap_remove(0);
+                }
+                vals.join(" ")
+            }
+        }
+    }
+
+    /// Stacking order sort key `(bucket, z_index)` for paint and hit-test ordering.
+    /// Bucket 0: positioned negative z-index; 1: static normal flow; 2: positioned auto/0; 3: positive z-index.
+    pub fn stacking_order_key(&self, id: NodeId) -> (u8, i32) {
+        let Some(node) = self.nodes.get(id) else {
+            return (1, 0);
+        };
+        let Some(cv) = node.computed_values() else {
+            return (1, 0);
+        };
+        let pos = cv.get_box().position;
+        let is_positioned =
+            pos != style::properties::longhands::position::computed_value::T::Static;
+        let z = match cv.get_position().z_index {
+            style::values::computed::ZIndex::Integer(n) => Some(n),
+            style::values::computed::ZIndex::Auto => None,
+        };
+        match (is_positioned, z) {
+            (true, Some(n)) if n < 0 => (0, n),
+            (true, Some(n)) if n > 0 => (3, n),
+            (true, _) => (2, 0),
+            (false, _) => (1, 0),
+        }
+    }
+
+    /// Returns direct children sorted stably by CSS stacking order.
+    pub fn paint_sorted_children(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(node) = self.nodes.get(id) else {
+            return Vec::new();
+        };
+        let mut children: Vec<(u8, i32, usize, NodeId)> = node
+            .children
+            .iter()
+            .enumerate()
+            .map(|(idx, &cid)| {
+                let (bucket, z) = self.stacking_order_key(cid);
+                (bucket, z, idx, cid)
+            })
+            .collect();
+        children.sort_by_key(|&(bucket, z, idx, _)| (bucket, z, idx));
+        children.into_iter().map(|(_, _, _, cid)| cid).collect()
+    }
+
     /// Refresh node -> Dom back-pointers before running Stylo traversal.
     pub fn prepare_for_stylo(&self) {
         let ptr = self as *const Dom;
         for (_, node) in self.nodes.iter() {
             node.dom_ptr.set(ptr);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_updates_focus_within_and_tab_order() {
+        let mut dom = Dom::new();
+        let container = dom.create_element("div");
+        let btn1 = dom.create_element("button");
+        let disabled_btn = dom.create_element("button");
+        dom.set_attribute(disabled_btn, "disabled", "");
+        let input = dom.create_element("input");
+        let positive_tab = dom.create_element("div");
+        dom.set_attribute(positive_tab, "tabindex", "2");
+        let neg_tab = dom.create_element("div");
+        dom.set_attribute(neg_tab, "tabindex", "-1");
+
+        dom.append_child(container, btn1);
+        dom.append_child(container, disabled_btn);
+        dom.append_child(container, input);
+        dom.append_child(container, positive_tab);
+        dom.append_child(container, neg_tab);
+        dom.append_child(dom.body_id, container);
+
+        assert_eq!(dom.tabbable_elements(), vec![positive_tab, btn1, input]);
+        assert!(dom.is_focusable(neg_tab));
+        assert!(!dom.is_focusable(disabled_btn));
+
+        dom.set_focus(Some(btn1));
+        assert_eq!(dom.active_element, Some(btn1));
+        assert!(dom.node(btn1).unwrap().as_element().unwrap().state.contains(ElementState::FOCUS));
+        assert!(
+            dom.node(container)
+                .unwrap()
+                .as_element()
+                .unwrap()
+                .state
+                .contains(ElementState::FOCUS_WITHIN)
+        );
+        assert_eq!(dom.next_tab_target(false), Some(input));
+        assert_eq!(dom.next_tab_target(true), Some(positive_tab));
+
+        dom.remove_child(container, btn1);
+        assert_eq!(dom.active_element, None);
+    }
+
+    #[test]
+    fn contains_and_compare_document_position_follow_w3c_spec() {
+        let mut dom = Dom::new();
+        let parent = dom.create_element("div");
+        let a = dom.create_element("span");
+        let b = dom.create_element("span");
+        let detached = dom.create_element("div");
+        dom.append_child(parent, a);
+        dom.append_child(parent, b);
+        dom.append_child(dom.body_id, parent);
+
+        assert!(dom.contains(parent, a));
+        assert!(!dom.contains(a, parent));
+        assert_eq!(dom.compare_document_position(a, a), 0);
+        assert_eq!(dom.compare_document_position(a, b), 4); // FOLLOWING
+        assert_eq!(dom.compare_document_position(b, a), 2); // PRECEDING
+        assert_eq!(dom.compare_document_position(parent, a), 16 | 4); // CONTAINED_BY | FOLLOWING
+        assert_eq!(dom.compare_document_position(a, parent), 8 | 2); // CONTAINS | PRECEDING
+        assert_ne!(dom.compare_document_position(a, detached) & 1, 0); // DISCONNECTED
     }
 }

@@ -1,8 +1,9 @@
 use keel_dom::{Dom, NodeId};
+use keel_layout::{TextContext, layout_document};
+use keel_style::StyleEngine;
 use std::cell::Cell;
 use std::sync::Once;
 use std::time::Instant;
-use style_dom::ElementState;
 
 pub const DOM_PRELUDE_JS: &str = include_str!("../../../packages/runtime-js/src/dom-prelude.js");
 
@@ -14,6 +15,17 @@ pub fn init_v8_once() {
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KeyEventInit<'a> {
+    pub key: &'a str,
+    pub code: &'a str,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+    pub repeat: bool,
 }
 
 /// Engine-agnostic JS runtime trait.
@@ -29,24 +41,86 @@ pub trait JsRuntime {
         y: f32,
         button: i32,
     ) -> Result<(), String>;
+    fn dispatch_click_sequence(
+        &mut self,
+        dom: &mut Dom,
+        target_id: NodeId,
+        x: f32,
+        y: f32,
+        button: i32,
+    ) -> Result<(), String>;
+    fn dispatch_keyboard(
+        &mut self,
+        dom: &mut Dom,
+        event_type: &str,
+        init: &KeyEventInit<'_>,
+    ) -> Result<(), String>;
+    fn notify_layout_updated(&mut self, dom: &mut Dom) -> Result<(), String>;
+    fn notify_viewport_resize(
+        &mut self,
+        dom: &mut Dom,
+        width: f32,
+        height: f32,
+        dpr: f32,
+    ) -> Result<(), String>;
     fn tick(&mut self, dom: &mut Dom) -> Result<(), String>;
     fn take_logs(&mut self) -> Vec<(i32, String)>;
 }
 
 struct HostSlot {
     dom: Cell<*mut Dom>,
+    style: Cell<*mut StyleEngine>,
+    text: Cell<*mut TextContext>,
+    viewport_w: Cell<f32>,
+    viewport_h: Cell<f32>,
+    last_layout_gen: Cell<u64>,
     start: Instant,
-    focused: Cell<Option<NodeId>>,
     logs: std::cell::RefCell<Vec<(i32, String)>>,
 }
 
 impl HostSlot {
+    fn new(width: f32, height: f32) -> Self {
+        Self {
+            dom: Cell::new(std::ptr::null_mut()),
+            style: Cell::new(std::ptr::null_mut()),
+            text: Cell::new(std::ptr::null_mut()),
+            viewport_w: Cell::new(width),
+            viewport_h: Cell::new(height),
+            last_layout_gen: Cell::new(0),
+            start: Instant::now(),
+            logs: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
     fn with_dom<R>(&self, f: impl FnOnce(&mut Dom) -> R) -> R {
         let ptr = self.dom.get();
         assert!(!ptr.is_null(), "keel host DOM pointer not bound");
         // SAFETY: `V8Runtime::with_bound_dom` binds a live `&mut Dom` exclusively for the
         // duration of synchronous V8 execution on the same thread and clears it on exit.
         unsafe { f(&mut *ptr) }
+    }
+
+    /// Synchronously resolves Stylo styles and Taffy+Parley layout when JS queries
+    /// layout-dependent values (`getBoundingClientRect`, `getComputedStyle`) after DOM mutations.
+    fn ensure_layout_fresh(&self) {
+        let dom_ptr = self.dom.get();
+        let style_ptr = self.style.get();
+        let text_ptr = self.text.get();
+        if dom_ptr.is_null() || style_ptr.is_null() || text_ptr.is_null() {
+            return;
+        }
+        // SAFETY: All three pointers are uniquely bound for the synchronous JS turn on this thread.
+        unsafe {
+            let dom = &mut *dom_ptr;
+            if dom.generation == self.last_layout_gen.get() {
+                return;
+            }
+            let style = &mut *style_ptr;
+            let text = &mut *text_ptr;
+            style.resolve(dom);
+            layout_document(dom, text, self.viewport_w.get(), self.viewport_h.get());
+            self.last_layout_gen.set(dom.generation);
+        }
     }
 }
 
@@ -59,12 +133,7 @@ impl V8Runtime {
     pub fn new(dom: &mut Dom, width: f32, height: f32, dpr: f32) -> Result<Self, String> {
         init_v8_once();
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
-        isolate.set_slot(HostSlot {
-            dom: Cell::new(std::ptr::null_mut()),
-            start: Instant::now(),
-            focused: Cell::new(None),
-            logs: std::cell::RefCell::new(Vec::new()),
-        });
+        isolate.set_slot(HostSlot::new(width, height));
 
         let context = {
             v8::scope!(let handle_scope, &mut isolate);
@@ -106,12 +175,7 @@ impl V8Runtime {
         init_v8_once();
         let params = v8::CreateParams::default().snapshot_blob(snapshot.into());
         let mut isolate = v8::Isolate::new(params);
-        isolate.set_slot(HostSlot {
-            dom: Cell::new(std::ptr::null_mut()),
-            start: Instant::now(),
-            focused: Cell::new(None),
-            logs: std::cell::RefCell::new(Vec::new()),
-        });
+        isolate.set_slot(HostSlot::new(width, height));
         let context = {
             v8::scope!(let handle_scope, &mut isolate);
             let ctx = v8::Context::new(handle_scope, Default::default());
@@ -122,6 +186,36 @@ impl V8Runtime {
         let mut rt = Self { isolate, context };
         rt.eval(dom, DOM_PRELUDE_JS, "keel://dom-prelude.js")?;
         Ok(rt)
+    }
+
+    /// Temporarily binds `StyleEngine` and `TextContext` so synchronous JS queries
+    /// (`getBoundingClientRect`, `getComputedStyle`) flush dirty style/layout on demand.
+    pub fn with_layout_context<R>(
+        &mut self,
+        style: &mut StyleEngine,
+        text: &mut TextContext,
+        width: f32,
+        height: f32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.style.set(style as *mut StyleEngine);
+            slot.text.set(text as *mut TextContext);
+            slot.viewport_w.set(width);
+            slot.viewport_h.set(height);
+        }
+        let res = f(self);
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.style.set(std::ptr::null_mut());
+            slot.text.set(std::ptr::null_mut());
+        }
+        res
+    }
+
+    pub fn mark_layout_generation(&mut self, generation: u64) {
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.last_layout_gen.set(generation);
+        }
     }
 
     fn with_bound_dom<R>(
@@ -176,6 +270,123 @@ impl JsRuntime for V8Runtime {
             let vbtn = v8::Integer::new(tc, button).into();
             let recv = v8::undefined(tc).into();
             if func.call(tc, recv, &[ev_type, target, vx, vy, vbtn]).is_none() {
+                return Err(format_tc_error(tc));
+            }
+            Ok(())
+        })
+    }
+
+    fn dispatch_click_sequence(
+        &mut self,
+        dom: &mut Dom,
+        target_id: NodeId,
+        x: f32,
+        y: f32,
+        button: i32,
+    ) -> Result<(), String> {
+        self.with_bound_dom(dom, |scope| {
+            let global = scope.get_current_context().global(scope);
+            let key = v8::String::new(scope, "__keelDispatchClickSequence").unwrap();
+            let func = global
+                .get(scope, key.into())
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                .ok_or_else(|| "__keelDispatchClickSequence missing".to_string())?;
+            v8::tc_scope!(let tc, scope);
+            let target = v8::Number::new(tc, target_id as f64).into();
+            let vx = v8::Number::new(tc, x as f64).into();
+            let vy = v8::Number::new(tc, y as f64).into();
+            let vbtn = v8::Integer::new(tc, button).into();
+            let recv = v8::undefined(tc).into();
+            if func.call(tc, recv, &[target, vx, vy, vbtn]).is_none() {
+                return Err(format_tc_error(tc));
+            }
+            Ok(())
+        })
+    }
+
+    fn dispatch_keyboard(
+        &mut self,
+        dom: &mut Dom,
+        event_type: &str,
+        init: &KeyEventInit<'_>,
+    ) -> Result<(), String> {
+        self.with_bound_dom(dom, |scope| {
+            let global = scope.get_current_context().global(scope);
+            let key = v8::String::new(scope, "__keelDispatchKey").unwrap();
+            let func = global
+                .get(scope, key.into())
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                .ok_or_else(|| "__keelDispatchKey missing".to_string())?;
+            v8::tc_scope!(let tc, scope);
+            let ev_type = v8::String::new(tc, event_type).unwrap().into();
+            let vkey = v8::String::new(tc, init.key).unwrap().into();
+            let vcode = v8::String::new(tc, init.code).unwrap().into();
+            let vshift = v8::Boolean::new(tc, init.shift).into();
+            let vctrl = v8::Boolean::new(tc, init.ctrl).into();
+            let valt = v8::Boolean::new(tc, init.alt).into();
+            let vmeta = v8::Boolean::new(tc, init.meta).into();
+            let vrepeat = v8::Boolean::new(tc, init.repeat).into();
+            let recv = v8::undefined(tc).into();
+            if func
+                .call(
+                    tc,
+                    recv,
+                    &[ev_type, vkey, vcode, vshift, vctrl, valt, vmeta, vrepeat],
+                )
+                .is_none()
+            {
+                return Err(format_tc_error(tc));
+            }
+            Ok(())
+        })
+    }
+
+    fn notify_layout_updated(&mut self, dom: &mut Dom) -> Result<(), String> {
+        self.mark_layout_generation(dom.generation);
+        self.with_bound_dom(dom, |scope| {
+            let global = scope.get_current_context().global(scope);
+            let key = v8::String::new(scope, "__keelNotifyLayout").unwrap();
+            let Some(func) = global
+                .get(scope, key.into())
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            else {
+                return Ok(());
+            };
+            v8::tc_scope!(let tc, scope);
+            let recv = v8::undefined(tc).into();
+            if func.call(tc, recv, &[]).is_none() {
+                return Err(format_tc_error(tc));
+            }
+            Ok(())
+        })
+    }
+
+    fn notify_viewport_resize(
+        &mut self,
+        dom: &mut Dom,
+        width: f32,
+        height: f32,
+        dpr: f32,
+    ) -> Result<(), String> {
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.viewport_w.set(width);
+            slot.viewport_h.set(height);
+        }
+        self.with_bound_dom(dom, |scope| {
+            let global = scope.get_current_context().global(scope);
+            let key = v8::String::new(scope, "__keelNotifyResize").unwrap();
+            let Some(func) = global
+                .get(scope, key.into())
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            else {
+                return Ok(());
+            };
+            v8::tc_scope!(let tc, scope);
+            let vw = v8::Number::new(tc, width as f64).into();
+            let vh = v8::Number::new(tc, height as f64).into();
+            let vdpr = v8::Number::new(tc, dpr as f64).into();
+            let recv = v8::undefined(tc).into();
+            if func.call(tc, recv, &[vw, vh, vdpr]).is_none() {
                 return Err(format_tc_error(tc));
             }
             Ok(())
@@ -241,12 +452,16 @@ fn eval_in_scope(
 
 fn format_tc_error(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> String {
     if let Some(exc) = tc.exception() {
+        let stack = tc
+            .stack_trace()
+            .map(|s| format!("\n{}", s.to_rust_string_lossy(tc)))
+            .unwrap_or_default();
         if let Some(msg) = tc.message() {
             let line = msg.get_line_number(tc).unwrap_or(0);
             let text = exc.to_rust_string_lossy(tc);
-            return format!("JS error (line {line}): {text}");
+            return format!("JS error (line {line}): {text}{stack}");
         }
-        return format!("JS error: {}", exc.to_rust_string_lossy(tc));
+        return format!("JS error: {}{stack}", exc.to_rust_string_lossy(tc));
     }
     "Unknown JS error".to_string()
 }
@@ -292,12 +507,23 @@ fn install_host_bindings(
     set_fn(scope, host, "setAttribute", cb_set_attribute);
     set_fn(scope, host, "removeAttribute", cb_remove_attribute);
     set_fn(scope, host, "setText", cb_set_text);
+    set_fn(scope, host, "setInputValue", cb_set_input_value);
     set_fn(scope, host, "getElementById", cb_get_element_by_id);
     set_fn(scope, host, "getRectX", cb_get_rect_x);
     set_fn(scope, host, "getRectY", cb_get_rect_y);
     set_fn(scope, host, "getRectW", cb_get_rect_w);
     set_fn(scope, host, "getRectH", cb_get_rect_h);
+    set_fn(scope, host, "getComputedStyle", cb_get_computed_style);
     set_fn(scope, host, "setFocus", cb_set_focus);
+    set_fn(scope, host, "getActiveElement", cb_get_active_element);
+    set_fn(scope, host, "isFocusable", cb_is_focusable);
+    set_fn(scope, host, "nextTabTarget", cb_next_tab_target);
+    set_fn(
+        scope,
+        host,
+        "compareDocumentPosition",
+        cb_compare_document_position,
+    );
     set_fn(scope, host, "nowMs", cb_now_ms);
     set_fn(scope, host, "log", cb_log);
 
@@ -415,6 +641,22 @@ fn cb_set_text(
     });
 }
 
+fn cb_set_input_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let val = args.get(1).to_rust_string_lossy(scope);
+    scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        if let Some(el) = dom.node_mut(id).and_then(|n| n.as_element_mut()) {
+            el.input_value = val;
+            dom.mark_dirty_up(id);
+            dom.bump();
+        }
+    });
+}
+
 fn cb_get_element_by_id(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -435,10 +677,9 @@ fn cb_get_rect_x(
     mut rv: v8::ReturnValue,
 ) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
-    let v = scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| dom.get_bounding_client_rect(id).x);
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).x);
     rv.set(v8::Number::new(scope, v as f64).into());
 }
 
@@ -448,10 +689,9 @@ fn cb_get_rect_y(
     mut rv: v8::ReturnValue,
 ) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
-    let v = scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| dom.get_bounding_client_rect(id).y);
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).y);
     rv.set(v8::Number::new(scope, v as f64).into());
 }
 
@@ -461,10 +701,9 @@ fn cb_get_rect_w(
     mut rv: v8::ReturnValue,
 ) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
-    let v = scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| dom.get_bounding_client_rect(id).width);
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).width);
     rv.set(v8::Number::new(scope, v as f64).into());
 }
 
@@ -474,11 +713,24 @@ fn cb_get_rect_h(
     mut rv: v8::ReturnValue,
 ) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
-    let v = scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| dom.get_bounding_client_rect(id).height);
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).height);
     rv.set(v8::Number::new(scope, v as f64).into());
+}
+
+fn cb_get_computed_style(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let prop = args.get(1).to_rust_string_lossy(scope);
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let val = slot.with_dom(|dom| dom.get_computed_style_property(id, &prop));
+    let s = v8::String::new(scope, &val).unwrap();
+    rv.set(s.into());
 }
 
 fn cb_set_focus(
@@ -487,18 +739,62 @@ fn cb_set_focus(
     _rv: v8::ReturnValue,
 ) {
     let id = args.get(0).int32_value(scope).unwrap_or(-1);
-    let slot = scope.get_slot::<HostSlot>().unwrap();
-    let prev = slot.focused.get();
     let next = if id >= 0 { Some(id as usize) } else { None };
-    slot.focused.set(next);
-    slot.with_dom(|dom| {
-        if let Some(p) = prev {
-            dom.set_element_state(p, ElementState::FOCUS | ElementState::FOCUSRING, false);
-        }
-        if let Some(n) = next {
-            dom.set_element_state(n, ElementState::FOCUS | ElementState::FOCUSRING, true);
-        }
+    scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        dom.set_focus(next);
     });
+}
+
+fn cb_get_active_element(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let active = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.active_element);
+    let val = active.map(|id| id as i32).unwrap_or(-1);
+    rv.set(v8::Integer::new(scope, val).into());
+}
+
+fn cb_is_focusable(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let ok = slot.with_dom(|dom| dom.is_focusable(id));
+    rv.set(v8::Boolean::new(scope, ok).into());
+}
+
+fn cb_next_tab_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let reverse = args.get(0).boolean_value(scope);
+    let slot = scope.get_slot::<HostSlot>().unwrap();
+    slot.ensure_layout_fresh();
+    let next = slot.with_dom(|dom| dom.next_tab_target(reverse));
+    let val = next.map(|id| id as i32).unwrap_or(-1);
+    rv.set(v8::Integer::new(scope, val).into());
+}
+
+fn cb_compare_document_position(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let a = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let b = args.get(1).uint32_value(scope).unwrap_or(0) as usize;
+    let mask = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.compare_document_position(a, b));
+    rv.set(v8::Integer::new_from_unsigned(scope, mask as u32).into());
 }
 
 fn cb_now_ms(
@@ -579,5 +875,164 @@ mod tests {
         rt.dispatch_pointer(&mut dom, "click", btn_id, 10.0, 10.0, 0)
             .unwrap();
         assert_eq!(dom.collect_text(btn_id), "Count: 2");
+    }
+
+    #[test]
+    fn observers_computed_style_tree_walker_focus_and_keyboard_apis() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 2.0);
+        style.add_author_stylesheet(
+            r#"
+            .panel { display: flex; width: 240px; height: 120px; z-index: 30; }
+            .hidden-box { display: none; }
+            "#,
+        );
+        let mut text = TextContext::new();
+        let mut rt = V8Runtime::new(&mut dom, 800.0, 600.0, 2.0).unwrap();
+
+        rt.with_layout_context(&mut style, &mut text, 800.0, 600.0, |rt| {
+            rt.eval(
+                &mut dom,
+                r#"
+                globalThis.__results = {};
+
+                // 1. MutationObserver (childList + attributes + oldValue + subtree)
+                const mutations = [];
+                const mo = new MutationObserver((records) => {
+                    for (const r of records) mutations.push(r.type + ':' + (r.attributeName || r.addedNodes.length));
+                });
+                const root = document.createElement('div');
+                root.id = 'root';
+                root.className = 'panel';
+                document.body.appendChild(root);
+                mo.observe(root, { childList: true, attributes: true, attributeOldValue: true, subtree: true });
+
+                const b1 = document.createElement('button');
+                b1.id = 'b1';
+                b1.dataset.state = 'closed';
+                b1.textContent = 'First';
+                const b2 = document.createElement('button');
+                b2.id = 'b2';
+                b2.textContent = 'Second';
+                const hidden = document.createElement('div');
+                hidden.className = 'hidden-box';
+                const skipped = document.createElement('button');
+                hidden.appendChild(skipped);
+
+                root.appendChild(b1);
+                root.appendChild(b2);
+                root.appendChild(hidden);
+                b1.dataset.state = 'open';
+
+                // 2. getComputedStyle backed by real Stylo
+                const cs = window.getComputedStyle(root);
+                globalThis.__results.computedDisplay = cs.display;
+                globalThis.__results.computedZIndex = cs.zIndex;
+                globalThis.__results.computedWidth = cs.width;
+                globalThis.__results.computedAnim = cs.animationName;
+
+                // 3. DOMRect + ResizeObserver + IntersectionObserver
+                const rect = root.getBoundingClientRect();
+                globalThis.__results.rectIsDomRect = rect instanceof DOMRect;
+                globalThis.__results.rectW = rect.width;
+                globalThis.__results.rectH = rect.height;
+
+                const resizeEvents = [];
+                const ro = new ResizeObserver((entries) => {
+                    resizeEvents.push(entries[0].borderBoxSize[0].inlineSize + 'x' + entries[0].borderBoxSize[0].blockSize);
+                });
+                ro.observe(root);
+
+                const ioEvents = [];
+                const io = new IntersectionObserver((entries) => {
+                    ioEvents.push(entries[0].isIntersecting + ':' + entries[0].intersectionRatio);
+                });
+                io.observe(root);
+
+                // 4. TreeWalker + NodeFilter + selectors + compareDocumentPosition
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+                    acceptNode(node) {
+                        if (window.getComputedStyle(node).display === 'none') return NodeFilter.FILTER_REJECT;
+                        return node.tabIndex >= 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+                    }
+                });
+                const walked = [];
+                while (walker.nextNode()) walked.push(walker.currentNode.id);
+                globalThis.__results.walked = walked.join(',');
+                globalThis.__results.matchesData = b1.matches('button[data-state="open"]');
+                globalThis.__results.closestPanel = b1.closest('.panel') === root;
+                globalThis.__results.cmpPos = Boolean(b1.compareDocumentPosition(b2) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+                // 5. HTMLSelectElement.prototype.value descriptor (required by Radix Select)
+                const sel = document.createElement('select');
+                const desc = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value');
+                desc.set.call(sel, 'stylo');
+                globalThis.__results.selectVal = sel.value;
+
+                // 6. Focus events + Tab navigation + timers/RAF/microtask
+                const focusLog = [];
+                b1.addEventListener('focus', () => focusLog.push('b1:focus'));
+                b1.addEventListener('blur', () => focusLog.push('b1:blur'));
+                b2.addEventListener('focusin', () => focusLog.push('b2:focusin'));
+                b1.focus();
+                globalThis.__results.activeAfterFocus = document.activeElement.id;
+
+                let rafRan = false;
+                let timeoutRan = false;
+                let microRan = false;
+                queueMicrotask(() => { microRan = true; });
+                requestAnimationFrame(() => { rafRan = true; });
+                const cancelled = setTimeout(() => { globalThis.__results.cancelledRan = true; }, 0);
+                clearTimeout(cancelled);
+                setTimeout(() => { timeoutRan = true; }, 0);
+
+                globalThis.__finalize = () => {
+                    const out = document.createElement('div');
+                    out.id = 'summary';
+                    out.textContent = [
+                        globalThis.__results.computedDisplay,
+                        globalThis.__results.computedZIndex,
+                        globalThis.__results.computedWidth,
+                        globalThis.__results.computedAnim,
+                        globalThis.__results.rectIsDomRect,
+                        globalThis.__results.rectW,
+                        globalThis.__results.rectH,
+                        resizeEvents.join('|'),
+                        ioEvents.join('|'),
+                        mutations.length >= 3,
+                        globalThis.__results.walked,
+                        globalThis.__results.matchesData,
+                        globalThis.__results.closestPanel,
+                        globalThis.__results.cmpPos,
+                        globalThis.__results.selectVal,
+                        focusLog.join(','),
+                        document.activeElement.id,
+                        rafRan && timeoutRan && microRan && !globalThis.__results.cancelledRan,
+                    ].join(';');
+                    document.body.appendChild(out);
+                };
+                "#,
+                "dom_apis_test.js",
+            )?;
+
+            // Dispatch Tab keydown to cycle focus b1 -> b2
+            let tab = KeyEventInit {
+                key: "Tab",
+                code: "Tab",
+                ..Default::default()
+            };
+            rt.dispatch_keyboard(&mut dom, "keydown", &tab)?;
+            rt.tick(&mut dom)?;
+            rt.eval(&mut dom, "globalThis.__finalize();", "finalize.js")?;
+            Ok::<(), String>(())
+        })
+        .unwrap();
+
+        let summary_id = dom.get_element_by_id("summary").expect("summary node");
+        let summary = dom.collect_text(summary_id);
+        assert_eq!(
+            summary,
+            "flex;30;240px;none;true;240;120;240x120;true:1;true;b1,b2;true;true;true;stylo;b1:focus,b1:blur,b2:focusin;b2;true"
+        );
     }
 }

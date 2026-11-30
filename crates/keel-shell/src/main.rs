@@ -1,5 +1,5 @@
 use keel_dom::Dom;
-use keel_js::{JsRuntime, V8Runtime};
+use keel_js::{JsRuntime, KeyEventInit, V8Runtime};
 use keel_layout::{TextContext, hit_test, layout_document};
 use keel_render::GpuRenderer;
 use keel_style::StyleEngine;
@@ -8,15 +8,21 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, Modifiers, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
+
+enum HeadlessAction {
+    ClickId(String),
+    Key(String),
+}
 
 struct CliArgs {
     bundle_js: Option<PathBuf>,
     bundle_css: Option<PathBuf>,
     offscreen: Option<PathBuf>,
-    click_ids: Vec<String>,
+    actions: Vec<HeadlessAction>,
     bench: bool,
     width: u32,
     height: u32,
@@ -29,7 +35,7 @@ fn parse_args() -> CliArgs {
         bundle_js: None,
         bundle_css: None,
         offscreen: None,
-        click_ids: Vec::new(),
+        actions: Vec::new(),
         bench: false,
         width: 1120,
         height: 740,
@@ -42,7 +48,12 @@ fn parse_args() -> CliArgs {
             "--offscreen" => out.offscreen = args.next().map(PathBuf::from),
             "--click-id" => {
                 if let Some(id) = args.next() {
-                    out.click_ids.push(id);
+                    out.actions.push(HeadlessAction::ClickId(id));
+                }
+            }
+            "--key" => {
+                if let Some(k) = args.next() {
+                    out.actions.push(HeadlessAction::Key(k));
                 }
             }
             "--bench" => out.bench = true,
@@ -82,12 +93,10 @@ impl KeelEngine {
     fn boot(args: &CliArgs) -> Result<(Self, BootMetrics), String> {
         let t_total = Instant::now();
         let mut dom = Dom::new();
-        let mut style = StyleEngine::new(
-            dom.shared_lock.clone(),
-            args.width as f32,
-            args.height as f32,
-            args.dpr,
-        );
+        let width = args.width as f32;
+        let height = args.height as f32;
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), width, height, args.dpr);
+        let mut text = TextContext::new();
 
         let t_css = Instant::now();
         if let Some(ref css_path) = args.bundle_css {
@@ -98,15 +107,17 @@ impl KeelEngine {
         let css_parse_ms = t_css.elapsed().as_secs_f64() * 1000.0;
 
         let t_v8 = Instant::now();
-        let mut js = V8Runtime::new(&mut dom, args.width as f32, args.height as f32, args.dpr)?;
+        let mut js = V8Runtime::new(&mut dom, width, height, args.dpr)?;
         let v8_boot_ms = t_v8.elapsed().as_secs_f64() * 1000.0;
 
         let t_eval = Instant::now();
         if let Some(ref js_path) = args.bundle_js {
             let code = std::fs::read_to_string(js_path)
                 .map_err(|e| format!("failed to read {}: {e}", js_path.display()))?;
-            js.eval(&mut dom, &code, &js_path.to_string_lossy())?;
-            js.tick(&mut dom)?;
+            js.with_layout_context(&mut style, &mut text, width, height, |rt| {
+                rt.eval(&mut dom, &code, &js_path.to_string_lossy())?;
+                rt.tick(&mut dom)
+            })?;
         }
         let js_eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
 
@@ -115,9 +126,18 @@ impl KeelEngine {
         let style_ms = t_style.elapsed().as_secs_f64() * 1000.0;
 
         let t_layout = Instant::now();
-        let mut text = TextContext::new();
-        layout_document(&mut dom, &mut text, args.width as f32, args.height as f32);
+        layout_document(&mut dom, &mut text, width, height);
         let layout_ms = t_layout.elapsed().as_secs_f64() * 1000.0;
+
+        js.with_layout_context(&mut style, &mut text, width, height, |rt| {
+            let _ = rt.notify_layout_updated(&mut dom);
+            let _ = rt.tick(&mut dom);
+        });
+        if dom.generation != 0 {
+            style.resolve(&mut dom);
+            layout_document(&mut dom, &mut text, width, height);
+            js.mark_layout_generation(dom.generation);
+        }
 
         let last_gen = dom.generation;
         let metrics = BootMetrics {
@@ -134,8 +154,8 @@ impl KeelEngine {
                 style,
                 text,
                 js,
-                width: args.width as f32,
-                height: args.height as f32,
+                width,
+                height,
                 dpr: args.dpr,
                 last_gen,
             },
@@ -144,27 +164,92 @@ impl KeelEngine {
     }
 
     fn sync_if_dirty(&mut self) -> bool {
-        let _ = self.js.tick(&mut self.dom);
-        if self.dom.generation == self.last_gen {
-            return false;
+        let mut changed = false;
+        // Run up to 3 stabilization passes so effects/RAFs/ResizeObservers triggered by layout settle cleanly.
+        for _ in 0..3 {
+            let w = self.width;
+            let h = self.height;
+            let dom = &mut self.dom;
+            let style = &mut self.style;
+            let text = &mut self.text;
+            let _ = self
+                .js
+                .with_layout_context(style, text, w, h, |rt| rt.tick(dom));
+            if self.dom.generation == self.last_gen {
+                break;
+            }
+            self.style.resolve(&mut self.dom);
+            layout_document(&mut self.dom, &mut self.text, self.width, self.height);
+            self.last_gen = self.dom.generation;
+            let dom = &mut self.dom;
+            let style = &mut self.style;
+            let text = &mut self.text;
+            let _ = self
+                .js
+                .with_layout_context(style, text, w, h, |rt| rt.notify_layout_updated(dom));
+            changed = true;
+            if self.dom.generation == self.last_gen {
+                break;
+            }
         }
-        self.style.resolve(&mut self.dom);
-        layout_document(&mut self.dom, &mut self.text, self.width, self.height);
-        self.last_gen = self.dom.generation;
-        true
+        changed
     }
 
     fn click_at(&mut self, x: f32, y: f32) -> bool {
+        let mut dirty = self.pointer_down_at(x, y, 0);
+        dirty |= self.pointer_up_at(x, y, 0);
+        dirty
+    }
+
+    fn pointer_down_at(&mut self, x: f32, y: f32, button: i32) -> bool {
         if let Some(target) = hit_test(&self.dom, x, y) {
-            if let Err(e) = self
-                .js
-                .dispatch_pointer(&mut self.dom, "click", target, x, y, 0)
-            {
-                eprintln!("[keel] click handler error: {e}");
-            }
+            let w = self.width;
+            let h = self.height;
+            let dom = &mut self.dom;
+            let style = &mut self.style;
+            let text = &mut self.text;
+            let _ = self.js.with_layout_context(style, text, w, h, |rt| {
+                rt.dispatch_pointer(dom, "pointerdown", target, x, y, button)?;
+                rt.dispatch_pointer(dom, "mousedown", target, x, y, button)
+            });
             return self.sync_if_dirty();
         }
         false
+    }
+
+    fn pointer_up_at(&mut self, x: f32, y: f32, button: i32) -> bool {
+        if let Some(target) = hit_test(&self.dom, x, y) {
+            let w = self.width;
+            let h = self.height;
+            let dom = &mut self.dom;
+            let style = &mut self.style;
+            let text = &mut self.text;
+            let _ = self.js.with_layout_context(style, text, w, h, |rt| {
+                rt.dispatch_pointer(dom, "pointerup", target, x, y, button)?;
+                rt.dispatch_pointer(dom, "mouseup", target, x, y, button)?;
+                if button == 0 {
+                    rt.dispatch_pointer(dom, "click", target, x, y, 0)?;
+                }
+                Ok::<(), String>(())
+            });
+            return self.sync_if_dirty();
+        }
+        false
+    }
+
+    fn dispatch_key(&mut self, event_type: &str, init: &KeyEventInit<'_>) -> bool {
+        let w = self.width;
+        let h = self.height;
+        let dom = &mut self.dom;
+        let style = &mut self.style;
+        let text = &mut self.text;
+        let res = self.js.with_layout_context(style, text, w, h, |rt| {
+            rt.dispatch_keyboard(dom, event_type, init)
+        });
+        if let Err(e) = res {
+            eprintln!("[keel] key handler error: {e}");
+        }
+        self.sync_if_dirty()
     }
 }
 
@@ -197,14 +282,27 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
     let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
     let gpu_init_ms = t_gpu_init.elapsed().as_secs_f64() * 1000.0;
 
-    for click_id in &args.click_ids {
-        if let Some(nid) = engine.dom.get_element_by_id(click_id) {
-            let r = engine.dom.get_bounding_client_rect(nid);
-            let cx = r.x + r.width * 0.5;
-            let cy = r.y + r.height * 0.5;
-            engine.click_at(cx, cy);
-        } else {
-            eprintln!("[keel] --click-id '{click_id}' not found");
+    for action in &args.actions {
+        match action {
+            HeadlessAction::ClickId(click_id) => {
+                if let Some(nid) = engine.dom.get_element_by_id(click_id) {
+                    let r = engine.dom.get_bounding_client_rect(nid);
+                    let cx = r.x + r.width * 0.5;
+                    let cy = r.y + r.height * 0.5;
+                    engine.click_at(cx, cy);
+                } else {
+                    eprintln!("[keel] --click-id '{click_id}' not found");
+                }
+            }
+            HeadlessAction::Key(key) => {
+                let init = KeyEventInit {
+                    key: key.as_str(),
+                    code: key.as_str(),
+                    ..Default::default()
+                };
+                engine.dispatch_key("keydown", &init);
+                engine.dispatch_key("keyup", &init);
+            }
         }
     }
 
@@ -226,9 +324,21 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
     }
     let render_ms = t_png.elapsed().as_secs_f64() * 1000.0;
 
-    println!("=== Keel v0 Boot & Frame Metrics ===");
+    let draw_calls: usize = scene
+        .batches
+        .iter()
+        .map(|b| {
+            usize::from(b.quad_end > b.quad_start) + usize::from(b.glyph_end > b.glyph_start)
+        })
+        .sum();
+    println!("=== Keel Boot & Frame Metrics ===");
     println!("  DOM nodes     : {}", engine.dom.nodes.len());
-    println!("  GPU instances : {} quads, {} glyphs (2 draw calls)", scene.quads.len(), scene.glyphs.len());
+    println!(
+        "  GPU instances : {} quads, {} glyphs ({} draw calls)",
+        scene.quads.len(),
+        scene.glyphs.len(),
+        draw_calls
+    );
     println!("  CSS parse     : {:.2} ms", m.css_parse_ms);
     println!("  V8 boot+DOM   : {:.2} ms", m.v8_boot_ms);
     println!("  React eval    : {:.2} ms", m.js_eval_ms);
@@ -259,14 +369,46 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
             let p50 = samples[samples.len() / 2];
             let p95 = samples[(samples.len() * 95) / 100];
             println!("=== Click -> React -> Stylo -> Taffy -> Scene (n=20) ===");
-            println!("  p50: {:.3} ms | p95: {:.3} ms | min: {:.3} ms", p50, p95, samples[0]);
+            println!(
+                "  p50: {:.3} ms | p95: {:.3} ms | min: {:.3} ms",
+                p50, p95, samples[0]
+            );
             if let Some(counter) = engine.dom.get_element_by_id("counter-value") {
-                println!("  #counter-value after bench: {:?}", engine.dom.collect_text(counter));
+                println!(
+                    "  #counter-value after bench: {:?}",
+                    engine.dom.collect_text(counter)
+                );
             }
         }
     }
 
     Ok(())
+}
+
+fn map_winit_key(logical: &Key, physical: &PhysicalKey) -> (String, String) {
+    let key = match logical {
+        Key::Named(NamedKey::Enter) => "Enter".to_string(),
+        Key::Named(NamedKey::Escape) => "Escape".to_string(),
+        Key::Named(NamedKey::Tab) => "Tab".to_string(),
+        Key::Named(NamedKey::Space) => " ".to_string(),
+        Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
+        Key::Named(NamedKey::Delete) => "Delete".to_string(),
+        Key::Named(NamedKey::ArrowUp) => "ArrowUp".to_string(),
+        Key::Named(NamedKey::ArrowDown) => "ArrowDown".to_string(),
+        Key::Named(NamedKey::ArrowLeft) => "ArrowLeft".to_string(),
+        Key::Named(NamedKey::ArrowRight) => "ArrowRight".to_string(),
+        Key::Named(NamedKey::Home) => "Home".to_string(),
+        Key::Named(NamedKey::End) => "End".to_string(),
+        Key::Named(NamedKey::PageUp) => "PageUp".to_string(),
+        Key::Named(NamedKey::PageDown) => "PageDown".to_string(),
+        Key::Character(s) => s.to_string(),
+        _ => String::new(),
+    };
+    let code = match physical {
+        PhysicalKey::Code(c) => format!("{c:?}"),
+        PhysicalKey::Unidentified(_) => key.clone(),
+    };
+    (key, code)
 }
 
 struct WindowedApp {
@@ -279,6 +421,7 @@ struct WindowedApp {
     renderer: Option<GpuRenderer>,
     engine: Option<KeelEngine>,
     cursor: (f32, f32),
+    modifiers: Modifiers,
 }
 
 impl ApplicationHandler for WindowedApp {
@@ -287,7 +430,7 @@ impl ApplicationHandler for WindowedApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Keel Native Web Engine (v0)")
+            .with_title("Keel Native Web Engine")
             .with_inner_size(LogicalSize::new(self.args.width, self.args.height));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         let dpr = window.scale_factor() as f32;
@@ -338,6 +481,9 @@ impl ApplicationHandler for WindowedApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods;
+            }
             WindowEvent::Resized(size) => {
                 if let (Some(surface), Some(device), Some(config), Some(engine), Some(win)) = (
                     &self.surface,
@@ -355,7 +501,16 @@ impl ApplicationHandler for WindowedApp {
                     engine.dpr = dpr;
                     engine.style.set_viewport(engine.width, engine.height, dpr);
                     engine.style.resolve(&mut engine.dom);
-                    layout_document(&mut engine.dom, &mut engine.text, engine.width, engine.height);
+                    layout_document(
+                        &mut engine.dom,
+                        &mut engine.text,
+                        engine.width,
+                        engine.height,
+                    );
+                    let _ = engine
+                        .js
+                        .notify_viewport_resize(&mut engine.dom, engine.width, engine.height, dpr);
+                    engine.sync_if_dirty();
                     win.request_redraw();
                 }
             }
@@ -365,14 +520,48 @@ impl ApplicationHandler for WindowedApp {
                     self.cursor = (position.x as f32 / dpr, position.y as f32 / dpr);
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Released,
-                button: MouseButton::Left,
-                ..
-            } => {
+            WindowEvent::MouseInput { state, button, .. } => {
+                let btn = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    _ => 0,
+                };
                 if let (Some(engine), Some(win)) = (&mut self.engine, &self.window) {
-                    if engine.click_at(self.cursor.0, self.cursor.1) {
+                    let dirty = match state {
+                        ElementState::Pressed => {
+                            engine.pointer_down_at(self.cursor.0, self.cursor.1, btn)
+                        }
+                        ElementState::Released => {
+                            engine.pointer_up_at(self.cursor.0, self.cursor.1, btn)
+                        }
+                    };
+                    if dirty {
                         win.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let (key, code) = map_winit_key(&event.logical_key, &event.physical_key);
+                if !key.is_empty() {
+                    let ev_type = match event.state {
+                        ElementState::Pressed => "keydown",
+                        ElementState::Released => "keyup",
+                    };
+                    let state = self.modifiers.state();
+                    let init = KeyEventInit {
+                        key: &key,
+                        code: &code,
+                        shift: state.shift_key(),
+                        ctrl: state.control_key(),
+                        alt: state.alt_key(),
+                        meta: state.super_key(),
+                        repeat: event.repeat,
+                    };
+                    if let (Some(engine), Some(win)) = (&mut self.engine, &self.window) {
+                        if engine.dispatch_key(ev_type, &init) {
+                            win.request_redraw();
+                        }
                     }
                 }
             }
@@ -435,6 +624,7 @@ fn main() {
         renderer: None,
         engine: None,
         cursor: (0.0, 0.0),
+        modifiers: Modifiers::default(),
     };
     event_loop.run_app(&mut app).expect("run app");
 }

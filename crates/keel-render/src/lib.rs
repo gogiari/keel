@@ -172,9 +172,17 @@ impl GlyphAtlas {
     }
 }
 
+pub struct DrawBatch {
+    pub quad_start: u32,
+    pub quad_end: u32,
+    pub glyph_start: u32,
+    pub glyph_end: u32,
+}
+
 pub struct SceneList {
     pub quads: Vec<QuadInstance>,
     pub glyphs: Vec<GlyphInstance>,
+    pub batches: Vec<DrawBatch>,
     pub clear_color: [f64; 4],
 }
 
@@ -401,6 +409,12 @@ impl GpuRenderer {
     pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> SceneList {
         let mut quads = Vec::with_capacity(128);
         let mut glyphs = Vec::with_capacity(512);
+        let mut batches = vec![DrawBatch {
+            quad_start: 0,
+            quad_end: 0,
+            glyph_start: 0,
+            glyph_end: 0,
+        }];
         let clear = dom
             .node(dom.body_id)
             .and_then(|n| n.computed_values())
@@ -415,22 +429,40 @@ impl GpuRenderer {
             })
             .unwrap_or([1.0, 1.0, 1.0, 1.0]);
 
-        self.walk_paint(dom, text, dom.html_id, dpr, &mut quads, &mut glyphs);
+        self.walk_paint(
+            dom,
+            text,
+            dom.html_id,
+            dpr,
+            1.0,
+            &mut quads,
+            &mut glyphs,
+            &mut batches,
+        );
+        if let Some(last) = batches.last_mut() {
+            last.quad_end = quads.len() as u32;
+            last.glyph_end = glyphs.len() as u32;
+        }
+        batches.retain(|b| b.quad_end > b.quad_start || b.glyph_end > b.glyph_start);
         SceneList {
             quads,
             glyphs,
+            batches,
             clear_color: clear,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_paint(
         &mut self,
         dom: &Dom,
         text: &TextContext,
         id: NodeId,
         dpr: f32,
+        parent_opacity: f32,
         quads: &mut Vec<QuadInstance>,
         glyphs: &mut Vec<GlyphInstance>,
+        batches: &mut Vec<DrawBatch>,
     ) {
         let Some(node) = dom.nodes.get(id) else {
             return;
@@ -441,14 +473,54 @@ impl GpuRenderer {
         match &node.kind {
             NodeKind::Element(_) => {
                 let r = node.abs_rect;
-                if r.width > 0.0 && r.height > 0.0 {
-                    if let Some(cv) = node.computed_values() {
-                        let bg_u8 = rgba_from_background(&cv);
+                let cv = node.computed_values();
+                let mut opacity = parent_opacity;
+                let mut self_visible = true;
+
+                if let Some(ref cv) = cv {
+                    opacity *= cv.get_effects().opacity.clamp(0.0, 1.0);
+                    if opacity <= 0.001 {
+                        return;
+                    }
+                    self_visible = cv.get_inherited_box().visibility
+                        == style::values::specified::box_::Visibility::Visible;
+
+                    // Suppress VisuallyHidden / sr-only 1x1 clipped subtrees (Radix FocusGuard, BubbleSelect, VisuallyHidden)
+                    let overflow_clipped = cv.get_box().overflow_x
+                        != style::values::specified::box_::Overflow::Visible
+                        || cv.get_box().overflow_y
+                            != style::values::specified::box_::Overflow::Visible;
+                    if overflow_clipped && r.width <= 1.5 && r.height <= 1.5 {
+                        return;
+                    }
+                }
+
+                // Start a fresh draw batch when entering a positioned overlay / stacking layer
+                // if the current batch already has glyphs (so overlay quads cover underlying text).
+                let is_overlay_layer = dom.stacking_order_key(id).0 >= 2;
+                if is_overlay_layer {
+                    if let Some(last) = batches.last_mut() {
+                        if glyphs.len() as u32 > last.glyph_start {
+                            last.quad_end = quads.len() as u32;
+                            last.glyph_end = glyphs.len() as u32;
+                            batches.push(DrawBatch {
+                                quad_start: quads.len() as u32,
+                                quad_end: quads.len() as u32,
+                                glyph_start: glyphs.len() as u32,
+                                glyph_end: glyphs.len() as u32,
+                            });
+                        }
+                    }
+                }
+
+                if self_visible && r.width > 0.0 && r.height > 0.0 {
+                    if let Some(ref cv) = cv {
+                        let bg_u8 = rgba_from_background(cv);
                         let bg = [
                             bg_u8[0] as f32 / 255.0,
                             bg_u8[1] as f32 / 255.0,
                             bg_u8[2] as f32 / 255.0,
-                            bg_u8[3] as f32 / 255.0,
+                            (bg_u8[3] as f32 / 255.0) * opacity,
                         ];
                         let border = cv.get_border();
                         let bw = [
@@ -466,7 +538,7 @@ impl GpuRenderer {
                             bc_abs.components.0.clamp(0.0, 1.0),
                             bc_abs.components.1.clamp(0.0, 1.0),
                             bc_abs.components.2.clamp(0.0, 1.0),
-                            bc_abs.alpha.clamp(0.0, 1.0),
+                            bc_abs.alpha.clamp(0.0, 1.0) * opacity,
                         ];
                         let rad = |lp: &style::values::computed::BorderCornerRadius| -> f32 {
                             lp.0.width.0.resolve(style::values::computed::Length::new(r.width)).px()
@@ -490,14 +562,16 @@ impl GpuRenderer {
                     }
                 }
                 if let Some(layout) = text.layouts.get(&id) {
-                    let pad = node.final_layout.padding;
-                    let bdr = node.final_layout.border;
-                    let origin_x = r.x + pad.left + bdr.left;
-                    let origin_y = r.y + pad.top + bdr.top;
-                    self.emit_text_layout(layout, origin_x, origin_y, dpr, glyphs);
+                    if self_visible {
+                        let pad = node.final_layout.padding;
+                        let bdr = node.final_layout.border;
+                        let origin_x = r.x + pad.left + bdr.left;
+                        let origin_y = r.y + pad.top + bdr.top;
+                        self.emit_text_layout(layout, origin_x, origin_y, dpr, opacity, glyphs);
+                    }
                 } else {
-                    for &c in &node.children {
-                        self.walk_paint(dom, text, c, dpr, quads, glyphs);
+                    for c in dom.paint_sorted_children(id) {
+                        self.walk_paint(dom, text, c, dpr, opacity, quads, glyphs, batches);
                     }
                 }
             }
@@ -505,12 +579,12 @@ impl GpuRenderer {
                 if let Some(layout) = text.layouts.get(&id) {
                     let origin_x = node.abs_rect.x;
                     let origin_y = node.abs_rect.y;
-                    self.emit_text_layout(layout, origin_x, origin_y, dpr, glyphs);
+                    self.emit_text_layout(layout, origin_x, origin_y, dpr, parent_opacity, glyphs);
                 }
             }
             NodeKind::Document => {
-                for &c in &node.children {
-                    self.walk_paint(dom, text, c, dpr, quads, glyphs);
+                for c in dom.paint_sorted_children(id) {
+                    self.walk_paint(dom, text, c, dpr, parent_opacity, quads, glyphs, batches);
                 }
             }
             NodeKind::Comment(_) => {}
@@ -523,6 +597,7 @@ impl GpuRenderer {
         origin_x: f32,
         origin_y: f32,
         dpr: f32,
+        opacity: f32,
         glyphs: &mut Vec<GlyphInstance>,
     ) {
         for line in layout.lines() {
@@ -536,7 +611,7 @@ impl GpuRenderer {
                         color_u8[0] as f32 / 255.0,
                         color_u8[1] as f32 / 255.0,
                         color_u8[2] as f32 / 255.0,
-                        color_u8[3] as f32 / 255.0,
+                        (color_u8[3] as f32 / 255.0) * opacity,
                     ];
                     let mut run_x = glyph_run.offset();
                     let run_y = glyph_run.baseline();
@@ -658,18 +733,23 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
 
-            if let Some(ref qb) = quad_buf {
-                pass.set_pipeline(&self.quad_pipeline);
-                pass.set_bind_group(0, &self.quad_bind_group, &[]);
-                pass.set_vertex_buffer(0, qb.slice(..));
-                pass.draw(0..6, 0..scene.quads.len() as u32);
-            }
-
-            if let Some(ref gb) = glyph_buf {
-                pass.set_pipeline(&self.glyph_pipeline);
-                pass.set_bind_group(0, &self.glyph_bind_group, &[]);
-                pass.set_vertex_buffer(0, gb.slice(..));
-                pass.draw(0..6, 0..scene.glyphs.len() as u32);
+            for batch in &scene.batches {
+                if batch.quad_end > batch.quad_start {
+                    if let Some(ref qb) = quad_buf {
+                        pass.set_pipeline(&self.quad_pipeline);
+                        pass.set_bind_group(0, &self.quad_bind_group, &[]);
+                        pass.set_vertex_buffer(0, qb.slice(..));
+                        pass.draw(0..6, batch.quad_start..batch.quad_end);
+                    }
+                }
+                if batch.glyph_end > batch.glyph_start {
+                    if let Some(ref gb) = glyph_buf {
+                        pass.set_pipeline(&self.glyph_pipeline);
+                        pass.set_bind_group(0, &self.glyph_bind_group, &[]);
+                        pass.set_vertex_buffer(0, gb.slice(..));
+                        pass.draw(0..6, batch.glyph_start..batch.glyph_end);
+                    }
+                }
             }
         }
         queue.submit(Some(encoder.finish()));

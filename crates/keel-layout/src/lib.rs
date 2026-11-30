@@ -91,6 +91,28 @@ pub fn rgba_from_background(cv: &ComputedValues) -> [u8; 4] {
     [r, g, b, a]
 }
 
+fn is_input_leaf(dom: &Dom, id: NodeId) -> bool {
+    dom.nodes
+        .get(id)
+        .and_then(|n| n.as_element())
+        .is_some_and(|el| matches!(el.raw_tag.as_str(), "input" | "textarea"))
+}
+
+fn input_display_text(dom: &Dom, id: NodeId) -> (String, bool) {
+    let Some(el) = dom.nodes.get(id).and_then(|n| n.as_element()) else {
+        return (String::new(), false);
+    };
+    if !el.input_value.is_empty() {
+        return (el.input_value.clone(), false);
+    }
+    if let Some(ph) = el.get_attr("placeholder") {
+        if !ph.is_empty() {
+            return (ph.to_string(), true);
+        }
+    }
+    (String::new(), false)
+}
+
 fn is_text_only_container(dom: &Dom, id: NodeId) -> bool {
     let node = &dom.nodes[id];
     if !matches!(node.kind, NodeKind::Element(_)) || node.children.is_empty() {
@@ -234,18 +256,29 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
     ) -> LayoutOutput {
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             let id = Self::to_dom_id(node_id);
+            if inputs.run_mode == RunMode::PerformHiddenLayout
+                || tree.dom.nodes[id].taffy_style.display == Display::None
+            {
+                return compute_hidden_layout(tree, node_id);
+            }
             let is_text = matches!(tree.dom.nodes[id].kind, NodeKind::Text(_));
             let is_comment = matches!(tree.dom.nodes[id].kind, NodeKind::Comment(_));
             if is_comment {
                 return compute_hidden_layout(tree, node_id);
             }
-            if is_text || is_text_only_container(tree.dom, id) {
-                let text = if is_text {
-                    tree.dom.nodes[id].as_text().unwrap_or("").to_string()
+            if is_text || is_text_only_container(tree.dom, id) || is_input_leaf(tree.dom, id) {
+                let (text, is_placeholder) = if is_text {
+                    (tree.dom.nodes[id].as_text().unwrap_or("").to_string(), false)
+                } else if is_input_leaf(tree.dom, id) {
+                    input_display_text(tree.dom, id)
                 } else {
-                    tree.dom.collect_text(id)
+                    (tree.dom.collect_text(id), false)
                 };
-                let (font_size, weight, line_height, color) = text_style_for_node(tree.dom, id);
+                let (font_size, weight, line_height, mut color) = text_style_for_node(tree.dom, id);
+                if is_placeholder {
+                    color = [148, 163, 184, 200];
+                }
+                let is_input = is_input_leaf(tree.dom, id);
                 let style = tree.dom.nodes[id].taffy_style.clone();
                 return compute_leaf_layout(
                     inputs,
@@ -253,6 +286,12 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                     |_val, _basis| 0.0,
                     |known_dimensions, available_space| {
                         if text.trim().is_empty() {
+                            if is_input {
+                                return Size {
+                                    width: known_dimensions.width.unwrap_or(180.0),
+                                    height: known_dimensions.height.unwrap_or(line_height.ceil()),
+                                };
+                            }
                             return Size::ZERO;
                         }
                         let max_width = match (known_dimensions.width, available_space.width) {
@@ -272,10 +311,13 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                         let measured = Size {
                             width: known_dimensions
                                 .width
-                                .unwrap_or_else(|| (layout.width() + 1.0).ceil()),
+                                .unwrap_or_else(|| {
+                                    let w = (layout.width() + 1.0).ceil();
+                                    if is_input { w.max(180.0) } else { w }
+                                }),
                             height: known_dimensions
                                 .height
-                                .unwrap_or_else(|| layout.height().ceil()),
+                                .unwrap_or_else(|| layout.height().ceil().max(if is_input { line_height.ceil() } else { 0.0 })),
                         };
                         if inputs.run_mode == RunMode::PerformLayout
                             || inputs.sizing_mode == SizingMode::ContentSize
@@ -426,10 +468,14 @@ pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height
     }
     text.clear_layouts();
 
-    // Ensure root <html> matches viewport width/min-height.
+    // Ensure root <html> and <body> cover at least viewport width/height so fixed overlays span full screen.
     let html_id = dom.html_id;
     dom.nodes[html_id].taffy_style.size.width = Dimension::length(width);
     dom.nodes[html_id].taffy_style.min_size.height = LengthPercentageAuto::length(height);
+    let body_id = dom.body_id;
+    if dom.nodes[body_id].taffy_style.min_size.height == LengthPercentageAuto::AUTO {
+        dom.nodes[body_id].taffy_style.min_size.height = LengthPercentageAuto::length(height);
+    }
 
     let root = taffy::NodeId::from(html_id);
     {
@@ -448,6 +494,49 @@ pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height
     compute_abs_rects(dom, html_id, 0.0, 0.0);
 }
 
+fn transform_translation(cv: &ComputedValues, width: f32, height: f32) -> (f32, f32) {
+    use style::values::computed::Length;
+    use style::values::generics::transform::{GenericTransformOperation, GenericTranslate};
+
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    let box_style = cv.get_box();
+
+    if let GenericTranslate::Translate(ref x, ref y, _) = box_style.translate {
+        dx += x.resolve(Length::new(width)).px();
+        dy += y.resolve(Length::new(height)).px();
+    }
+
+    for op in box_style.transform.0.iter() {
+        match op {
+            GenericTransformOperation::Translate(x, y) => {
+                dx += x.resolve(Length::new(width)).px();
+                dy += y.resolve(Length::new(height)).px();
+            }
+            GenericTransformOperation::Translate3D(x, y, _) => {
+                dx += x.resolve(Length::new(width)).px();
+                dy += y.resolve(Length::new(height)).px();
+            }
+            GenericTransformOperation::TranslateX(x) => {
+                dx += x.resolve(Length::new(width)).px();
+            }
+            GenericTransformOperation::TranslateY(y) => {
+                dy += y.resolve(Length::new(height)).px();
+            }
+            GenericTransformOperation::Matrix(m) => {
+                dx += m.e;
+                dy += m.f;
+            }
+            GenericTransformOperation::Matrix3D(m) => {
+                dx += m.m41;
+                dy += m.m42;
+            }
+            _ => {}
+        }
+    }
+    (dx, dy)
+}
+
 fn compute_abs_rects(dom: &mut Dom, id: NodeId, parent_x: f32, parent_y: f32) {
     let (x, y, w, h, children) = {
         let n = &dom.nodes[id];
@@ -455,9 +544,21 @@ fn compute_abs_rects(dom: &mut Dom, id: NodeId, parent_x: f32, parent_y: f32) {
             (0.0, 0.0, 0.0, 0.0, Vec::new())
         } else {
             let l = n.final_layout;
+            let (base_x, base_y, tx, ty) = if let Some(cv) = n.computed_values() {
+                let is_fixed = cv.get_box().position
+                    == style::properties::longhands::position::computed_value::T::Fixed;
+                let (dx, dy) = transform_translation(&cv, l.size.width, l.size.height);
+                if is_fixed {
+                    (0.0, 0.0, dx, dy)
+                } else {
+                    (parent_x, parent_y, dx, dy)
+                }
+            } else {
+                (parent_x, parent_y, 0.0, 0.0)
+            };
             (
-                parent_x + l.location.x,
-                parent_y + l.location.y,
+                base_x + l.location.x + tx,
+                base_y + l.location.y + ty,
                 l.size.width,
                 l.size.height,
                 n.children.clone(),
@@ -487,12 +588,24 @@ fn hit_test_node(dom: &Dom, id: NodeId, px: f32, py: f32) -> Option<NodeId> {
     if matches!(node.kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
         return None;
     }
-    for &c in node.children.iter().rev() {
+    let (self_visible, self_pointer_enabled) = if let Some(cv) = node.computed_values() {
+        let visible = cv.get_inherited_box().visibility
+            == style::values::specified::box_::Visibility::Visible;
+        let pe = cv.get_inherited_ui().pointer_events
+            != style::values::specified::ui::PointerEvents::None;
+        (visible, pe)
+    } else {
+        (true, true)
+    };
+
+    // Walk children in reverse stacking/paint order so top-most overlays win.
+    let sorted = dom.paint_sorted_children(id);
+    for &c in sorted.iter().rev() {
         if let Some(hit) = hit_test_node(dom, c, px, py) {
             return Some(hit);
         }
     }
-    if node.abs_rect.contains(px, py) {
+    if self_visible && self_pointer_enabled && node.abs_rect.contains(px, py) {
         Some(id)
     } else {
         None
@@ -540,5 +653,43 @@ mod tests {
         assert!(r2.x > r1.x + r1.width);
         assert!(r0.height > 32.0, "text inside card should give positive height");
         assert_eq!(hit_test(&dom, r1.x + 10.0, r1.y + 10.0), Some(cards[1]));
+    }
+
+    #[test]
+    fn fixed_transform_overlay_and_pointer_events_hit_test() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { pointer-events: none; }
+            .behind { width: 800px; height: 600px; pointer-events: auto; }
+            .modal {
+                position: fixed;
+                left: 50%;
+                top: 50%;
+                transform: translate(-50%, -50%);
+                width: 300px;
+                height: 200px;
+                z-index: 50;
+                pointer-events: auto;
+            }
+            "#,
+        );
+        let behind = dom.create_element("div");
+        dom.set_attribute(behind, "class", "behind");
+        let modal = dom.create_element("div");
+        dom.set_attribute(modal, "class", "modal");
+        dom.append_child(dom.body_id, behind);
+        dom.append_child(dom.body_id, modal);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let mr = dom.get_bounding_client_rect(modal);
+        assert!((mr.x - 250.0).abs() < 2.0, "expected centered x~250, got {}", mr.x);
+        assert!((mr.y - 200.0).abs() < 2.0, "expected centered y~200, got {}", mr.y);
+        assert_eq!(hit_test(&dom, 400.0, 300.0), Some(modal));
+        assert_eq!(hit_test(&dom, 20.0, 20.0), Some(behind));
     }
 }

@@ -39,14 +39,20 @@ html, body {
     color: #0f172a;
     background-color: #ffffff;
 }
-head, style, script, meta, link, title {
+head, style, script, meta, link, title, template {
     display: none;
 }
-div, section, main, header, footer, nav, article, aside, p, h1, h2, h3, h4, h5, h6, ul, ol, li, form {
+[hidden] {
+    display: none !important;
+}
+div, section, main, header, footer, nav, article, aside, p, h1, h2, h3, h4, h5, h6, ul, ol, li, form, dialog, fieldset, hr {
     display: block;
 }
 span, a, strong, em, b, i, small, code, label {
     display: inline;
+}
+svg {
+    display: inline-block;
 }
 button {
     display: inline-flex;
@@ -60,7 +66,7 @@ button {
     padding: 6px 12px;
     font-size: 14px;
 }
-input, textarea {
+input, textarea, select {
     display: inline-block;
     box-sizing: border-box;
     border: 1px solid #cbd5e1;
@@ -333,5 +339,20 @@ mod tests {
         let srgb = bg.to_color_space(style::color::ColorSpace::Srgb);
         assert!((srgb.components.0 - (0x25 as f32 / 255.0)).abs() < 0.02);
         assert!((srgb.components.2 - (0xeb as f32 / 255.0)).abs() < 0.02);
+
+        // Verify real Stylo computed style serialization
+        assert_eq!(dom.get_computed_style_property(card, "display"), "flex");
+        assert_eq!(dom.get_computed_style_property(card, "padding-left"), "24px");
+        assert_eq!(dom.get_computed_style_property(card, "animation-name"), "none");
+        assert_eq!(dom.get_computed_style_property(card, "visibility"), "visible");
+        assert_eq!(dom.get_computed_style_property(card, "--gap").trim(), "16px");
+
+        // Verify HTML [hidden] UA rule resolves to display: none
+        let panel = dom.create_element("div");
+        dom.set_attribute(panel, "hidden", "");
+        dom.append_child(dom.body_id, panel);
+        engine.resolve(&mut dom);
+        assert_eq!(dom.get_computed_style_property(panel, "display"), "none");
+        assert_eq!(dom.node(panel).unwrap().taffy_style.display, taffy::Display::None);
     }
 }
