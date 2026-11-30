@@ -5322,7 +5322,8 @@ mod tests {
         assert_eq!(parsed["events"], json!([true]));
         assert_eq!(parsed["status"], "dark");
 
-        // Drain any earlier SceneReady emitted by the `eval` command above, then toggle back to Light.
+        // Consume the SceneReady emitted by the `eval` command above, then toggle back to Light.
+        let _ = recv_scene_for(&ev_rx, PRIMARY_WINDOW_ID);
         while ev_rx.try_recv().is_ok() {}
         let dt_theme = send_engine_dt(&engine_tx, json!({ "cmd": "theme", "dark": false }));
         assert_eq!(dt_theme["ok"], true);
