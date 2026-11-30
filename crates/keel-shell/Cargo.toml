@@ -10,8 +10,13 @@ keel-style.workspace = true
 keel-layout.workspace = true
 keel-js.workspace = true
 keel-render.workspace = true
+style.workspace = true
+taffy.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+notify.workspace = true

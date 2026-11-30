@@ -124,6 +124,7 @@ pub struct StyleEngine {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub dpr: f32,
+    bundle_sheet: Option<DocumentStyleSheet>,
 }
 
 impl StyleEngine {
@@ -159,6 +160,7 @@ impl StyleEngine {
             viewport_width: width,
             viewport_height: height,
             dpr,
+            bundle_sheet: None,
         };
         engine.add_stylesheet(UA_CSS, Origin::UserAgent);
         engine
@@ -166,6 +168,33 @@ impl StyleEngine {
 
     pub fn add_author_stylesheet(&mut self, css: &str) {
         self.add_stylesheet(css, Origin::Author);
+    }
+
+    /// Replaces the tracked author bundle stylesheet in-place without touching JS or DOM state.
+    pub fn set_bundle_stylesheet(&mut self, css: &str) {
+        let guard = self.shared_lock.read();
+        if let Some(old) = self.bundle_sheet.take() {
+            self.stylist.remove_stylesheet(old, &guard);
+        }
+        if !css.is_empty() {
+            let media = ServoArc::new(self.shared_lock.wrap(MediaList::empty()));
+            let sheet = Stylesheet::from_str(
+                css,
+                self.url_extra.clone(),
+                Origin::Author,
+                media,
+                self.shared_lock.clone(),
+                None,
+                None,
+                QuirksMode::NoQuirks,
+                AllowImportRules::No,
+            );
+            let doc_sheet = DocumentStyleSheet(ServoArc::new(sheet));
+            self.stylist.append_stylesheet(doc_sheet.clone(), &guard);
+            self.bundle_sheet = Some(doc_sheet);
+        }
+        self.stylist
+            .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::from(Origin::Author));
     }
 
     pub fn add_stylesheet(&mut self, css: &str, origin: Origin) {
@@ -354,5 +383,47 @@ mod tests {
         engine.resolve(&mut dom);
         assert_eq!(dom.get_computed_style_property(panel, "display"), "none");
         assert_eq!(dom.node(panel).unwrap().taffy_style.display, taffy::Display::None);
+    }
+
+    #[test]
+    fn set_bundle_stylesheet_hot_swaps_author_css_without_recreating_dom() {
+        let mut dom = Dom::new();
+        let mut engine = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        let box_el = dom.create_element("div");
+        dom.set_attribute(box_el, "class", "box");
+        dom.append_child(dom.body_id, box_el);
+
+        engine.set_bundle_stylesheet(
+            ".box { display: flex; padding: 12px; background-color: #ff0000; }",
+        );
+        dom.mark_all_dirty();
+        engine.resolve(&mut dom);
+
+        assert_eq!(dom.get_computed_style_property(box_el, "display"), "flex");
+        assert_eq!(dom.get_computed_style_property(box_el, "padding-left"), "12px");
+        let cv1 = dom.node(box_el).unwrap().computed_values().unwrap();
+        let bg1 = cv1
+            .slow_clone_background_color()
+            .resolve_to_absolute(&cv1.slow_clone_color())
+            .to_color_space(style::color::ColorSpace::Srgb);
+        assert!(bg1.components.0 > 0.9 && bg1.components.2 < 0.1);
+
+        // Hot-swap CSS: remove `display: flex`, change padding and background color.
+        engine.set_bundle_stylesheet(".box { padding: 24px; background-color: #0000ff; }");
+        dom.mark_all_dirty();
+        engine.resolve(&mut dom);
+
+        assert_eq!(
+            dom.get_computed_style_property(box_el, "display"),
+            "block",
+            "old bundle stylesheet rules should be removed on hot swap"
+        );
+        assert_eq!(dom.get_computed_style_property(box_el, "padding-left"), "24px");
+        let cv2 = dom.node(box_el).unwrap().computed_values().unwrap();
+        let bg2 = cv2
+            .slow_clone_background_color()
+            .resolve_to_absolute(&cv2.slow_clone_color())
+            .to_color_space(style::color::ColorSpace::Srgb);
+        assert!(bg2.components.0 < 0.1 && bg2.components.2 > 0.9);
     }
 }

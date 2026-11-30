@@ -43,6 +43,9 @@ pub struct KeyEventInit<'a> {
 /// Desktop uses `V8Runtime`; future mobile targets (iOS) can plug in Hermes/JSC behind this trait.
 pub trait JsRuntime {
     fn eval(&mut self, dom: &mut Dom, code: &str, filename: &str) -> Result<(), String>;
+    fn eval_string(&mut self, dom: &mut Dom, code: &str, filename: &str) -> Result<String, String>;
+    fn check_syntax(&mut self, code: &str, filename: &str) -> Result<(), String>;
+    fn heap_bytes(&mut self) -> usize;
     fn dispatch_pointer(
         &mut self,
         dom: &mut Dom,
@@ -396,6 +399,40 @@ impl JsRuntime for V8Runtime {
         self.with_bound_dom(dom, |scope| eval_in_scope(scope, code, filename))
     }
 
+    fn eval_string(&mut self, dom: &mut Dom, code: &str, filename: &str) -> Result<String, String> {
+        self.with_bound_dom(dom, |scope| eval_string_in_scope(scope, code, filename))
+    }
+
+    fn check_syntax(&mut self, code: &str, filename: &str) -> Result<(), String> {
+        v8::scope!(let handle_scope, &mut self.isolate);
+        let ctx = v8::Local::new(handle_scope, &self.context);
+        let scope = &mut v8::ContextScope::new(handle_scope, ctx);
+        v8::tc_scope!(let tc, scope);
+        let source = v8::String::new(tc, code).ok_or("failed to allocate V8 source string")?;
+        let name = v8::String::new(tc, filename).unwrap();
+        let origin = v8::ScriptOrigin::new(
+            tc,
+            name.into(),
+            0,
+            0,
+            false,
+            0,
+            None,
+            false,
+            false,
+            false,
+            None,
+        );
+        if v8::Script::compile(tc, source, Some(&origin)).is_none() {
+            return Err(format_tc_error(tc));
+        }
+        Ok(())
+    }
+
+    fn heap_bytes(&mut self) -> usize {
+        self.isolate.get_heap_statistics().used_heap_size()
+    }
+
     fn dispatch_pointer(
         &mut self,
         dom: &mut Dom,
@@ -598,6 +635,48 @@ pub(crate) fn eval_in_scope(
         return Err(format_tc_error(tc));
     }
     Ok(())
+}
+
+pub(crate) fn eval_string_in_scope(
+    scope: &mut v8::PinScope<'_, '_>,
+    code: &str,
+    filename: &str,
+) -> Result<String, String> {
+    v8::tc_scope!(let tc, scope);
+    let source = v8::String::new(tc, code).ok_or("failed to allocate V8 source string")?;
+    let name = v8::String::new(tc, filename).unwrap();
+    let origin = v8::ScriptOrigin::new(
+        tc,
+        name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
+    let Some(script) = v8::Script::compile(tc, source, Some(&origin)) else {
+        return Err(format_tc_error(tc));
+    };
+    let Some(val) = script.run(tc) else {
+        return Err(format_tc_error(tc));
+    };
+    if val.is_undefined() {
+        return Ok("undefined".to_string());
+    }
+    if val.is_string() {
+        return Ok(val.to_rust_string_lossy(tc));
+    }
+    {
+        v8::tc_scope!(let json_tc, tc);
+        if let Some(json_str) = v8::json::stringify(json_tc, val) {
+            return Ok(json_str.to_rust_string_lossy(json_tc));
+        }
+    }
+    Ok(val.to_rust_string_lossy(tc))
 }
 
 fn format_tc_error(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> String {
@@ -1691,5 +1770,46 @@ mod tests {
         .unwrap();
         let res_id = dom.get_element_by_id("click-res").expect("click-res");
         assert_eq!(dom.collect_text(res_id), "1");
+    }
+
+    #[test]
+    fn eval_string_check_syntax_and_heap_bytes_work() {
+        let mut dom = Dom::new();
+        let mut rt = V8Runtime::new(&mut dom, 800.0, 600.0, 1.0).unwrap();
+
+        assert!(rt.heap_bytes() > 0, "expected non-zero V8 heap usage");
+
+        // check_syntax compiles without executing side effects
+        rt.check_syntax("globalThis.__ran = true; 1 + 2;", "syntax_ok.js")
+            .expect("valid syntax should compile");
+        let ran = rt
+            .eval_string(&mut dom, "typeof globalThis.__ran", "check_ran.js")
+            .unwrap();
+        assert_eq!(ran, "undefined");
+
+        // invalid syntax returns an error without mutating runtime
+        let err = rt
+            .check_syntax("const broken = ;", "syntax_err.js")
+            .unwrap_err();
+        assert!(err.contains("SyntaxError"), "expected SyntaxError, got: {err}");
+
+        // eval_string returns raw strings, JSON-serialized objects/numbers, and undefined
+        assert_eq!(
+            rt.eval_string(&mut dom, "40 + 2", "num.js").unwrap(),
+            "42"
+        );
+        assert_eq!(
+            rt.eval_string(&mut dom, "'hello keel'", "str.js").unwrap(),
+            "hello keel"
+        );
+        assert_eq!(
+            rt.eval_string(&mut dom, "({ ok: true, n: 3 })", "obj.js")
+                .unwrap(),
+            "{\"ok\":true,\"n\":3}"
+        );
+        assert_eq!(
+            rt.eval_string(&mut dom, "undefined", "undef.js").unwrap(),
+            "undefined"
+        );
     }
 }

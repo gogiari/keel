@@ -187,6 +187,7 @@ pub struct SceneList {
 }
 
 pub struct GpuRenderer {
+    format: wgpu::TextureFormat,
     quad_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
@@ -396,6 +397,7 @@ impl GpuRenderer {
         });
 
         Self {
+            format,
             quad_pipeline,
             glyph_pipeline,
             uniform_buf,
@@ -404,6 +406,10 @@ impl GpuRenderer {
             atlas_tex,
             atlas: GlyphAtlas::new(),
         }
+    }
+
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
     }
 
     pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> SceneList {
@@ -755,7 +761,7 @@ impl GpuRenderer {
         queue.submit(Some(encoder.finish()));
     }
 
-    pub fn render_offscreen_png(
+    pub fn capture_rgba(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -763,10 +769,9 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         dpr: f32,
-        path: &Path,
-    ) -> Result<(), String> {
-        let phys_w = ((width as f32) * dpr).round() as u32;
-        let phys_h = ((height as f32) * dpr).round() as u32;
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let phys_w = ((width as f32) * dpr).round().max(1.0) as u32;
+        let phys_h = ((height as f32) * dpr).round().max(1.0) as u32;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("keel-offscreen"),
             size: wgpu::Extent3d {
@@ -777,7 +782,7 @@ impl GpuRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -830,6 +835,10 @@ impl GpuRenderer {
             .map_err(|e| format!("{e:?}"))?;
 
         let data = slice.get_mapped_range().map_err(|e| format!("{e:?}"))?;
+        let is_bgra = matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
         let mut rgba = Vec::with_capacity((phys_w * phys_h * 4) as usize);
         for y in 0..phys_h {
             let row_start = (y * bytes_per_row) as usize;
@@ -838,12 +847,57 @@ impl GpuRenderer {
         drop(data);
         buf.unmap();
 
-        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut encoder = png::Encoder::new(file, phys_w, phys_h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
-        Ok(())
+        if is_bgra {
+            swizzle_bgra_to_rgba(&mut rgba);
+        }
+        Ok((phys_w, phys_h, rgba))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_offscreen_png(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneList,
+        width: u32,
+        height: u32,
+        dpr: f32,
+        path: &Path,
+    ) -> Result<(), String> {
+        let (phys_w, phys_h, rgba) = self.capture_rgba(device, queue, scene, width, height, dpr)?;
+        write_png(path, phys_w, phys_h, &rgba)
+    }
+}
+
+pub fn swizzle_bgra_to_rgba(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+}
+
+pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swizzle_bgra_to_rgba_swaps_red_and_blue_channels() {
+        let mut buf = vec![0x10, 0x20, 0x30, 0xff, 0xaa, 0xbb, 0xcc, 0x80];
+        swizzle_bgra_to_rgba(&mut buf);
+        assert_eq!(buf, vec![0x30, 0x20, 0x10, 0xff, 0xcc, 0xbb, 0xaa, 0x80]);
     }
 }

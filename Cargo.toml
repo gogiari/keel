@@ -53,6 +53,7 @@ bitflags = "2"
 parking_lot = "0.12"
 url = "2"
 cssparser = "0.38"
+notify = "8"
 
 [profile.dev.package."*"]
 opt-level = 2
