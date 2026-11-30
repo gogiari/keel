@@ -15,6 +15,10 @@ wgpu.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
 png.workspace = true
+image.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 keel-style.workspace = true

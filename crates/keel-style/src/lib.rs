@@ -134,7 +134,7 @@ a, u, ins {
 s, del {
     text-decoration: line-through;
 }
-svg {
+img, svg, canvas {
     display: inline-block;
 }
 button {

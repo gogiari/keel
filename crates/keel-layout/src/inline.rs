@@ -515,7 +515,7 @@ pub(crate) fn is_atomic_inline_element(dom: &Dom, id: NodeId) -> bool {
         || is_input_leaf(dom, id)
         || matches!(
             el.raw_tag.as_str(),
-            "input" | "textarea" | "select" | "button" | "svg" | "img"
+            "input" | "textarea" | "select" | "button" | "svg" | "img" | "canvas"
         )
 }
 
@@ -538,7 +538,7 @@ fn is_pure_inline_element(dom: &Dom, id: NodeId) -> bool {
     if is_input_leaf(dom, id)
         || matches!(
             el.raw_tag.as_str(),
-            "input" | "textarea" | "select" | "button" | "svg" | "img"
+            "input" | "textarea" | "select" | "button" | "svg" | "img" | "canvas"
         )
     {
         return false;
@@ -579,7 +579,7 @@ pub(crate) fn is_inline_formatting_context(dom: &Dom, id: NodeId) -> bool {
     if !matches!(node.taffy_style.display, Display::Block | Display::FlowRoot) {
         return false;
     }
-    if is_input_leaf(dom, id) {
+    if is_input_leaf(dom, id) || crate::replaced::is_replaced_element(dom, id) {
         return false;
     }
     let has_own_inline_pseudo = inline_inflow_pseudo_text(dom, id, false).is_some()

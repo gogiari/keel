@@ -1,10 +1,15 @@
 pub mod fonts;
 mod inline;
+pub mod replaced;
 pub mod scroll;
 mod table;
 
 use fonts::{FontBootInfo, SystemFontManager};
 pub use inline::extract_pseudo_content_text;
+pub use replaced::{
+    DEFAULT_REPLACED_HEIGHT, DEFAULT_REPLACED_WIDTH, is_replaced_element, parse_html_length_attr,
+    parse_svg_viewbox, probe_image_src_dimensions, replaced_intrinsic_sizing,
+};
 use inline::{
     AtomicInlineMetric, CachedFontStyle, IfcBuildPlan, InlineSpanRange, KeelLineHeight,
     TextStyleSpec, apply_ifc_span_rects, build_ifc_plan, collect_ifc_atomic_children,
@@ -818,7 +823,10 @@ fn input_display_text(dom: &Dom, id: NodeId) -> (String, bool) {
 
 fn is_text_only_container(dom: &Dom, id: NodeId) -> bool {
     let node = &dom.nodes[id];
-    if !matches!(node.kind, NodeKind::Element(_)) || node.children.is_empty() {
+    if !matches!(node.kind, NodeKind::Element(_))
+        || node.children.is_empty()
+        || replaced::is_replaced_element(dom, id)
+    {
         return false;
     }
     // Never short-circuit Flex or Grid containers into `compute_leaf_layout` so
@@ -1055,6 +1063,9 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
             let is_comment = matches!(tree.dom.nodes[id].kind, NodeKind::Comment(_));
             if is_comment {
                 return compute_hidden_layout(tree, node_id);
+            }
+            if replaced::is_replaced_element(tree.dom, id) {
+                return replaced::compute_replaced_layout(tree.dom, id, inputs);
             }
             if is_text || is_text_only_container(tree.dom, id) || is_input_leaf(tree.dom, id) {
                 let is_input = is_input_leaf(tree.dom, id);
@@ -1447,6 +1458,7 @@ impl<'a> RoundTree for KeelLayoutTree<'a> {
 }
 
 pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height: f32) {
+    replaced::probe_dom_image_sizes(dom);
     // Clear Taffy caches for clean recomputation while preserving unchanged Parley text layouts.
     for (_, node) in dom.nodes.iter_mut() {
         node.taffy_cache.clear();
@@ -2291,6 +2303,10 @@ pub(crate) fn compute_abs_rects(
         let node = &mut dom.nodes[id];
         node.abs_rect = own_rect;
         node.clip_rect = node_clip;
+    }
+
+    if replaced::is_replaced_element(dom, id) {
+        return;
     }
 
     let own_pad_box = dom.nodes[id].padding_box_rect();

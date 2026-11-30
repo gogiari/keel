@@ -3,9 +3,11 @@ pub mod ime;
 pub mod reclaim;
 pub mod scroll;
 pub mod stylo_impl;
+pub mod surfaces;
 
 pub use aot::{AotInstance, AotRegistry, AotStyleSpec, AotTemplate, TemplateNode};
 pub use ime::{PreeditState, char_index_to_byte_index};
+pub use surfaces::{IntrinsicSize, SurfaceBitmap, SurfaceStore};
 
 use serde::Serialize;
 use servo_arc::Arc as ServoArc;
@@ -235,6 +237,7 @@ pub struct Dom {
     pub generation: u64,
     pub pending_stylesheets: Vec<String>,
     pub aot: AotRegistry,
+    pub surfaces: SurfaceStore,
 }
 
 // SAFETY: Dom is only shared across threads during Stylo parallel traversal where
@@ -275,6 +278,7 @@ impl Dom {
             generation: 1,
             pending_stylesheets: Vec::new(),
             aot: AotRegistry::default(),
+            surfaces: SurfaceStore::new(),
         };
 
         let html_id = dom.create_element("html");
@@ -535,6 +539,10 @@ impl Dom {
             _ => {}
         }
 
+        if lower == "src" {
+            self.surfaces.remove_image_size(id);
+        }
+
         if value_updated && self.active_element == Some(id) {
             self.ime_caret_chars = value.chars().count();
         }
@@ -574,6 +582,10 @@ impl Dom {
                 el.state.remove(ElementState::CHECKED);
             }
             _ => {}
+        }
+
+        if lower == "src" {
+            self.surfaces.remove_image_size(id);
         }
         self.invalidate_subtree_styles(id);
         self.mark_dirty_up(id);
