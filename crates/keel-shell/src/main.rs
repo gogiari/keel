@@ -21,6 +21,9 @@ enum HeadlessAction {
 struct CliArgs {
     bundle_js: Option<PathBuf>,
     bundle_css: Option<PathBuf>,
+    snapshot: Option<PathBuf>,
+    no_snapshot: bool,
+    headless: bool,
     offscreen: Option<PathBuf>,
     actions: Vec<HeadlessAction>,
     bench: bool,
@@ -34,6 +37,9 @@ fn parse_args() -> CliArgs {
     let mut out = CliArgs {
         bundle_js: None,
         bundle_css: None,
+        snapshot: None,
+        no_snapshot: false,
+        headless: false,
         offscreen: None,
         actions: Vec::new(),
         bench: false,
@@ -45,6 +51,9 @@ fn parse_args() -> CliArgs {
         match arg.as_str() {
             "--bundle" => out.bundle_js = args.next().map(PathBuf::from),
             "--css" => out.bundle_css = args.next().map(PathBuf::from),
+            "--snapshot" => out.snapshot = args.next().map(PathBuf::from),
+            "--no-snapshot" => out.no_snapshot = true,
+            "--headless" => out.headless = true,
             "--offscreen" => out.offscreen = args.next().map(PathBuf::from),
             "--click-id" => {
                 if let Some(id) = args.next() {
@@ -107,7 +116,32 @@ impl KeelEngine {
         let css_parse_ms = t_css.elapsed().as_secs_f64() * 1000.0;
 
         let t_v8 = Instant::now();
-        let mut js = V8Runtime::new(&mut dom, width, height, args.dpr)?;
+        let resolved_snapshot = if args.no_snapshot {
+            None
+        } else if let Some(ref p) = args.snapshot {
+            Some(p.clone())
+        } else {
+            // Auto-discover `<bundle_dir>/snapshot.bin` or `<exe_dir>/keel-base.snapshot` if present.
+            args.bundle_js
+                .as_ref()
+                .and_then(|b| b.parent())
+                .map(|dir| dir.join("snapshot.bin"))
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|e| e.parent().map(|d| d.join("keel-base.snapshot")))
+                        .filter(|p| p.exists())
+                })
+        };
+
+        let mut js = if let Some(ref snap_path) = resolved_snapshot {
+            let bytes = std::fs::read(snap_path)
+                .map_err(|e| format!("failed to read snapshot {}: {e}", snap_path.display()))?;
+            V8Runtime::from_snapshot_owned(bytes, &mut dom, width, height, args.dpr)?
+        } else {
+            V8Runtime::new(&mut dom, width, height, args.dpr)?
+        };
         let v8_boot_ms = t_v8.elapsed().as_secs_f64() * 1000.0;
 
         let t_eval = Instant::now();
@@ -140,6 +174,7 @@ impl KeelEngine {
         }
 
         let last_gen = dom.generation;
+        let used_snapshot = resolved_snapshot.is_some();
         let metrics = BootMetrics {
             css_parse_ms,
             v8_boot_ms,
@@ -147,6 +182,7 @@ impl KeelEngine {
             style_ms,
             layout_ms,
             total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+            used_snapshot,
         };
         Ok((
             Self {
@@ -260,6 +296,7 @@ struct BootMetrics {
     style_ms: f64,
     layout_ms: f64,
     total_ms: f64,
+    used_snapshot: bool,
 }
 
 fn create_headless_gpu() -> (wgpu::Device, wgpu::Queue) {
@@ -277,10 +314,6 @@ fn create_headless_gpu() -> (wgpu::Device, wgpu::Queue) {
 
 fn run_headless(args: &CliArgs) -> Result<(), String> {
     let (mut engine, m) = KeelEngine::boot(args)?;
-    let t_gpu_init = Instant::now();
-    let (device, queue) = create_headless_gpu();
-    let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-    let gpu_init_ms = t_gpu_init.elapsed().as_secs_f64() * 1000.0;
 
     for action in &args.actions {
         match action {
@@ -306,47 +339,73 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
         }
     }
 
-    let t_scene = Instant::now();
-    let scene = renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
-    let scene_ms = t_scene.elapsed().as_secs_f64() * 1000.0;
+    let need_gpu = args.offscreen.is_some() || args.bench;
+    let mut gpu_init_ms = 0.0;
+    let mut scene_ms = 0.0;
+    let mut render_ms = 0.0;
+    let mut quad_count = 0usize;
+    let mut glyph_count = 0usize;
+    let mut draw_calls = 0usize;
+    let mut renderer_opt = None;
 
-    let t_png = Instant::now();
-    if let Some(ref png_path) = args.offscreen {
-        renderer.render_offscreen_png(
-            &device,
-            &queue,
-            &scene,
-            args.width,
-            args.height,
-            engine.dpr,
-            png_path,
-        )?;
+    if need_gpu {
+        let t_gpu_init = Instant::now();
+        let (device, queue) = create_headless_gpu();
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        gpu_init_ms = t_gpu_init.elapsed().as_secs_f64() * 1000.0;
+
+        let t_scene = Instant::now();
+        let scene = renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
+        scene_ms = t_scene.elapsed().as_secs_f64() * 1000.0;
+
+        let t_png = Instant::now();
+        if let Some(ref png_path) = args.offscreen {
+            renderer.render_offscreen_png(
+                &device,
+                &queue,
+                &scene,
+                args.width,
+                args.height,
+                engine.dpr,
+                png_path,
+            )?;
+        }
+        render_ms = t_png.elapsed().as_secs_f64() * 1000.0;
+
+        quad_count = scene.quads.len();
+        glyph_count = scene.glyphs.len();
+        draw_calls = scene
+            .batches
+            .iter()
+            .map(|b| {
+                usize::from(b.quad_end > b.quad_start) + usize::from(b.glyph_end > b.glyph_start)
+            })
+            .sum();
+        renderer_opt = Some(renderer);
     }
-    let render_ms = t_png.elapsed().as_secs_f64() * 1000.0;
 
-    let draw_calls: usize = scene
-        .batches
-        .iter()
-        .map(|b| {
-            usize::from(b.quad_end > b.quad_start) + usize::from(b.glyph_end > b.glyph_start)
-        })
-        .sum();
     println!("=== Keel Boot & Frame Metrics ===");
-    println!("  DOM nodes     : {}", engine.dom.nodes.len());
     println!(
-        "  GPU instances : {} quads, {} glyphs ({} draw calls)",
-        scene.quads.len(),
-        scene.glyphs.len(),
-        draw_calls
+        "  V8 Snapshot   : {}",
+        if m.used_snapshot { "enabled" } else { "disabled" }
     );
+    println!("  DOM nodes     : {}", engine.dom.nodes.len());
+    if need_gpu {
+        println!(
+            "  GPU instances : {} quads, {} glyphs ({} draw calls)",
+            quad_count, glyph_count, draw_calls
+        );
+    }
     println!("  CSS parse     : {:.2} ms", m.css_parse_ms);
     println!("  V8 boot+DOM   : {:.2} ms", m.v8_boot_ms);
     println!("  React eval    : {:.2} ms", m.js_eval_ms);
     println!("  Stylo resolve : {:.2} ms", m.style_ms);
     println!("  Taffy+Parley  : {:.2} ms", m.layout_ms);
-    println!("  GPU init      : {:.2} ms", gpu_init_ms);
-    println!("  Scene build   : {:.2} ms", scene_ms);
-    println!("  Offscreen PNG : {:.2} ms", render_ms);
+    if need_gpu {
+        println!("  GPU init      : {:.2} ms", gpu_init_ms);
+        println!("  Scene build   : {:.2} ms", scene_ms);
+        println!("  Offscreen PNG : {:.2} ms", render_ms);
+    }
     println!("  Total (no GPU): {:.2} ms", m.total_ms);
 
     if let Some(counter) = engine.dom.get_element_by_id("counter-value") {
@@ -354,7 +413,10 @@ fn run_headless(args: &CliArgs) -> Result<(), String> {
     }
 
     if args.bench {
-        if let Some(btn) = engine.dom.get_element_by_id("btn-increment") {
+        if let (Some(btn), Some(renderer)) = (
+            engine.dom.get_element_by_id("btn-increment"),
+            renderer_opt.as_mut(),
+        ) {
             let r = engine.dom.get_bounding_client_rect(btn);
             let cx = r.x + r.width * 0.5;
             let cy = r.y + r.height * 0.5;
@@ -605,7 +667,7 @@ impl ApplicationHandler for WindowedApp {
 
 fn main() {
     let args = parse_args();
-    if args.offscreen.is_some() || args.bench {
+    if args.offscreen.is_some() || args.bench || args.headless {
         if let Err(e) = run_headless(&args) {
             eprintln!("[keel] error: {e}");
             std::process::exit(1);

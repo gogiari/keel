@@ -1,3 +1,4 @@
+pub mod reclaim;
 pub mod stylo_impl;
 
 use serde::Serialize;
@@ -25,6 +26,8 @@ pub const FLAG_HANDLED_SNAPSHOT: u32 = 1 << 2;
 pub const FLAG_IN_DOCUMENT: u32 = 1 << 3;
 pub const FLAG_MAY_HAVE_ANIMATIONS: u32 = 1 << 4;
 pub const FLAG_HAS_STYLO_DATA: u32 = 1 << 5;
+pub const FLAG_HAS_JS_WRAPPER: u32 = 1 << 6;
+pub const FLAG_IS_SVG: u32 = 1 << 7;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Rect {
@@ -262,9 +265,17 @@ impl Dom {
     }
 
     pub fn create_element(&mut self, tag: &str) -> NodeId {
+        self.create_element_ns(tag, false)
+    }
+
+    pub fn create_element_ns(&mut self, tag: &str, is_svg: bool) -> NodeId {
         let entry = self.nodes.vacant_entry();
         let id = entry.key();
-        entry.insert(Node::new(id, NodeKind::Element(ElementNode::new(tag))));
+        let node = Node::new(id, NodeKind::Element(ElementNode::new(tag)));
+        if is_svg {
+            node.set_flag(FLAG_IS_SVG);
+        }
+        entry.insert(node);
         self.bump();
         id
     }
@@ -526,25 +537,132 @@ impl Dom {
             .and_then(|e| e.get_attr(name))
     }
 
+    #[inline]
+    pub fn has_attribute(&self, id: NodeId, name: &str) -> bool {
+        self.get_attribute(id, name).is_some()
+    }
+
+    #[inline]
+    pub fn has_attributes(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id)
+            .and_then(|n| n.as_element())
+            .is_some_and(|e| !e.attrs.is_empty())
+    }
+
+    pub fn attribute_names(&self, id: NodeId) -> Vec<&str> {
+        self.nodes
+            .get(id)
+            .and_then(|n| n.as_element())
+            .map(|e| e.attrs.iter().map(|a| a.raw_name.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn tag_name(&self, id: NodeId) -> Option<&str> {
+        self.nodes
+            .get(id)
+            .and_then(|n| n.as_element())
+            .map(|e| e.raw_tag.as_str())
+    }
+
+    #[inline]
+    pub fn input_value(&self, id: NodeId) -> &str {
+        self.nodes
+            .get(id)
+            .and_then(|n| n.as_element())
+            .map(|e| e.input_value.as_str())
+            .unwrap_or("")
+    }
+
+    #[inline]
+    pub fn node_type(&self, id: NodeId) -> u32 {
+        match self.nodes.get(id).map(|n| &n.kind) {
+            Some(NodeKind::Element(_)) => 1,
+            Some(NodeKind::Text(_)) => 3,
+            Some(NodeKind::Comment(_)) => 8,
+            Some(NodeKind::Document) => 9,
+            None => 0,
+        }
+    }
+
+    #[inline]
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.parent)
+    }
+
+    #[inline]
+    pub fn first_child_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.children.first().copied())
+    }
+
+    #[inline]
+    pub fn last_child_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.children.last().copied())
+    }
+
+    #[inline]
+    pub fn prev_sibling_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.prev_sibling)
+    }
+
+    #[inline]
+    pub fn next_sibling_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.next_sibling)
+    }
+
+    #[inline]
+    pub fn child_count(&self, id: NodeId) -> usize {
+        self.nodes.get(id).map(|n| n.children.len()).unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|n| n.flag(FLAG_IN_DOCUMENT))
+    }
+
+    #[inline]
+    pub fn is_svg(&self, id: NodeId) -> bool {
+        self.nodes.get(id).is_some_and(|n| n.flag(FLAG_IS_SVG))
+    }
+
+    pub fn node_text(&self, id: NodeId) -> String {
+        let Some(node) = self.nodes.get(id) else {
+            return String::new();
+        };
+        match &node.kind {
+            NodeKind::Text(s) | NodeKind::Comment(s) => s.clone(),
+            NodeKind::Element(_) | NodeKind::Document => self.collect_text(id),
+        }
+    }
+
     pub fn set_text(&mut self, id: NodeId, text: &str) {
         let Some(node) = self.nodes.get_mut(id) else {
             return;
         };
         let parent = node.parent;
         match &mut node.kind {
-            NodeKind::Text(s) => {
+            NodeKind::Text(s) | NodeKind::Comment(s) => {
                 *s = text.to_string();
             }
             NodeKind::Element(_) => {
                 // Element.textContent = ... replaces children with a single text node.
                 let old_children = std::mem::take(&mut node.children);
                 for c in old_children {
+                    if let Some(active) = self.active_element {
+                        if self.contains(c, active) {
+                            self.set_focus(None);
+                        }
+                    }
                     if let Some(cn) = self.nodes.get_mut(c) {
                         cn.parent = None;
                         cn.prev_sibling = None;
                         cn.next_sibling = None;
                     }
                     self.set_in_document_recursive(c, false);
+                    self.reclaim_if_detached(c);
                 }
                 if !text.is_empty() {
                     let t = self.create_text(text);

@@ -1,9 +1,20 @@
+pub mod fast_api;
+pub mod snapshot;
+
+use crate::fast_api::*;
+use crate::snapshot::{THREAD_LIVE_ISOLATES, V8_PROCESS_LOCK, external_references};
 use keel_dom::{Dom, NodeId};
 use keel_layout::{TextContext, layout_document};
 use keel_style::StyleEngine;
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::Once;
+use std::sync::{Once, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
+
+pub use fast_api::fast_api_call_count;
+pub use snapshot::{
+    create_base_snapshot, create_snapshot_with_optional_vendor, extend_snapshot,
+};
 
 pub const DOM_PRELUDE_JS: &str = include_str!("../../../packages/runtime-js/src/dom-prelude.js");
 
@@ -67,19 +78,19 @@ pub trait JsRuntime {
     fn take_logs(&mut self) -> Vec<(i32, String)>;
 }
 
-struct HostSlot {
-    dom: Cell<*mut Dom>,
-    style: Cell<*mut StyleEngine>,
-    text: Cell<*mut TextContext>,
-    viewport_w: Cell<f32>,
-    viewport_h: Cell<f32>,
-    last_layout_gen: Cell<u64>,
-    start: Instant,
-    logs: std::cell::RefCell<Vec<(i32, String)>>,
+pub(crate) struct HostSlot {
+    pub(crate) dom: Cell<*mut Dom>,
+    pub(crate) style: Cell<*mut StyleEngine>,
+    pub(crate) text: Cell<*mut TextContext>,
+    pub(crate) viewport_w: Cell<f32>,
+    pub(crate) viewport_h: Cell<f32>,
+    pub(crate) last_layout_gen: Cell<u64>,
+    pub(crate) start: Instant,
+    pub(crate) logs: std::cell::RefCell<Vec<(i32, String)>>,
 }
 
 impl HostSlot {
-    fn new(width: f32, height: f32) -> Self {
+    pub(crate) fn new(width: f32, height: f32) -> Self {
         Self {
             dom: Cell::new(std::ptr::null_mut()),
             style: Cell::new(std::ptr::null_mut()),
@@ -92,7 +103,7 @@ impl HostSlot {
         }
     }
 
-    fn with_dom<R>(&self, f: impl FnOnce(&mut Dom) -> R) -> R {
+    pub(crate) fn with_dom<R>(&self, f: impl FnOnce(&mut Dom) -> R) -> R {
         let ptr = self.dom.get();
         assert!(!ptr.is_null(), "keel host DOM pointer not bound");
         // SAFETY: `V8Runtime::with_bound_dom` binds a live `&mut Dom` exclusively for the
@@ -102,7 +113,7 @@ impl HostSlot {
 
     /// Synchronously resolves Stylo styles and Taffy+Parley layout when JS queries
     /// layout-dependent values (`getBoundingClientRect`, `getComputedStyle`) after DOM mutations.
-    fn ensure_layout_fresh(&self) {
+    pub(crate) fn ensure_layout_fresh(&self) {
         let dom_ptr = self.dom.get();
         let style_ptr = self.style.get();
         let text_ptr = self.text.get();
@@ -124,14 +135,54 @@ impl HostSlot {
     }
 }
 
+/// Coordinates V8's process-wide shared `ReadOnlyHeap` across isolates:
+/// - Default-snapshot isolates (`V8Runtime::new`) share a read lock.
+/// - Custom-snapshot isolates (`V8Runtime::from_snapshot*`) and `SnapshotCreator`
+///   take an exclusive write lock so V8 never mixes incompatible `ReadOnlyHeap`s
+///   from different snapshots within the same process.
+enum IsolateProcessGuard {
+    Shared(#[allow(dead_code)] RwLockReadGuard<'static, ()>),
+    Exclusive(#[allow(dead_code)] RwLockWriteGuard<'static, ()>),
+}
+
+impl IsolateProcessGuard {
+    fn shared() -> Self {
+        let guard = V8_PROCESS_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        THREAD_LIVE_ISOLATES.with(|c| c.set(c.get() + 1));
+        Self::Shared(guard)
+    }
+
+    fn exclusive() -> Result<Self, String> {
+        if THREAD_LIVE_ISOLATES.with(|c| c.get()) > 0 {
+            return Err(
+                "Cannot boot a custom-snapshot V8Runtime while another V8Runtime is alive on the same thread"
+                    .to_string(),
+            );
+        }
+        let guard = V8_PROCESS_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        THREAD_LIVE_ISOLATES.with(|c| c.set(c.get() + 1));
+        Ok(Self::Exclusive(guard))
+    }
+}
+
+impl Drop for IsolateProcessGuard {
+    fn drop(&mut self) {
+        THREAD_LIVE_ISOLATES.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 pub struct V8Runtime {
-    isolate: v8::OwnedIsolate,
+    // Field drop order matters: drop `context` before `isolate`, and release `_process_guard`
+    // only after `isolate` is fully disposed.
     context: v8::Global<v8::Context>,
+    isolate: v8::OwnedIsolate,
+    _process_guard: IsolateProcessGuard,
 }
 
 impl V8Runtime {
     pub fn new(dom: &mut Dom, width: f32, height: f32, dpr: f32) -> Result<Self, String> {
         init_v8_once();
+        let process_guard = IsolateProcessGuard::shared();
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_slot(HostSlot::new(width, height));
 
@@ -139,32 +190,32 @@ impl V8Runtime {
             v8::scope!(let handle_scope, &mut isolate);
             let ctx = v8::Context::new(handle_scope, Default::default());
             let scope = &mut v8::ContextScope::new(handle_scope, ctx);
-            install_host_bindings(scope, dom, width, height, dpr);
+            install_host_bindings(scope);
             v8::Global::new(scope, ctx)
         };
 
-        let mut rt = Self { isolate, context };
+        let mut rt = Self {
+            context,
+            isolate,
+            _process_guard: process_guard,
+        };
         rt.eval(dom, DOM_PRELUDE_JS, "keel://dom-prelude.js")?;
+        rt.boot_document(dom, width, height, dpr)?;
         Ok(rt)
     }
 
-    /// Creates a reusable V8 Startup Snapshot pre-evaluating arbitrary JS (e.g., vendor/React).
-    pub fn create_snapshot(script: &str) -> Result<Vec<u8>, String> {
-        init_v8_once();
-        let mut creator = v8::Isolate::snapshot_creator(None, None);
-        {
-            v8::scope!(let handle_scope, &mut creator);
-            let ctx = v8::Context::new(handle_scope, Default::default());
-            let scope = &mut v8::ContextScope::new(handle_scope, ctx);
-            eval_in_scope(scope, script, "keel://snapshot.js")?;
-            scope.set_default_context(ctx);
+    /// Creates a reusable V8 Startup Snapshot with `__keel` host bindings + `dom-prelude.js`
+    /// and optionally pre-evaluates an additional script (e.g., vendor/React).
+    pub fn create_snapshot(extra_script: &str) -> Result<Vec<u8>, String> {
+        if extra_script.trim().is_empty() {
+            create_base_snapshot()
+        } else {
+            create_snapshot_with_optional_vendor(Some((extra_script, "keel://snapshot-extra.js")))
         }
-        let blob = creator
-            .create_blob(v8::FunctionCodeHandling::Keep)
-            .ok_or_else(|| "Failed to create V8 startup snapshot".to_string())?;
-        Ok(blob.to_vec())
     }
 
+    /// Boots a `V8Runtime` directly from a static Keel V8 Startup Snapshot blob without
+    /// re-parsing or re-evaluating `dom-prelude.js`.
     pub fn from_snapshot(
         snapshot: &'static [u8],
         dom: &mut Dom,
@@ -172,20 +223,115 @@ impl V8Runtime {
         height: f32,
         dpr: f32,
     ) -> Result<Self, String> {
+        Self::from_startup_data(snapshot.into(), dom, width, height, dpr)
+    }
+
+    /// Boots a `V8Runtime` from an owned snapshot byte vector (e.g., loaded from disk).
+    pub fn from_snapshot_owned(
+        snapshot: Vec<u8>,
+        dom: &mut Dom,
+        width: f32,
+        height: f32,
+        dpr: f32,
+    ) -> Result<Self, String> {
+        Self::from_startup_data(snapshot.into(), dom, width, height, dpr)
+    }
+
+    fn from_startup_data(
+        snapshot: v8::StartupData,
+        dom: &mut Dom,
+        width: f32,
+        height: f32,
+        dpr: f32,
+    ) -> Result<Self, String> {
         init_v8_once();
-        let params = v8::CreateParams::default().snapshot_blob(snapshot.into());
+        let process_guard = IsolateProcessGuard::exclusive()?;
+        let params = v8::CreateParams::default()
+            .external_references(Cow::Borrowed(external_references()))
+            .snapshot_blob(snapshot);
         let mut isolate = v8::Isolate::new(params);
         isolate.set_slot(HostSlot::new(width, height));
         let context = {
             v8::scope!(let handle_scope, &mut isolate);
             let ctx = v8::Context::new(handle_scope, Default::default());
-            let scope = &mut v8::ContextScope::new(handle_scope, ctx);
-            install_host_bindings(scope, dom, width, height, dpr);
-            v8::Global::new(scope, ctx)
+            v8::Global::new(handle_scope, ctx)
         };
-        let mut rt = Self { isolate, context };
-        rt.eval(dom, DOM_PRELUDE_JS, "keel://dom-prelude.js")?;
+        let mut rt = Self {
+            context,
+            isolate,
+            _process_guard: process_guard,
+        };
+        // Zero JS parse/compile of `dom-prelude.js` — only wire live Document root IDs & viewport.
+        rt.boot_document(dom, width, height, dpr)?;
         Ok(rt)
+    }
+
+    fn boot_document(
+        &mut self,
+        dom: &mut Dom,
+        width: f32,
+        height: f32,
+        dpr: f32,
+    ) -> Result<(), String> {
+        let doc_id = dom.doc_id as u32;
+        let html_id = dom.html_id as u32;
+        let head_id = dom.head_id as u32;
+        let body_id = dom.body_id as u32;
+        self.with_bound_dom(dom, |scope| {
+            let global = scope.get_current_context().global(scope);
+            let key = v8::String::new(scope, "__keelBootDocument").unwrap();
+            let func = global
+                .get(scope, key.into())
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                .ok_or_else(|| "__keelBootDocument missing from context/snapshot".to_string())?;
+            v8::tc_scope!(let tc, scope);
+            let args = [
+                v8::Integer::new_from_unsigned(tc, doc_id).into(),
+                v8::Integer::new_from_unsigned(tc, html_id).into(),
+                v8::Integer::new_from_unsigned(tc, head_id).into(),
+                v8::Integer::new_from_unsigned(tc, body_id).into(),
+                v8::Number::new(tc, width as f64).into(),
+                v8::Number::new(tc, height as f64).into(),
+                v8::Number::new(tc, dpr as f64).into(),
+            ];
+            let recv = v8::undefined(tc).into();
+            if func.call(tc, recv, &args).is_none() {
+                return Err(format_tc_error(tc));
+            }
+            Ok(())
+        })
+    }
+
+    /// Triggers a full V8 garbage collection and drains `FinalizationRegistry` cleanup callbacks
+    /// with the live `Dom` bound so detached unreferenced nodes are reclaimed from `Slab<Node>`.
+    pub fn collect_garbage(&mut self, dom: &mut Dom) {
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.dom.set(dom as *mut Dom);
+        }
+        let platform = v8::V8::get_current_platform();
+        // Clear ECMAScript KeepDuringJob set so WeakRefs created in prior turns become collectible.
+        self.isolate.clear_kept_objects();
+        self.isolate.low_memory_notification();
+        {
+            v8::scope!(let handle_scope, &mut self.isolate);
+            let ctx = v8::Local::new(handle_scope, &self.context);
+            let scope = &mut v8::ContextScope::new(handle_scope, ctx);
+            while v8::Platform::pump_message_loop(&platform, scope, false) {}
+            scope.perform_microtask_checkpoint();
+        }
+        // Second GC + message loop pump ensures FinalizationRegistry callbacks queued by GC execute.
+        self.isolate.clear_kept_objects();
+        self.isolate.low_memory_notification();
+        {
+            v8::scope!(let handle_scope, &mut self.isolate);
+            let ctx = v8::Local::new(handle_scope, &self.context);
+            let scope = &mut v8::ContextScope::new(handle_scope, ctx);
+            while v8::Platform::pump_message_loop(&platform, scope, false) {}
+            scope.perform_microtask_checkpoint();
+        }
+        if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
+            slot.dom.set(std::ptr::null_mut());
+        }
     }
 
     /// Temporarily binds `StyleEngine` and `TextContext` so synchronous JS queries
@@ -226,14 +372,18 @@ impl V8Runtime {
         if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
             slot.dom.set(dom as *mut Dom);
         }
+        let platform = v8::V8::get_current_platform();
         let result = {
             v8::scope!(let handle_scope, &mut self.isolate);
             let ctx = v8::Local::new(handle_scope, &self.context);
             let scope = &mut v8::ContextScope::new(handle_scope, ctx);
             let res = f(scope);
             scope.perform_microtask_checkpoint();
+            while v8::Platform::pump_message_loop(&platform, scope, false) {}
+            scope.perform_microtask_checkpoint();
             res
         };
+        self.isolate.clear_kept_objects();
         if let Some(slot) = self.isolate.get_slot::<HostSlot>() {
             slot.dom.set(std::ptr::null_mut());
         }
@@ -420,7 +570,7 @@ impl JsRuntime for V8Runtime {
     }
 }
 
-fn eval_in_scope(
+pub(crate) fn eval_in_scope(
     scope: &mut v8::PinScope<'_, '_>,
     code: &str,
     filename: &str,
@@ -466,112 +616,159 @@ fn format_tc_error(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleSco
     "Unknown JS error".to_string()
 }
 
-fn set_fn(
+fn set_fast_fn(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<v8::Object>,
+    name: &str,
+    cb: impl v8::MapFnTo<v8::FunctionCallback>,
+    overloads: &'static [v8::fast_api::CFunction],
+) {
+    let key = v8::String::new(scope, name).unwrap();
+    let tmpl = v8::FunctionTemplate::builder(cb).build_fast(scope, overloads);
+    let func = tmpl.get_function(scope).unwrap();
+    obj.set(scope, key.into(), func.into());
+}
+
+fn set_slow_fn(
     scope: &mut v8::PinScope<'_, '_>,
     obj: v8::Local<v8::Object>,
     name: &str,
     cb: impl v8::MapFnTo<v8::FunctionCallback>,
 ) {
     let key = v8::String::new(scope, name).unwrap();
-    let func = v8::Function::new(scope, cb).unwrap();
+    let tmpl = v8::FunctionTemplate::builder(cb).build(scope);
+    let func = tmpl.get_function(scope).unwrap();
     obj.set(scope, key.into(), func.into());
 }
 
-fn set_num(scope: &mut v8::PinScope<'_, '_>, obj: v8::Local<v8::Object>, name: &str, val: f64) {
-    let key = v8::String::new(scope, name).unwrap();
-    let num = v8::Number::new(scope, val);
-    obj.set(scope, key.into(), num.into());
-}
-
-fn install_host_bindings(
-    scope: &mut v8::PinScope<'_, '_>,
-    dom: &Dom,
-    width: f32,
-    height: f32,
-    dpr: f32,
-) {
+/// Installs all snapshot-safe `__keel` host `FunctionTemplate` bindings onto `globalThis.__keel`.
+/// Note: Does NOT access `Dom` or `HostSlot`, so this runs identically inside `SnapshotCreator`.
+pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     let host = v8::Object::new(scope);
-    set_num(scope, host, "docId", dom.doc_id as f64);
-    set_num(scope, host, "htmlId", dom.html_id as f64);
-    set_num(scope, host, "headId", dom.head_id as f64);
-    set_num(scope, host, "bodyId", dom.body_id as f64);
-    set_num(scope, host, "viewportWidth", width as f64);
-    set_num(scope, host, "viewportHeight", height as f64);
-    set_num(scope, host, "dpr", dpr as f64);
 
-    set_fn(scope, host, "createElement", cb_create_element);
-    set_fn(scope, host, "createText", cb_create_text);
-    set_fn(scope, host, "createComment", cb_create_comment);
-    set_fn(scope, host, "insertBefore", cb_insert_before);
-    set_fn(scope, host, "removeChild", cb_remove_child);
-    set_fn(scope, host, "setAttribute", cb_set_attribute);
-    set_fn(scope, host, "removeAttribute", cb_remove_attribute);
-    set_fn(scope, host, "setText", cb_set_text);
-    set_fn(scope, host, "setInputValue", cb_set_input_value);
-    set_fn(scope, host, "getElementById", cb_get_element_by_id);
-    set_fn(scope, host, "getRectX", cb_get_rect_x);
-    set_fn(scope, host, "getRectY", cb_get_rect_y);
-    set_fn(scope, host, "getRectW", cb_get_rect_w);
-    set_fn(scope, host, "getRectH", cb_get_rect_h);
-    set_fn(scope, host, "getComputedStyle", cb_get_computed_style);
-    set_fn(scope, host, "setFocus", cb_set_focus);
-    set_fn(scope, host, "getActiveElement", cb_get_active_element);
-    set_fn(scope, host, "isFocusable", cb_is_focusable);
-    set_fn(scope, host, "nextTabTarget", cb_next_tab_target);
-    set_fn(
+    // Tier 2: SeqOneByteString Fast API bindings
+    set_fast_fn(scope, host, "createElement", cb_create_element, &OVERLOADS_CREATE_ELEMENT.0);
+    set_fast_fn(scope, host, "createElementNS", cb_create_element_ns, &OVERLOADS_CREATE_ELEMENT_NS.0);
+    set_fast_fn(scope, host, "createText", cb_create_text, &OVERLOADS_CREATE_TEXT.0);
+    set_fast_fn(scope, host, "createComment", cb_create_comment, &OVERLOADS_CREATE_COMMENT.0);
+    set_fast_fn(scope, host, "setAttribute", cb_set_attribute, &OVERLOADS_SET_ATTRIBUTE.0);
+    set_fast_fn(scope, host, "removeAttribute", cb_remove_attribute, &OVERLOADS_REMOVE_ATTRIBUTE.0);
+    set_fast_fn(scope, host, "hasAttribute", cb_has_attribute, &OVERLOADS_HAS_ATTRIBUTE.0);
+    set_fast_fn(scope, host, "setText", cb_set_text, &OVERLOADS_SET_TEXT.0);
+    set_fast_fn(scope, host, "setInputValue", cb_set_input_value, &OVERLOADS_SET_INPUT_VALUE.0);
+    set_fast_fn(scope, host, "getElementById", cb_get_element_by_id, &OVERLOADS_GET_ELEMENT_BY_ID.0);
+
+    // Tier 1: numeric Fast API bindings
+    set_fast_fn(scope, host, "insertBefore", cb_insert_before, &OVERLOADS_INSERT_BEFORE.0);
+    set_fast_fn(scope, host, "removeChild", cb_remove_child, &OVERLOADS_REMOVE_CHILD.0);
+    set_fast_fn(scope, host, "getRectX", cb_get_rect_x, &OVERLOADS_GET_RECT_X.0);
+    set_fast_fn(scope, host, "getRectY", cb_get_rect_y, &OVERLOADS_GET_RECT_Y.0);
+    set_fast_fn(scope, host, "getRectW", cb_get_rect_w, &OVERLOADS_GET_RECT_W.0);
+    set_fast_fn(scope, host, "getRectH", cb_get_rect_h, &OVERLOADS_GET_RECT_H.0);
+    set_fast_fn(scope, host, "setFocus", cb_set_focus, &OVERLOADS_SET_FOCUS.0);
+    set_fast_fn(scope, host, "getActiveElement", cb_get_active_element, &OVERLOADS_GET_ACTIVE_ELEMENT.0);
+    set_fast_fn(scope, host, "isFocusable", cb_is_focusable, &OVERLOADS_IS_FOCUSABLE.0);
+    set_fast_fn(scope, host, "nextTabTarget", cb_next_tab_target, &OVERLOADS_NEXT_TAB_TARGET.0);
+    set_fast_fn(
         scope,
         host,
         "compareDocumentPosition",
         cb_compare_document_position,
+        &OVERLOADS_COMPARE_DOCUMENT_POSITION.0,
     );
-    set_fn(scope, host, "nowMs", cb_now_ms);
-    set_fn(scope, host, "log", cb_log);
+    set_fast_fn(scope, host, "nowMs", cb_now_ms, &OVERLOADS_NOW_MS.0);
+
+    // Lazy wrapper tree/lifecycle Fast API bindings
+    set_fast_fn(scope, host, "getParent", cb_get_parent, &OVERLOADS_GET_PARENT.0);
+    set_fast_fn(scope, host, "getFirstChild", cb_get_first_child, &OVERLOADS_GET_FIRST_CHILD.0);
+    set_fast_fn(scope, host, "getLastChild", cb_get_last_child, &OVERLOADS_GET_LAST_CHILD.0);
+    set_fast_fn(scope, host, "getNextSibling", cb_get_next_sibling, &OVERLOADS_GET_NEXT_SIBLING.0);
+    set_fast_fn(scope, host, "getPrevSibling", cb_get_prev_sibling, &OVERLOADS_GET_PREV_SIBLING.0);
+    set_fast_fn(scope, host, "getNodeType", cb_get_node_type, &OVERLOADS_GET_NODE_TYPE.0);
+    set_fast_fn(scope, host, "getChildCount", cb_get_child_count, &OVERLOADS_GET_CHILD_COUNT.0);
+    set_fast_fn(scope, host, "isConnected", cb_is_connected, &OVERLOADS_IS_CONNECTED.0);
+    set_fast_fn(scope, host, "contains", cb_contains, &OVERLOADS_CONTAINS.0);
+    set_fast_fn(scope, host, "isSvg", cb_is_svg, &OVERLOADS_IS_SVG.0);
+    set_fast_fn(scope, host, "hasAttributes", cb_has_attributes, &OVERLOADS_HAS_ATTRIBUTES.0);
+    set_fast_fn(scope, host, "markWrapped", cb_mark_wrapped, &OVERLOADS_MARK_WRAPPED.0);
+    set_fast_fn(scope, host, "onWrapperGc", cb_on_wrapper_gc, &OVERLOADS_ON_WRAPPER_GC.0);
+
+    // Slow-only string/array/log bindings (zero JSON)
+    set_slow_fn(scope, host, "getComputedStyle", cb_get_computed_style);
+    set_slow_fn(scope, host, "getAttribute", cb_get_attribute);
+    set_slow_fn(scope, host, "getAttributeNames", cb_get_attribute_names);
+    set_slow_fn(scope, host, "getTagName", cb_get_tag_name);
+    set_slow_fn(scope, host, "getText", cb_get_text);
+    set_slow_fn(scope, host, "getInputValue", cb_get_input_value);
+    set_slow_fn(scope, host, "log", cb_log);
 
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, "__keel").unwrap();
     global.set(scope, key.into(), host.into());
 }
 
-fn cb_create_element(
+// ============================================================================
+// Slow FunctionCallback implementations (fallbacks & string-returning getters)
+// ============================================================================
+
+pub(crate) fn cb_create_element(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let tag = args.get(0).to_rust_string_lossy(scope);
-    let id = scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| dom.create_element(&tag));
-    rv.set(v8::Number::new(scope, id as f64).into());
+    let id = scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        let id = dom.create_element(&tag);
+        dom.mark_js_wrapped(id);
+        id
+    });
+    rv.set_uint32(id as u32);
 }
 
-fn cb_create_text(
+pub(crate) fn cb_create_element_ns(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let tag = args.get(0).to_rust_string_lossy(scope);
+    let is_svg = args.get(1).boolean_value(scope);
+    let id = scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        let id = dom.create_element_ns(&tag, is_svg);
+        dom.mark_js_wrapped(id);
+        id
+    });
+    rv.set_uint32(id as u32);
+}
+
+pub(crate) fn cb_create_text(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let text = args.get(0).to_rust_string_lossy(scope);
-    let id = scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| dom.create_text(&text));
-    rv.set(v8::Number::new(scope, id as f64).into());
+    let id = scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        let id = dom.create_text(&text);
+        dom.mark_js_wrapped(id);
+        id
+    });
+    rv.set_uint32(id as u32);
 }
 
-fn cb_create_comment(
+pub(crate) fn cb_create_comment(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
     let text = args.get(0).to_rust_string_lossy(scope);
-    let id = scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| dom.create_comment(&text));
-    rv.set(v8::Number::new(scope, id as f64).into());
+    let id = scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        let id = dom.create_comment(&text);
+        dom.mark_js_wrapped(id);
+        id
+    });
+    rv.set_uint32(id as u32);
 }
 
-fn cb_insert_before(
+pub(crate) fn cb_insert_before(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -584,15 +781,12 @@ fn cb_insert_before(
     } else {
         None
     };
-    scope
-        .get_slot::<HostSlot>()
-        .unwrap()
-        .with_dom(|dom| {
-            dom.insert_before(parent, child, reference);
-        });
+    scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        dom.insert_before(parent, child, reference);
+    });
 }
 
-fn cb_remove_child(
+pub(crate) fn cb_remove_child(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -604,7 +798,7 @@ fn cb_remove_child(
     });
 }
 
-fn cb_set_attribute(
+pub(crate) fn cb_set_attribute(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -617,7 +811,7 @@ fn cb_set_attribute(
     });
 }
 
-fn cb_remove_attribute(
+pub(crate) fn cb_remove_attribute(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -629,7 +823,34 @@ fn cb_remove_attribute(
     });
 }
 
-fn cb_set_text(
+pub(crate) fn cb_has_attribute(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let name = args.get(1).to_rust_string_lossy(scope);
+    let has = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.has_attribute(id, &name));
+    rv.set_bool(has);
+}
+
+pub(crate) fn cb_has_attributes(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let has = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.has_attributes(id));
+    rv.set_bool(has);
+}
+
+pub(crate) fn cb_set_text(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -641,7 +862,7 @@ fn cb_set_text(
     });
 }
 
-fn cb_set_input_value(
+pub(crate) fn cb_set_input_value(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -657,7 +878,7 @@ fn cb_set_input_value(
     });
 }
 
-fn cb_get_element_by_id(
+pub(crate) fn cb_get_element_by_id(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -668,10 +889,10 @@ fn cb_get_element_by_id(
         .unwrap()
         .with_dom(|dom| dom.get_element_by_id(&target));
     let val = found.map(|id| id as i32).unwrap_or(-1);
-    rv.set(v8::Integer::new(scope, val).into());
+    rv.set_int32(val);
 }
 
-fn cb_get_rect_x(
+pub(crate) fn cb_get_rect_x(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -680,10 +901,10 @@ fn cb_get_rect_x(
     let slot = scope.get_slot::<HostSlot>().unwrap();
     slot.ensure_layout_fresh();
     let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).x);
-    rv.set(v8::Number::new(scope, v as f64).into());
+    rv.set_double(v as f64);
 }
 
-fn cb_get_rect_y(
+pub(crate) fn cb_get_rect_y(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -692,10 +913,10 @@ fn cb_get_rect_y(
     let slot = scope.get_slot::<HostSlot>().unwrap();
     slot.ensure_layout_fresh();
     let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).y);
-    rv.set(v8::Number::new(scope, v as f64).into());
+    rv.set_double(v as f64);
 }
 
-fn cb_get_rect_w(
+pub(crate) fn cb_get_rect_w(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -704,10 +925,10 @@ fn cb_get_rect_w(
     let slot = scope.get_slot::<HostSlot>().unwrap();
     slot.ensure_layout_fresh();
     let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).width);
-    rv.set(v8::Number::new(scope, v as f64).into());
+    rv.set_double(v as f64);
 }
 
-fn cb_get_rect_h(
+pub(crate) fn cb_get_rect_h(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -716,10 +937,10 @@ fn cb_get_rect_h(
     let slot = scope.get_slot::<HostSlot>().unwrap();
     slot.ensure_layout_fresh();
     let v = slot.with_dom(|dom| dom.get_bounding_client_rect(id).height);
-    rv.set(v8::Number::new(scope, v as f64).into());
+    rv.set_double(v as f64);
 }
 
-fn cb_get_computed_style(
+pub(crate) fn cb_get_computed_style(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -733,7 +954,89 @@ fn cb_get_computed_style(
     rv.set(s.into());
 }
 
-fn cb_set_focus(
+pub(crate) fn cb_get_attribute(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let name = args.get(1).to_rust_string_lossy(scope);
+    let val = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.get_attribute(id, &name).map(str::to_owned));
+    match val {
+        Some(v) => {
+            let s = v8::String::new(scope, &v).unwrap();
+            rv.set(s.into());
+        }
+        None => rv.set_null(),
+    }
+}
+
+pub(crate) fn cb_get_attribute_names(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let names: Vec<String> = scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        dom.attribute_names(id)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    });
+    let arr = v8::Array::new(scope, names.len() as i32);
+    for (i, n) in names.iter().enumerate() {
+        let s = v8::String::new(scope, n).unwrap();
+        arr.set_index(scope, i as u32, s.into());
+    }
+    rv.set(arr.into());
+}
+
+pub(crate) fn cb_get_tag_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let tag = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.tag_name(id).map(str::to_owned).unwrap_or_default());
+    let s = v8::String::new(scope, &tag).unwrap();
+    rv.set(s.into());
+}
+
+pub(crate) fn cb_get_text(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let text = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.node_text(id));
+    let s = v8::String::new(scope, &text).unwrap();
+    rv.set(s.into());
+}
+
+pub(crate) fn cb_get_input_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let val = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.input_value(id).to_owned());
+    let s = v8::String::new(scope, &val).unwrap();
+    rv.set(s.into());
+}
+
+pub(crate) fn cb_set_focus(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -745,7 +1048,7 @@ fn cb_set_focus(
     });
 }
 
-fn cb_get_active_element(
+pub(crate) fn cb_get_active_element(
     scope: &mut v8::PinScope<'_, '_>,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -755,10 +1058,10 @@ fn cb_get_active_element(
         .unwrap()
         .with_dom(|dom| dom.active_element);
     let val = active.map(|id| id as i32).unwrap_or(-1);
-    rv.set(v8::Integer::new(scope, val).into());
+    rv.set_int32(val);
 }
 
-fn cb_is_focusable(
+pub(crate) fn cb_is_focusable(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -767,10 +1070,10 @@ fn cb_is_focusable(
     let slot = scope.get_slot::<HostSlot>().unwrap();
     slot.ensure_layout_fresh();
     let ok = slot.with_dom(|dom| dom.is_focusable(id));
-    rv.set(v8::Boolean::new(scope, ok).into());
+    rv.set_bool(ok);
 }
 
-fn cb_next_tab_target(
+pub(crate) fn cb_next_tab_target(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -780,10 +1083,10 @@ fn cb_next_tab_target(
     slot.ensure_layout_fresh();
     let next = slot.with_dom(|dom| dom.next_tab_target(reverse));
     let val = next.map(|id| id as i32).unwrap_or(-1);
-    rv.set(v8::Integer::new(scope, val).into());
+    rv.set_int32(val);
 }
 
-fn cb_compare_document_position(
+pub(crate) fn cb_compare_document_position(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -794,10 +1097,10 @@ fn cb_compare_document_position(
         .get_slot::<HostSlot>()
         .unwrap()
         .with_dom(|dom| dom.compare_document_position(a, b));
-    rv.set(v8::Integer::new_from_unsigned(scope, mask as u32).into());
+    rv.set_uint32(mask as u32);
 }
 
-fn cb_now_ms(
+pub(crate) fn cb_now_ms(
     scope: &mut v8::PinScope<'_, '_>,
     _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
@@ -809,10 +1112,163 @@ fn cb_now_ms(
         .elapsed()
         .as_secs_f64()
         * 1000.0;
-    rv.set(v8::Number::new(scope, ms).into());
+    rv.set_double(ms);
 }
 
-fn cb_log(
+pub(crate) fn cb_get_parent(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let p = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.parent_of(id).map(|v| v as i32).unwrap_or(-1));
+    rv.set_int32(p);
+}
+
+pub(crate) fn cb_get_first_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let c = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.first_child_of(id).map(|v| v as i32).unwrap_or(-1));
+    rv.set_int32(c);
+}
+
+pub(crate) fn cb_get_last_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let c = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.last_child_of(id).map(|v| v as i32).unwrap_or(-1));
+    rv.set_int32(c);
+}
+
+pub(crate) fn cb_get_next_sibling(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let s = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.next_sibling_of(id).map(|v| v as i32).unwrap_or(-1));
+    rv.set_int32(s);
+}
+
+pub(crate) fn cb_get_prev_sibling(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let s = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.prev_sibling_of(id).map(|v| v as i32).unwrap_or(-1));
+    rv.set_int32(s);
+}
+
+pub(crate) fn cb_get_node_type(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let nt = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.node_type(id));
+    rv.set_uint32(nt);
+}
+
+pub(crate) fn cb_get_child_count(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let count = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.child_count(id) as u32);
+    rv.set_uint32(count);
+}
+
+pub(crate) fn cb_is_connected(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let conn = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.is_connected(id));
+    rv.set_bool(conn);
+}
+
+pub(crate) fn cb_contains(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let ancestor = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let descendant = args.get(1).uint32_value(scope).unwrap_or(0) as usize;
+    let ok = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.contains(ancestor, descendant));
+    rv.set_bool(ok);
+}
+
+pub(crate) fn cb_is_svg(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let svg = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.is_svg(id));
+    rv.set_bool(svg);
+}
+
+pub(crate) fn cb_mark_wrapped(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        dom.mark_js_wrapped(id);
+    });
+}
+
+pub(crate) fn cb_on_wrapper_gc(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    scope.get_slot::<HostSlot>().unwrap().with_dom(|dom| {
+        dom.on_wrapper_gc(id);
+    });
+}
+
+pub(crate) fn cb_log(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -1034,5 +1490,206 @@ mod tests {
             summary,
             "flex;30;240px;none;true;240;120;240x120;true:1;true;b1,b2;true;true;true;stylo;b1:focus,b1:blur,b2:focusin;b2;true"
         );
+    }
+
+    #[test]
+    fn snapshot_boot_runs_without_re_evaluating_prelude() {
+        let base = create_base_snapshot().expect("create base snapshot");
+        assert!(base.len() > 10_000, "snapshot blob unexpectedly small");
+
+        {
+            let mut dom = Dom::new();
+            let mut rt =
+                V8Runtime::from_snapshot_owned(base.clone(), &mut dom, 1024.0, 768.0, 2.0).unwrap();
+
+            rt.eval(
+                &mut dom,
+                r#"
+                const el = document.createElement('section');
+                el.id = 'snap-root';
+                el.setAttribute('data-origin', 'snapshot');
+                el.textContent = 'Booted from V8 snapshot';
+                document.body.appendChild(el);
+                "#,
+                "snap_test.js",
+            )
+            .unwrap();
+
+            let id = dom.get_element_by_id("snap-root").expect("snap-root");
+            assert_eq!(dom.get_attribute(id, "data-origin"), Some("snapshot"));
+            assert_eq!(dom.collect_text(id), "Booted from V8 snapshot");
+        }
+
+        // Also verify extending base snapshot with an extra script
+        let extended = extend_snapshot(
+            base,
+            "globalThis.__VENDOR_VALUE = 42; globalThis.__VENDOR_TAG = 'prewarmed';",
+            "vendor.js",
+        )
+        .expect("extend snapshot");
+
+        let mut dom2 = Dom::new();
+        let mut rt2 = V8Runtime::from_snapshot_owned(extended, &mut dom2, 800.0, 600.0, 1.0).unwrap();
+        rt2.eval(
+            &mut dom2,
+            r#"
+            const d = document.createElement('div');
+            d.id = 'vendor-out';
+            d.textContent = globalThis.__VENDOR_TAG + ':' + globalThis.__VENDOR_VALUE + ':' + window.innerWidth;
+            document.body.appendChild(d);
+            "#,
+            "vendor_check.js",
+        )
+        .unwrap();
+        let out_id = dom2.get_element_by_id("vendor-out").expect("vendor-out");
+        assert_eq!(dom2.collect_text(out_id), "prewarmed:42:800");
+    }
+
+    #[test]
+    fn fast_api_handles_ascii_latin1_and_korean_utf16_fallback() {
+        let base = create_base_snapshot().expect("create base snapshot");
+        let mut dom = Dom::new();
+        let mut rt = V8Runtime::from_snapshot_owned(base, &mut dom, 800.0, 600.0, 1.0).unwrap();
+
+        let hits_before = fast_api_call_count();
+        rt.eval(
+            &mut dom,
+            r#"
+            // Hot function loop to trigger V8 Maglev/TurboFan Fast API calls (numeric + ASCII + Latin-1)
+            const container = document.createElement('div');
+            container.id = 'hot-box';
+            document.body.appendChild(container);
+            function runHotLoop(parent, count) {
+                let sum = 0;
+                for (let i = 0; i < count; i++) {
+                    const n = document.createElement('span');
+                    n.setAttribute('data-idx', 'v0');
+                    parent.appendChild(n);
+                    sum += __keel.getNodeType(n._id);
+                    parent.removeChild(n);
+                }
+                return sum;
+            }
+            const sum = runHotLoop(container, 12000);
+            // Latin-1 (ISO-8859-1 bytes >= 0x80)
+            const latin = document.createElement('p');
+            latin.id = 'latin-node';
+            latin.setAttribute('title', 'café naïve résumé');
+            latin.textContent = 'café naïve';
+            container.appendChild(latin);
+
+            // Korean + CJK + Emoji (UTF-16 two-byte strings -> auto fallback to slow_cb)
+            const ko = document.createElement('p');
+            ko.id = 'ko-node';
+            ko.setAttribute('data-label', '한국어 테스트 日本語 🚀');
+            ko.textContent = '안녕하세요 Keel 네이티브 엔진 🎉';
+            container.appendChild(ko);
+
+            // Verify fast + slow reads match
+            const out = document.createElement('div');
+            out.id = 'verify';
+            out.textContent = [
+                sum,
+                latin.getAttribute('title'),
+                latin.textContent,
+                ko.getAttribute('data-label'),
+                ko.textContent,
+                document.getElementById('ko-node') === ko,
+                container.firstChild === latin,
+                latin.nextSibling === ko,
+                ko.previousSibling === latin,
+                ko.parentNode === container,
+            ].join('|');
+            document.body.appendChild(out);
+            "#,
+            "fast_api_test.js",
+        )
+        .unwrap();
+
+        let hits_after = fast_api_call_count();
+        assert!(
+            hits_after > hits_before,
+            "expected V8 Fast API C functions to be invoked (before={hits_before}, after={hits_after})"
+        );
+
+        let verify_id = dom.get_element_by_id("verify").expect("verify");
+        assert_eq!(
+            dom.collect_text(verify_id),
+            "12000|café naïve résumé|café naïve|한국어 테스트 日本語 🚀|안녕하세요 Keel 네이티브 엔진 🎉|true|true|true|true|true"
+        );
+    }
+
+    #[test]
+    fn lazy_wrapper_gc_reclaims_detached_slab_nodes_and_preserves_listeners() {
+        let mut dom = Dom::new();
+        let mut rt = V8Runtime::new(&mut dom, 800.0, 600.0, 1.0).unwrap();
+
+        let base_nodes = dom.nodes.len();
+        rt.eval(
+            &mut dom,
+            r#"
+            // 1. Connected node with listener must survive GC even without JS reference!
+            globalThis.__clicked = 0;
+            (() => {
+                const btn = document.createElement('button');
+                btn.id = 'pinned-btn';
+                btn.addEventListener('click', () => { globalThis.__clicked += 1; });
+                document.body.appendChild(btn);
+            })();
+
+            // 2. Mount and unmount 300 detached subtrees (900 nodes: div + span + text).
+            // Keep references in `globalThis.__held` first to prove live wrappers prevent reclamation.
+            globalThis.__held = [];
+            for (let i = 0; i < 300; i++) {
+                const card = document.createElement('div');
+                card.setAttribute('class', 'ephemeral');
+                const lbl = document.createElement('span');
+                lbl.textContent = 'item-' + i;
+                card.appendChild(lbl);
+                card.addEventListener('click', () => {});
+                document.body.appendChild(card);
+                document.body.removeChild(card);
+                globalThis.__held.push(card);
+            }
+            "#,
+            "gc_reclaim_test.js",
+        )
+        .unwrap();
+
+        let while_held = dom.nodes.len();
+        assert!(
+            while_held >= base_nodes + 900,
+            "expected detached nodes kept alive while JS holds wrappers, got {while_held}"
+        );
+
+        // Drop JS references and run GC -> FinalizationRegistry -> Dom::on_wrapper_gc -> Slab reclaim.
+        rt.eval(&mut dom, "globalThis.__held = null;", "drop_refs.js")
+            .unwrap();
+        rt.collect_garbage(&mut dom);
+
+        let after_gc = dom.nodes.len();
+        assert_eq!(
+            after_gc,
+            base_nodes + 1,
+            "expected all 300 unmounted subtrees reclaimed from Slab<Node>, leaving only pinned-btn (base={base_nodes}, after={after_gc})"
+        );
+
+        // Pinned button must still receive click events after GC!
+        let btn_id = dom.get_element_by_id("pinned-btn").expect("pinned-btn");
+        rt.dispatch_pointer(&mut dom, "click", btn_id, 5.0, 5.0, 0)
+            .unwrap();
+        rt.eval(
+            &mut dom,
+            r#"
+            const res = document.createElement('div');
+            res.id = 'click-res';
+            res.textContent = String(globalThis.__clicked);
+            document.body.appendChild(res);
+            "#,
+            "verify_click.js",
+        )
+        .unwrap();
+        let res_id = dom.get_element_by_id("click-res").expect("click-res");
+        assert_eq!(dom.collect_text(res_id), "1");
     }
 }

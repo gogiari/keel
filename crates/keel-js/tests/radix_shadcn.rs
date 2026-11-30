@@ -1,5 +1,5 @@
 use keel_dom::Dom;
-use keel_js::{JsRuntime, KeyEventInit, V8Runtime};
+use keel_js::{JsRuntime, KeyEventInit, V8Runtime, create_base_snapshot};
 use keel_layout::{TextContext, hit_test, layout_document};
 use keel_style::StyleEngine;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,14 @@ struct TestHarness {
 
 impl TestHarness {
     fn boot(app_rel: &str, width: f32, height: f32) -> Self {
+        Self::boot_inner(app_rel, width, height, None)
+    }
+
+    fn boot_with_snapshot(app_rel: &str, width: f32, height: f32, snapshot: Vec<u8>) -> Self {
+        Self::boot_inner(app_rel, width, height, Some(snapshot))
+    }
+
+    fn boot_inner(app_rel: &str, width: f32, height: f32, snapshot: Option<Vec<u8>>) -> Self {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -47,7 +55,13 @@ impl TestHarness {
             style.add_author_stylesheet(&css);
         }
 
-        let mut js = V8Runtime::new(&mut dom, width, height, 2.0).expect("boot V8");
+        let mut js = match snapshot {
+            Some(bytes) => {
+                V8Runtime::from_snapshot_owned(bytes, &mut dom, width, height, 2.0)
+                    .expect("boot V8 from snapshot")
+            }
+            None => V8Runtime::new(&mut dom, width, height, 2.0).expect("boot V8"),
+        };
         let code = std::fs::read_to_string(&bundle_js).expect("read bundle.js");
 
         js.with_layout_context(&mut style, &mut text, width, height, |rt| {
@@ -295,5 +309,41 @@ fn react_tailwind_v0_example_remains_intact() {
     assert_eq!(app.text_of("counter-value"), "Clicks: 2");
     app.click_id("tab-engine");
     app.click_id("btn-add");
+    app.assert_no_js_errors();
+}
+
+#[test]
+fn snapshot_boot_runs_radix_dialog_and_reclaims_unmounted_slab_nodes() {
+    let snapshot = create_base_snapshot().expect("create base snapshot");
+    let mut app = TestHarness::boot_with_snapshot("examples/radix-shadcn", 1120.0, 740.0, snapshot);
+    app.assert_no_js_errors();
+
+    // Warm up one open/close cycle, then collect garbage to get steady-state baseline.
+    app.click_id("dialog-trigger");
+    assert!(app.dom.get_element_by_id("dialog-content").is_some());
+    app.press_key("Escape", "Escape");
+    assert!(app.dom.get_element_by_id("dialog-content").is_none());
+    app.js.collect_garbage(&mut app.dom);
+    let baseline = app.dom.nodes.len();
+
+    // Open and close Dialog 5 times; detached portal nodes must be reclaimed on GC.
+    for _ in 0..5 {
+        app.click_id("dialog-trigger");
+        assert!(app.dom.get_element_by_id("dialog-content").is_some());
+        app.press_key("Escape", "Escape");
+        assert!(app.dom.get_element_by_id("dialog-content").is_none());
+    }
+    let before_gc = app.dom.nodes.len();
+    app.js.collect_garbage(&mut app.dom);
+    let after_gc = app.dom.nodes.len();
+
+    assert!(
+        after_gc < before_gc,
+        "expected Slab reclamation after Radix Dialog unmount GC (before={before_gc}, after={after_gc})"
+    );
+    assert!(
+        after_gc <= baseline + 4,
+        "expected bounded Slab node count after 5 Dialog cycles (baseline={baseline}, after_gc={after_gc})"
+    );
     app.assert_no_js_errors();
 }

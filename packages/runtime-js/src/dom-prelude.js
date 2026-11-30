@@ -1,10 +1,97 @@
-// Keel W3C DOM / Window Prelude (V8 Snapshot-friendly, zero-JSON direct native bindings)
-// Expects `globalThis.__keel` native host object installed by `keel-js`.
+// Keel W3C DOM / Window Prelude (Two-phase V8 Snapshot + Lazy WeakRef Wrapper + Fast API)
+// Phase 1 (snapshot-time): defines all DOM/Event/Observer classes and `globalThis.__keelBootDocument`
+//   without invoking any native `globalThis.__keel.*` host calls.
+// Phase 2 (boot-time): `V8Runtime` calls `__keelBootDocument(docId, htmlId, headId, bodyId, w, h, dpr)`
+//   to bind the live Rust Arena DOM roots with zero JS re-parse/re-compile.
 (function initKeelDom(g) {
   'use strict';
 
-  const host = g.__keel;
-  const _nodesById = new Map();
+  // Per-isolate live state, initialized in `__keelBootDocument` (never serialized into snapshot).
+  let _wrappers = null;        // Map<NodeId, WeakRef<Node>>
+  let _wrapperRegistry = null; // FinalizationRegistry<{ id, ref }>
+  let _listenerPins = null;    // Set<Node> for connected nodes with active listeners
+  let doc = null;
+
+  function _registerWrapper(id, node) {
+    if (id < 0 || !_wrappers) return node;
+    const wr = new WeakRef(node);
+    _wrappers.set(id, wr);
+    if (_wrapperRegistry) {
+      _wrapperRegistry.register(node, { id, ref: wr }, wr);
+    }
+    return node;
+  }
+
+  function wrapNode(id) {
+    if (id < 0) return null;
+    if (doc && id === doc._id) return doc;
+    if (_wrappers) {
+      const existing = _wrappers.get(id);
+      if (existing) {
+        const live = existing.deref();
+        if (live) return live;
+      }
+    }
+    const host = g.__keel;
+    const nt = host.getNodeType(id);
+    let node = null;
+    if (nt === 1) {
+      const tag = host.getTagName(id) || 'div';
+      const isSvg = host.isSvg(id);
+      node = instantiateElement(id, tag, isSvg);
+    } else if (nt === 3) {
+      node = new Text(id, null);
+    } else if (nt === 8) {
+      node = new Comment(id, null);
+    } else if (nt === 9) {
+      return doc;
+    } else {
+      return null;
+    }
+    node.ownerDocument = doc;
+    host.markWrapped(id);
+    return node;
+  }
+
+  function _updateListenerPin(node) {
+    if (!_listenerPins || !node || node._id < 0 || node === doc) return;
+    if (node._hasActiveListeners() && node.isConnected) {
+      _listenerPins.add(node);
+    } else {
+      _listenerPins.delete(node);
+    }
+  }
+
+  function _pinConnectedSubtree(rootId) {
+    if (!_wrappers || !_listenerPins || rootId < 0) return;
+    const host = g.__keel;
+    const stack = [rootId];
+    while (stack.length > 0) {
+      const id = stack.pop();
+      const wr = _wrappers.get(id);
+      if (wr) {
+        const node = wr.deref();
+        if (node && node._hasActiveListeners()) {
+          _listenerPins.add(node);
+        }
+      }
+      let c = host.getFirstChild(id);
+      while (c >= 0) {
+        stack.push(c);
+        c = host.getNextSibling(c);
+      }
+    }
+  }
+
+  function _pruneDisconnectedPins() {
+    if (!_listenerPins || _listenerPins.size === 0) return;
+    const host = g.__keel;
+    for (const node of _listenerPins) {
+      if (node._id >= 0 && !host.isConnected(node._id)) {
+        _listenerPins.delete(node);
+      }
+    }
+  }
 
   // ---- DOMRect / DOMRectReadOnly ----
   class DOMRectReadOnly {
@@ -204,6 +291,20 @@
   class EventTarget {
     constructor() {
       this._listeners = null;
+      this._inlineHandlers = null;
+    }
+    _hasActiveListeners() {
+      if (this._listeners) {
+        for (const k in this._listeners) {
+          if (this._listeners[k].length > 0) return true;
+        }
+      }
+      if (this._inlineHandlers) {
+        for (const k in this._inlineHandlers) {
+          if (typeof this._inlineHandlers[k] === 'function') return true;
+        }
+      }
+      return false;
     }
     addEventListener(type, listener, options) {
       if (!listener) return;
@@ -218,6 +319,7 @@
         if (list[i].listener === listener && list[i].capture === capture) return;
       }
       list.push({ listener, capture, once });
+      if (this._id !== undefined) _updateListenerPin(this);
       if (signal && typeof signal.addEventListener === 'function') {
         signal.addEventListener('abort', () => this.removeEventListener(type, listener, capture), { once: true });
       }
@@ -230,6 +332,8 @@
       for (let i = 0; i < list.length; i++) {
         if (list[i].listener === listener && list[i].capture === capture) {
           list.splice(i, 1);
+          if (list.length === 0) delete this._listeners[type];
+          if (this._id !== undefined) _updateListenerPin(this);
           return;
         }
       }
@@ -278,7 +382,7 @@
       let cur = this;
       while (cur) {
         path.push(cur);
-        if (cur === g.document) {
+        if (cur === doc) {
           path.push(g);
           break;
         }
@@ -601,31 +705,35 @@
 
   function createStyleDeclaration(el) {
     const map = new Map();
+    const parseRaw = (raw) => {
+      map.clear();
+      for (const part of String(raw || '').split(';')) {
+        const idx = part.indexOf(':');
+        if (idx > 0) {
+          const k = part.slice(0, idx).trim();
+          const v = part.slice(idx + 1).trim();
+          if (k && v) map.set(k, v);
+        }
+      }
+    };
+    const initialStyle = el.getAttribute('style');
+    if (initialStyle) parseRaw(initialStyle);
+
     const sync = () => {
       let cssText = '';
       for (const [k, v] of map.entries()) {
         cssText += k + ':' + v + ';';
       }
-      const oldVal = el._attrs.has('style') ? el._attrs.get('style') : null;
-      el._attrs.set('style', cssText);
-      if (el._id >= 0) host.setAttribute(el._id, 'style', cssText);
+      const oldVal = _mutationObservers.size > 0 ? el.getAttribute('style') : null;
+      if (el._id >= 0) g.__keel.setAttribute(el._id, 'style', cssText);
       _notifyMutation({ type: 'attributes', target: el, attributeName: 'style', oldValue: oldVal });
     };
     const api = {
       get cssText() {
-        return el._attrs.get('style') || '';
+        return el.getAttribute('style') || '';
       },
       set cssText(val) {
-        map.clear();
-        const s = String(val || '');
-        for (const part of s.split(';')) {
-          const idx = part.indexOf(':');
-          if (idx > 0) {
-            const k = part.slice(0, idx).trim();
-            const v = part.slice(idx + 1).trim();
-            if (k && v) map.set(k, v);
-          }
-        }
+        parseRaw(val);
         sync();
       },
       get length() { return map.size; },
@@ -650,15 +758,7 @@
         return prev;
       },
       _syncFromAttr(raw) {
-        map.clear();
-        for (const part of String(raw || '').split(';')) {
-          const idx = part.indexOf(':');
-          if (idx > 0) {
-            const k = part.slice(0, idx).trim();
-            const v = part.slice(idx + 1).trim();
-            if (k && v) map.set(k, v);
-          }
-        }
+        parseRaw(raw);
       },
     };
     return new Proxy(api, {
@@ -688,7 +788,7 @@
         return kebab === 'content' ? 'none' : '';
       }
       if (el._id >= 0) {
-        const val = host.getComputedStyle(el._id, kebab);
+        const val = g.__keel.getComputedStyle(el._id, kebab);
         if (val !== '') return val;
       }
       if (el._style) {
@@ -730,7 +830,7 @@
       this._el = el;
     }
     _tokens() {
-      const cls = this._el._attrs.get('class') || '';
+      const cls = this._el.getAttribute('class') || '';
       return cls.trim() ? cls.trim().split(/\s+/) : [];
     }
     _write(tokens) {
@@ -771,7 +871,7 @@
     item(i) { return this._tokens()[i] ?? null; }
     forEach(cb, thisArg) { this._tokens().forEach(cb, thisArg); }
     [Symbol.iterator]() { return this._tokens()[Symbol.iterator](); }
-    get value() { return this._el._attrs.get('class') || ''; }
+    get value() { return this._el.getAttribute('class') || ''; }
     set value(v) { this._el.setAttribute('class', String(v)); }
     get length() { return this._tokens().length; }
     toString() { return this.value; }
@@ -860,7 +960,6 @@
         }
       } else if (ch === ':') {
         if (s[i + 1] === ':') {
-          // Pseudo-element never matches an element
           return false;
         }
         i++;
@@ -889,10 +988,10 @@
             break;
           case 'focus':
           case 'focus-visible':
-            if (g.document.activeElement !== el) return false;
+            if (doc && doc.activeElement !== el) return false;
             break;
           case 'focus-within':
-            if (!el.contains(g.document.activeElement)) return false;
+            if (!doc || !el.contains(doc.activeElement)) return false;
             break;
           case 'disabled':
             if (!el.hasAttribute('disabled')) return false;
@@ -910,10 +1009,10 @@
             if (!el.parentElement || el.parentElement.lastElementChild !== el) return false;
             break;
           case 'empty':
-            if (el.childNodes.length > 0) return false;
+            if (el.hasChildNodes()) return false;
             break;
           case 'root':
-            if (el !== g.document.documentElement) return false;
+            if (!doc || el !== doc.documentElement) return false;
             break;
           case 'modal':
           case 'popover-open':
@@ -1168,46 +1267,72 @@
     }
   }
 
-  // ---- Node hierarchy ----
+  // ---- Thin Lazy Node hierarchy (backed by Rust Arena DOM via Fast API) ----
   class Node extends EventTarget {
     constructor(id, nodeType, nodeName) {
       super();
       this._id = id;
       this.nodeType = nodeType;
       this.nodeName = nodeName;
-      this.parentNode = null;
-      this.childNodes = [];
-      this.ownerDocument = nodeType === 9 ? null : (g.document || null);
-      if (id >= 0) _nodesById.set(id, this);
+      this._fragParent = null;
+      this.ownerDocument = nodeType === 9 ? null : doc;
+      if (id >= 0) _registerWrapper(id, this);
+    }
+    get parentNode() {
+      if (this._fragParent) return this._fragParent;
+      if (this._id < 0) return null;
+      const pid = g.__keel.getParent(this._id);
+      return pid >= 0 ? wrapNode(pid) : null;
     }
     get parentElement() {
-      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+      const p = this.parentNode;
+      return p && p.nodeType === 1 ? p : null;
+    }
+    get childNodes() {
+      if (this._id < 0) return this._childNodes;
+      const out = new NodeList();
+      const host = g.__keel;
+      let cid = host.getFirstChild(this._id);
+      while (cid >= 0) {
+        const w = wrapNode(cid);
+        if (w) out.push(w);
+        cid = host.getNextSibling(cid);
+      }
+      return out;
     }
     get firstChild() {
-      return this.childNodes.length ? this.childNodes[0] : null;
+      if (this._id < 0) return this._childNodes.length ? this._childNodes[0] : null;
+      const cid = g.__keel.getFirstChild(this._id);
+      return cid >= 0 ? wrapNode(cid) : null;
     }
     get lastChild() {
-      return this.childNodes.length ? this.childNodes[this.childNodes.length - 1] : null;
+      if (this._id < 0) return this._childNodes.length ? this._childNodes[this._childNodes.length - 1] : null;
+      const cid = g.__keel.getLastChild(this._id);
+      return cid >= 0 ? wrapNode(cid) : null;
     }
     get previousSibling() {
-      if (!this.parentNode) return null;
-      const siblings = this.parentNode.childNodes;
-      const idx = siblings.indexOf(this);
-      return idx > 0 ? siblings[idx - 1] : null;
+      if (this._fragParent) {
+        const siblings = this._fragParent._childNodes;
+        const idx = siblings.indexOf(this);
+        return idx > 0 ? siblings[idx - 1] : null;
+      }
+      if (this._id < 0) return null;
+      const sid = g.__keel.getPrevSibling(this._id);
+      return sid >= 0 ? wrapNode(sid) : null;
     }
     get nextSibling() {
-      if (!this.parentNode) return null;
-      const siblings = this.parentNode.childNodes;
-      const idx = siblings.indexOf(this);
-      return idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+      if (this._fragParent) {
+        const siblings = this._fragParent._childNodes;
+        const idx = siblings.indexOf(this);
+        return idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+      }
+      if (this._id < 0) return null;
+      const sid = g.__keel.getNextSibling(this._id);
+      return sid >= 0 ? wrapNode(sid) : null;
     }
     get isConnected() {
-      let cur = this;
-      while (cur) {
-        if (cur === g.document) return true;
-        cur = cur.parentNode;
-      }
-      return false;
+      if (this._id < 0) return false;
+      return g.__keel.isConnected(this._id);
     }
     getRootNode() {
       let cur = this;
@@ -1215,9 +1340,15 @@
       return cur;
     }
     hasChildNodes() {
-      return this.childNodes.length > 0;
+      if (this._id < 0) return this._childNodes.length > 0;
+      return g.__keel.getChildCount(this._id) > 0;
     }
     contains(other) {
+      if (!other) return false;
+      if (other === this) return true;
+      if (this._id >= 0 && other._id >= 0) {
+        return g.__keel.contains(this._id, other._id);
+      }
       let cur = other;
       while (cur) {
         if (cur === this) return true;
@@ -1228,7 +1359,7 @@
     compareDocumentPosition(other) {
       if (!other || this === other) return 0;
       if (this._id >= 0 && other._id >= 0) {
-        return host.compareDocumentPosition(this._id, other._id);
+        return g.__keel.compareDocumentPosition(this._id, other._id);
       }
       if (this.contains(other)) return Node.DOCUMENT_POSITION_CONTAINED_BY | Node.DOCUMENT_POSITION_FOLLOWING;
       if (other.contains(this)) return Node.DOCUMENT_POSITION_CONTAINS | Node.DOCUMENT_POSITION_PRECEDING;
@@ -1244,68 +1375,140 @@
       let i = 0;
       while (i < chainA.length && i < chainB.length && chainA[i] === chainB[i]) i++;
       const common = chainA[i - 1];
-      const posA = common.childNodes.indexOf(chainA[i]);
-      const posB = common.childNodes.indexOf(chainB[i]);
+      const siblings = common.childNodes;
+      const posA = siblings.indexOf(chainA[i]);
+      const posB = siblings.indexOf(chainB[i]);
       return posA < posB ? Node.DOCUMENT_POSITION_FOLLOWING : Node.DOCUMENT_POSITION_PRECEDING;
     }
     appendChild(child) {
       return this.insertBefore(child, null);
     }
     insertBefore(child, refNode) {
+      if (!child) return child;
       if (child.nodeType === 11) {
-        const items = child.childNodes.slice();
+        const items = child._childNodes.slice();
+        child._childNodes.length = 0;
         for (const item of items) {
+          item._fragParent = null;
           this.insertBefore(item, refNode);
         }
         return child;
       }
-      if (child.parentNode) {
-        child.parentNode.removeChild(child);
+      if (child === refNode) return child;
+
+      // Local DocumentFragment container (`_id < 0`)
+      if (this._id < 0) {
+        if (child._fragParent) {
+          child._fragParent.removeChild(child);
+        } else if (child._id >= 0) {
+          const oldPid = g.__keel.getParent(child._id);
+          if (oldPid >= 0) {
+            const oldParent = wrapNode(oldPid);
+            if (oldParent) oldParent.removeChild(child);
+          }
+        }
+        const idx = refNode ? this._childNodes.indexOf(refNode) : -1;
+        const prevSib = idx >= 0 ? (idx > 0 ? this._childNodes[idx - 1] : null) : this.lastChild;
+        const nextSib = idx >= 0 ? this._childNodes[idx] : null;
+        if (idx >= 0) this._childNodes.splice(idx, 0, child);
+        else this._childNodes.push(child);
+        child._fragParent = this;
+        _notifyMutation({
+          type: 'childList',
+          target: this,
+          addedNodes: [child],
+          removedNodes: [],
+          previousSibling: prevSib,
+          nextSibling: nextSib,
+        });
+        return child;
       }
-      const idx = refNode ? this.childNodes.indexOf(refNode) : -1;
-      const prevSib = idx >= 0 ? (idx > 0 ? this.childNodes[idx - 1] : null) : this.lastChild;
-      const nextSib = idx >= 0 ? this.childNodes[idx] : null;
-      if (idx >= 0) {
-        this.childNodes.splice(idx, 0, child);
-      } else {
-        this.childNodes.push(child);
+
+      // Live Arena DOM node (`_id >= 0`)
+      const host = g.__keel;
+      if (child._fragParent) {
+        child._fragParent.removeChild(child);
+      } else if (child._id >= 0) {
+        const oldPid = host.getParent(child._id);
+        if (oldPid >= 0) {
+          const oldParent = wrapNode(oldPid);
+          if (oldParent) oldParent.removeChild(child);
+        }
       }
-      child.parentNode = this;
-      if (this._id >= 0 && child._id >= 0) {
-        const refId = idx >= 0 && refNode._id >= 0 ? refNode._id : -1;
-        host.insertBefore(this._id, child._id, refId);
+
+      const observe = _mutationObservers.size > 0;
+      let prevSib = null;
+      let nextSib = null;
+      if (observe) {
+        if (refNode && refNode._id >= 0 && host.getParent(refNode._id) === this._id) {
+          prevSib = refNode.previousSibling;
+          nextSib = refNode;
+        } else {
+          prevSib = this.lastChild;
+          nextSib = null;
+        }
       }
-      _notifyMutation({
-        type: 'childList',
-        target: this,
-        addedNodes: [child],
-        removedNodes: [],
-        previousSibling: prevSib,
-        nextSibling: nextSib,
-      });
+
+      const refId = refNode && refNode._id >= 0 ? refNode._id : -1;
+      host.insertBefore(this._id, child._id, refId);
+      if (host.isConnected(this._id)) {
+        _pinConnectedSubtree(child._id);
+      }
+      if (observe) {
+        _notifyMutation({
+          type: 'childList',
+          target: this,
+          addedNodes: [child],
+          removedNodes: [],
+          previousSibling: prevSib,
+          nextSibling: nextSib,
+        });
+      }
       return child;
     }
     removeChild(child) {
-      const idx = this.childNodes.indexOf(child);
-      if (idx < 0) return child;
-      const prevSib = idx > 0 ? this.childNodes[idx - 1] : null;
-      const nextSib = idx + 1 < this.childNodes.length ? this.childNodes[idx + 1] : null;
-      this.childNodes.splice(idx, 1);
-      child.parentNode = null;
-      if (g.document && child.contains(g.document.activeElement)) {
-        g.document.activeElement = g.document.body;
+      if (!child) return child;
+      if (this._id < 0) {
+        const idx = this._childNodes.indexOf(child);
+        if (idx < 0) return child;
+        const prevSib = idx > 0 ? this._childNodes[idx - 1] : null;
+        const nextSib = idx + 1 < this._childNodes.length ? this._childNodes[idx + 1] : null;
+        this._childNodes.splice(idx, 1);
+        child._fragParent = null;
+        _notifyMutation({
+          type: 'childList',
+          target: this,
+          addedNodes: [],
+          removedNodes: [child],
+          previousSibling: prevSib,
+          nextSibling: nextSib,
+        });
+        return child;
       }
-      if (this._id >= 0 && child._id >= 0) {
-        host.removeChild(this._id, child._id);
+
+      const host = g.__keel;
+      if (child._id < 0 || host.getParent(child._id) !== this._id) return child;
+
+      const observe = _mutationObservers.size > 0;
+      const prevSib = observe ? child.previousSibling : null;
+      const nextSib = observe ? child.nextSibling : null;
+
+      if (doc && doc.activeElement && doc.activeElement._id >= 0 && host.contains(child._id, doc.activeElement._id)) {
+        doc.activeElement = doc.body;
       }
-      _notifyMutation({
-        type: 'childList',
-        target: this,
-        addedNodes: [],
-        removedNodes: [child],
-        previousSibling: prevSib,
-        nextSibling: nextSib,
-      });
+      host.removeChild(this._id, child._id);
+      _pruneDisconnectedPins();
+
+      if (observe) {
+        _notifyMutation({
+          type: 'childList',
+          target: this,
+          addedNodes: [],
+          removedNodes: [child],
+          previousSibling: prevSib,
+          nextSibling: nextSib,
+        });
+      }
       return child;
     }
     replaceChild(newChild, oldChild) {
@@ -1313,71 +1516,94 @@
       return this.removeChild(oldChild);
     }
     remove() {
-      if (this.parentNode) this.parentNode.removeChild(this);
+      const p = this.parentNode;
+      if (p) p.removeChild(this);
     }
     cloneNode(deep = false) {
-      const doc = this.ownerDocument || g.document;
-      if (this.nodeType === 3) return doc.createTextNode(this._data);
-      if (this.nodeType === 8) return doc.createComment(this._data);
+      const d = this.ownerDocument || doc;
+      if (this.nodeType === 3) return d.createTextNode(this.data);
+      if (this.nodeType === 8) return d.createComment(this.data);
       if (this.nodeType === 11) {
-        const f = doc.createDocumentFragment();
+        const f = d.createDocumentFragment();
         if (deep) {
-          for (const c of this.childNodes) f.appendChild(c.cloneNode(true));
+          for (const c of this._childNodes) f.appendChild(c.cloneNode(true));
         }
         return f;
       }
       if (this.nodeType === 1) {
-        const clone = doc.createElement(this.localName);
-        for (const [k, v] of this._attrs.entries()) clone.setAttribute(k, v);
+        const isSvg = this.namespaceURI === 'http://www.w3.org/2000/svg';
+        const clone = isSvg
+          ? d.createElementNS('http://www.w3.org/2000/svg', this.localName)
+          : d.createElement(this.localName);
+        for (const k of this.getAttributeNames()) {
+          const v = this.getAttribute(k);
+          if (v !== null) clone.setAttribute(k, v);
+        }
         if (deep) {
-          for (const c of this.childNodes) clone.appendChild(c.cloneNode(true));
+          let c = this.firstChild;
+          while (c) {
+            clone.appendChild(c.cloneNode(true));
+            c = c.nextSibling;
+          }
         }
         return clone;
       }
       return this;
     }
     get textContent() {
-      if (this.nodeType === 3 || this.nodeType === 8) return this._data;
+      if (this._id >= 0) return g.__keel.getText(this._id);
+      if (this.nodeType === 3 || this.nodeType === 8) return this._data || '';
       let out = '';
-      for (const c of this.childNodes) {
+      for (const c of this._childNodes) {
         if (c.nodeType !== 8) out += c.textContent;
       }
       return out;
     }
     set textContent(val) {
       const s = val === null || val === undefined ? '' : String(val);
+      const host = g.__keel;
       if (this.nodeType === 3 || this.nodeType === 8) {
-        const old = this._data;
-        this._data = s;
+        const observe = _mutationObservers.size > 0;
+        const old = observe ? this.data : null;
         if (this._id >= 0) host.setText(this._id, s);
-        _notifyMutation({ type: 'characterData', target: this, oldValue: old });
+        else this._data = s;
+        if (observe) _notifyMutation({ type: 'characterData', target: this, oldValue: old });
         return;
       }
-      const removed = this.childNodes.slice();
-      for (const c of removed) {
-        c.parentNode = null;
-        if (this._id >= 0 && c._id >= 0) {
-          host.removeChild(this._id, c._id);
+      if (this._id < 0) {
+        const removed = this._childNodes.slice();
+        for (const c of removed) c._fragParent = null;
+        this._childNodes.length = 0;
+        const added = [];
+        if (s.length > 0) {
+          const d = this.ownerDocument || doc;
+          const t = d ? d.createTextNode(s) : new Text(-1, s);
+          t._fragParent = this;
+          this._childNodes.push(t);
+          added.push(t);
         }
-      }
-      this.childNodes.length = 0;
-      const added = [];
-      if (s.length > 0) {
-        const doc = this.ownerDocument || g.document;
-        const t = doc ? doc.createTextNode(s) : new Text(-1, s);
-        t.parentNode = this;
-        this.childNodes.push(t);
-        if (this._id >= 0 && t._id >= 0) {
-          host.insertBefore(this._id, t._id, -1);
+        if (removed.length > 0 || added.length > 0) {
+          _notifyMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: removed });
         }
-        added.push(t);
+        return;
       }
-      if (removed.length > 0 || added.length > 0) {
-        _notifyMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: removed });
+
+      const observe = _mutationObservers.size > 0;
+      const removed = observe ? Array.from(this.childNodes) : null;
+      if (doc && doc.activeElement && doc.activeElement._id >= 0 && doc.activeElement !== this && host.contains(this._id, doc.activeElement._id)) {
+        doc.activeElement = doc.body;
+      }
+      host.setText(this._id, s);
+      _pruneDisconnectedPins();
+      if (observe) {
+        const added = s.length > 0 && this.firstChild ? [this.firstChild] : [];
+        if (removed.length > 0 || added.length > 0) {
+          _notifyMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: removed });
+        }
       }
     }
     get nodeValue() {
-      return this.nodeType === 3 || this.nodeType === 8 ? this._data : null;
+      return this.nodeType === 3 || this.nodeType === 8 ? this.data : null;
     }
     set nodeValue(val) {
       if (this.nodeType === 3 || this.nodeType === 8) {
@@ -1401,36 +1627,41 @@
   class Text extends Node {
     constructor(id, data) {
       super(id, 3, '#text');
-      this._data = String(data ?? '');
+      if (id < 0) this._data = String(data ?? '');
     }
-    get data() { return this._data; }
+    get data() {
+      return this._id >= 0 ? g.__keel.getText(this._id) : (this._data || '');
+    }
     set data(v) { this.textContent = v; }
-    get length() { return this._data.length; }
+    get length() { return this.data.length; }
   }
 
   class Comment extends Node {
     constructor(id, data) {
       super(id, 8, '#comment');
-      this._data = String(data ?? '');
+      if (id < 0) this._data = String(data ?? '');
     }
-    get data() { return this._data; }
-    set data(v) { this._data = String(v ?? ''); }
+    get data() {
+      return this._id >= 0 ? g.__keel.getText(this._id) : (this._data || '');
+    }
+    set data(v) { this.textContent = v; }
   }
 
   class DocumentFragment extends Node {
     constructor() {
       super(-1, 11, '#document-fragment');
+      this._childNodes = [];
     }
-    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
-    get firstElementChild() { return this.childNodes.find((n) => n.nodeType === 1) || null; }
+    get children() { return this._childNodes.filter((n) => n.nodeType === 1); }
+    get firstElementChild() { return this._childNodes.find((n) => n.nodeType === 1) || null; }
     get lastElementChild() {
-      for (let i = this.childNodes.length - 1; i >= 0; i--) {
-        if (this.childNodes[i].nodeType === 1) return this.childNodes[i];
+      for (let i = this._childNodes.length - 1; i >= 0; i--) {
+        if (this._childNodes[i].nodeType === 1) return this._childNodes[i];
       }
       return null;
     }
     querySelector(sel) {
-      for (const c of this.childNodes) {
+      for (const c of this._childNodes) {
         if (c.nodeType === 1) {
           if (c.matches(sel)) return c;
           const found = c.querySelector(sel);
@@ -1442,10 +1673,11 @@
     querySelectorAll(sel) {
       const out = [];
       const walk = (node) => {
-        for (const c of node.childNodes) {
+        for (const c of node._childNodes) {
           if (c.nodeType === 1) {
             if (c.matches(sel)) out.push(c);
-            walk(c);
+            const sub = c.querySelectorAll(sel);
+            for (const item of sub) out.push(item);
           }
         }
       };
@@ -1479,7 +1711,7 @@
       },
       ownKeys() {
         const keys = [];
-        for (const k of el._attrs.keys()) {
+        for (const k of el.getAttributeNames()) {
           if (k.startsWith('data-')) keys.push(toProp(k));
         }
         return keys;
@@ -1501,12 +1733,9 @@
       this.localName = lower;
       this.tagName = lower.toUpperCase();
       this.namespaceURI = 'http://www.w3.org/1999/xhtml';
-      this._attrs = new Map();
       this._style = null;
       this._classList = null;
       this._dataset = null;
-      this._value = '';
-      this._checked = false;
       this._scrollTop = 0;
       this._scrollLeft = 0;
       this._capturedPointers = null;
@@ -1523,9 +1752,9 @@
       if (!this._dataset) this._dataset = createDatasetProxy(this);
       return this._dataset;
     }
-    get id() { return this._attrs.get('id') || ''; }
+    get id() { return this.getAttribute('id') || ''; }
     set id(v) { this.setAttribute('id', String(v)); }
-    get className() { return this._attrs.get('class') || ''; }
+    get className() { return this.getAttribute('class') || ''; }
     set className(v) { this.setAttribute('class', String(v)); }
     get role() { return this.getAttribute('role') || ''; }
     set role(v) {
@@ -1584,15 +1813,16 @@
       if (v === null || v === undefined) this.removeAttribute('aria-checked');
       else this.setAttribute('aria-checked', String(v));
     }
-    get value() { return this._value; }
-    set value(v) {
-      this._value = v === null || v === undefined ? '' : String(v);
-      if (this._id >= 0) host.setInputValue(this._id, this._value);
+    get value() {
+      return this._id >= 0 ? g.__keel.getInputValue(this._id) : '';
     }
-    get checked() { return this._checked; }
+    set value(v) {
+      const s = v === null || v === undefined ? '' : String(v);
+      if (this._id >= 0) g.__keel.setInputValue(this._id, s);
+    }
+    get checked() { return this.hasAttribute('checked'); }
     set checked(v) {
-      this._checked = Boolean(v);
-      if (this._checked) this.setAttribute('checked', '');
+      if (v) this.setAttribute('checked', '');
       else this.removeAttribute('checked');
     }
     get disabled() { return this.hasAttribute('disabled'); }
@@ -1633,65 +1863,110 @@
     get innerHTML() { return this.textContent; }
     set innerHTML(v) {
       if (v === '' || v === null || v === undefined) {
-        const copy = this.childNodes.slice();
-        for (const c of copy) this.removeChild(c);
+        this.textContent = '';
       } else {
         this.textContent = String(v);
       }
     }
     get children() {
-      return this.childNodes.filter((n) => n.nodeType === 1);
+      const out = new HTMLCollection();
+      const host = g.__keel;
+      let cid = host.getFirstChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) {
+          const w = wrapNode(cid);
+          if (w) out.push(w);
+        }
+        cid = host.getNextSibling(cid);
+      }
+      return out;
     }
     get childElementCount() {
-      return this.children.length;
+      const host = g.__keel;
+      let count = 0;
+      let cid = host.getFirstChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) count++;
+        cid = host.getNextSibling(cid);
+      }
+      return count;
     }
     get firstElementChild() {
-      return this.childNodes.find((n) => n.nodeType === 1) || null;
+      const host = g.__keel;
+      let cid = host.getFirstChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) return wrapNode(cid);
+        cid = host.getNextSibling(cid);
+      }
+      return null;
     }
     get lastElementChild() {
-      for (let i = this.childNodes.length - 1; i >= 0; i--) {
-        if (this.childNodes[i].nodeType === 1) return this.childNodes[i];
+      const host = g.__keel;
+      let cid = host.getLastChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) return wrapNode(cid);
+        cid = host.getPrevSibling(cid);
       }
       return null;
     }
     get previousElementSibling() {
-      let cur = this.previousSibling;
-      while (cur) {
-        if (cur.nodeType === 1) return cur;
-        cur = cur.previousSibling;
+      if (this._fragParent) {
+        let cur = this.previousSibling;
+        while (cur) {
+          if (cur.nodeType === 1) return cur;
+          cur = cur.previousSibling;
+        }
+        return null;
+      }
+      const host = g.__keel;
+      let sid = host.getPrevSibling(this._id);
+      while (sid >= 0) {
+        if (host.getNodeType(sid) === 1) return wrapNode(sid);
+        sid = host.getPrevSibling(sid);
       }
       return null;
     }
     get nextElementSibling() {
-      let cur = this.nextSibling;
-      while (cur) {
-        if (cur.nodeType === 1) return cur;
-        cur = cur.nextSibling;
+      if (this._fragParent) {
+        let cur = this.nextSibling;
+        while (cur) {
+          if (cur.nodeType === 1) return cur;
+          cur = cur.nextSibling;
+        }
+        return null;
+      }
+      const host = g.__keel;
+      let sid = host.getNextSibling(this._id);
+      while (sid >= 0) {
+        if (host.getNodeType(sid) === 1) return wrapNode(sid);
+        sid = host.getNextSibling(sid);
       }
       return null;
     }
     append(...nodes) {
       for (const n of nodes) {
-        this.appendChild(typeof n === 'string' ? (this.ownerDocument || g.document).createTextNode(n) : n);
+        this.appendChild(typeof n === 'string' ? (this.ownerDocument || doc).createTextNode(n) : n);
       }
     }
     prepend(...nodes) {
       const first = this.firstChild;
       for (const n of nodes) {
-        this.insertBefore(typeof n === 'string' ? (this.ownerDocument || g.document).createTextNode(n) : n, first);
+        this.insertBefore(typeof n === 'string' ? (this.ownerDocument || doc).createTextNode(n) : n, first);
       }
     }
     before(...nodes) {
-      if (!this.parentNode) return;
+      const p = this.parentNode;
+      if (!p) return;
       for (const n of nodes) {
-        this.parentNode.insertBefore(typeof n === 'string' ? (this.ownerDocument || g.document).createTextNode(n) : n, this);
+        p.insertBefore(typeof n === 'string' ? (this.ownerDocument || doc).createTextNode(n) : n, this);
       }
     }
     after(...nodes) {
-      if (!this.parentNode) return;
+      const p = this.parentNode;
+      if (!p) return;
       const next = this.nextSibling;
       for (const n of nodes) {
-        this.parentNode.insertBefore(typeof n === 'string' ? (this.ownerDocument || g.document).createTextNode(n) : n, next);
+        p.insertBefore(typeof n === 'string' ? (this.ownerDocument || doc).createTextNode(n) : n, next);
       }
     }
     replaceWith(...nodes) {
@@ -1702,8 +1977,9 @@
       if (!element) return null;
       const pos = String(position).toLowerCase();
       if (pos === 'beforebegin') {
-        if (!this.parentNode) return null;
-        return this.parentNode.insertBefore(element, this);
+        const p = this.parentNode;
+        if (!p) return null;
+        return p.insertBefore(element, this);
       }
       if (pos === 'afterbegin') {
         return this.insertBefore(element, this.firstChild);
@@ -1712,13 +1988,14 @@
         return this.appendChild(element);
       }
       if (pos === 'afterend') {
-        if (!this.parentNode) return null;
-        return this.parentNode.insertBefore(element, this.nextSibling);
+        const p = this.parentNode;
+        if (!p) return null;
+        return p.insertBefore(element, this.nextSibling);
       }
       return null;
     }
     insertAdjacentText(position, text) {
-      const t = (this.ownerDocument || g.document).createTextNode(String(text));
+      const t = (this.ownerDocument || doc).createTextNode(String(text));
       this.insertAdjacentElement(position, t);
     }
     insertAdjacentHTML(position, text) {
@@ -1727,36 +2004,39 @@
     setAttribute(name, value) {
       const k = String(name).toLowerCase();
       const v = String(value);
-      const oldVal = this._attrs.has(k) ? this._attrs.get(k) : null;
-      this._attrs.set(k, v);
+      const observe = _mutationObservers.size > 0;
+      const oldVal = observe ? this.getAttribute(k) : null;
       if (k === 'style' && this._style) this._style._syncFromAttr(v);
-      if (k === 'value') this._value = v;
-      if (k === 'checked') this._checked = true;
-      if (this._id >= 0) host.setAttribute(this._id, k, v);
-      _notifyMutation({ type: 'attributes', target: this, attributeName: k, oldValue: oldVal });
+      if (this._id >= 0) g.__keel.setAttribute(this._id, k, v);
+      if (observe) {
+        _notifyMutation({ type: 'attributes', target: this, attributeName: k, oldValue: oldVal });
+      }
     }
     setAttributeNS(_ns, name, value) {
       this.setAttribute(name, value);
     }
     getAttribute(name) {
-      const k = String(name).toLowerCase();
-      return this._attrs.has(k) ? this._attrs.get(k) : null;
+      if (this._id < 0) return null;
+      return g.__keel.getAttribute(this._id, String(name).toLowerCase());
     }
     getAttributeNS(_ns, name) {
       return this.getAttribute(name);
     }
     hasAttribute(name) {
-      return this._attrs.has(String(name).toLowerCase());
+      if (this._id < 0) return false;
+      return g.__keel.hasAttribute(this._id, String(name).toLowerCase());
     }
     hasAttributes() {
-      return this._attrs.size > 0;
+      if (this._id < 0) return false;
+      return g.__keel.hasAttributes(this._id);
     }
     getAttributeNames() {
-      return Array.from(this._attrs.keys());
+      if (this._id < 0) return [];
+      return g.__keel.getAttributeNames(this._id);
     }
     toggleAttribute(name, force) {
       const k = String(name).toLowerCase();
-      const has = this._attrs.has(k);
+      const has = this.hasAttribute(k);
       if (force === undefined) {
         if (has) { this.removeAttribute(k); return false; }
         this.setAttribute(k, ''); return true;
@@ -1766,19 +2046,21 @@
     }
     removeAttribute(name) {
       const k = String(name).toLowerCase();
-      if (!this._attrs.has(k)) return;
-      const oldVal = this._attrs.get(k);
-      this._attrs.delete(k);
+      if (!this.hasAttribute(k)) return;
+      const observe = _mutationObservers.size > 0;
+      const oldVal = observe ? this.getAttribute(k) : null;
       if (k === 'style' && this._style) this._style._syncFromAttr('');
-      if (k === 'checked') this._checked = false;
-      if (this._id >= 0) host.removeAttribute(this._id, k);
-      _notifyMutation({ type: 'attributes', target: this, attributeName: k, oldValue: oldVal });
+      if (this._id >= 0) g.__keel.removeAttribute(this._id, k);
+      if (observe) {
+        _notifyMutation({ type: 'attributes', target: this, attributeName: k, oldValue: oldVal });
+      }
     }
     removeAttributeNS(_ns, name) {
       this.removeAttribute(name);
     }
     getBoundingClientRect() {
       if (this._id < 0) return new DOMRect(0, 0, 0, 0);
+      const host = g.__keel;
       const x = host.getRectX(this._id);
       const y = host.getRectY(this._id);
       const width = host.getRectW(this._id);
@@ -1790,15 +2072,15 @@
       return r.width > 0 || r.height > 0 ? [r] : [];
     }
     get offsetParent() {
-      if (this === g.document.body || this === g.document.documentElement) return null;
+      if (!doc || this === doc.body || this === doc.documentElement) return null;
       let cur = this.parentElement;
       while (cur) {
-        if (cur === g.document.body) return cur;
+        if (cur === doc.body) return cur;
         const pos = g.getComputedStyle(cur).position;
         if (pos && pos !== 'static') return cur;
         cur = cur.parentElement;
       }
-      return g.document.body;
+      return doc.body;
     }
     get offsetLeft() {
       const op = this.offsetParent;
@@ -1812,18 +2094,20 @@
       if (!op) return Math.round(r.top);
       return Math.round(r.top - op.getBoundingClientRect().top);
     }
-    get offsetWidth() { return Math.round(this._id >= 0 ? host.getRectW(this._id) : 0); }
-    get offsetHeight() { return Math.round(this._id >= 0 ? host.getRectH(this._id) : 0); }
+    get offsetWidth() { return Math.round(this._id >= 0 ? g.__keel.getRectW(this._id) : 0); }
+    get offsetHeight() { return Math.round(this._id >= 0 ? g.__keel.getRectH(this._id) : 0); }
     get clientLeft() { return 0; }
     get clientTop() { return 0; }
-    get clientWidth() { return Math.round(this._id >= 0 ? host.getRectW(this._id) : 0); }
-    get clientHeight() { return Math.round(this._id >= 0 ? host.getRectH(this._id) : 0); }
+    get clientWidth() { return Math.round(this._id >= 0 ? g.__keel.getRectW(this._id) : 0); }
+    get clientHeight() { return Math.round(this._id >= 0 ? g.__keel.getRectH(this._id) : 0); }
     get scrollWidth() { return this.clientWidth; }
     get scrollHeight() {
       let maxBottom = this.getBoundingClientRect().bottom;
-      for (const c of this.children) {
+      let c = this.firstElementChild;
+      while (c) {
         const cb = c.getBoundingClientRect().bottom;
         if (cb > maxBottom) maxBottom = cb;
+        c = c.nextElementSibling;
       }
       const ownTop = this.getBoundingClientRect().top;
       return Math.max(this.clientHeight, Math.round(maxBottom - ownTop));
@@ -1862,12 +2146,12 @@
       return Boolean(this._capturedPointers && this._capturedPointers.has(pointerId));
     }
     focus(_options) {
-      if (this.disabled || !this.isConnected) return;
-      const prev = g.document.activeElement;
+      if (this.disabled || !this.isConnected || !doc) return;
+      const prev = doc.activeElement;
       if (prev === this) return;
-      g.document.activeElement = this;
-      host.setFocus(this._id);
-      if (prev && prev !== g.document.body && typeof prev.dispatchEvent === 'function') {
+      doc.activeElement = this;
+      g.__keel.setFocus(this._id);
+      if (prev && prev !== doc.body && typeof prev.dispatchEvent === 'function') {
         prev.dispatchEvent(new FocusEvent('blur', { bubbles: false, relatedTarget: this }));
         prev.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: this }));
       }
@@ -1875,9 +2159,9 @@
       this.dispatchEvent(new FocusEvent('focusin', { bubbles: true, relatedTarget: prev }));
     }
     blur() {
-      if (g.document.activeElement !== this) return;
-      g.document.activeElement = g.document.body;
-      host.setFocus(-1);
+      if (!doc || doc.activeElement !== this) return;
+      doc.activeElement = doc.body;
+      g.__keel.setFocus(-1);
       this.dispatchEvent(new FocusEvent('blur', { bubbles: false, relatedTarget: null }));
       this.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
     }
@@ -1905,26 +2189,44 @@
       return null;
     }
     querySelector(selector) {
-      for (const c of this.childNodes) {
-        if (c.nodeType === 1) {
-          if (c.matches(selector)) return c;
-          const found = c.querySelector(selector);
-          if (found) return found;
+      const host = g.__keel;
+      const stack = [];
+      let cid = host.getLastChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) stack.push(cid);
+        cid = host.getPrevSibling(cid);
+      }
+      while (stack.length > 0) {
+        const id = stack.pop();
+        const el = wrapNode(id);
+        if (el && el.matches(selector)) return el;
+        let child = host.getLastChild(id);
+        while (child >= 0) {
+          if (host.getNodeType(child) === 1) stack.push(child);
+          child = host.getPrevSibling(child);
         }
       }
       return null;
     }
     querySelectorAll(selector) {
       const out = [];
-      const walk = (node) => {
-        for (const c of node.childNodes) {
-          if (c.nodeType === 1) {
-            if (c.matches(selector)) out.push(c);
-            walk(c);
-          }
+      const host = g.__keel;
+      const stack = [];
+      let cid = host.getLastChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) stack.push(cid);
+        cid = host.getPrevSibling(cid);
+      }
+      while (stack.length > 0) {
+        const id = stack.pop();
+        const el = wrapNode(id);
+        if (el && el.matches(selector)) out.push(el);
+        let child = host.getLastChild(id);
+        while (child >= 0) {
+          if (host.getNodeType(child) === 1) stack.push(child);
+          child = host.getPrevSibling(child);
         }
-      };
-      walk(this);
+      }
       return out;
     }
     getElementsByTagName(tag) {
@@ -1949,8 +2251,20 @@
     'onanimationstart', 'onanimationend', 'onanimationiteration', 'ontransitionend',
   ];
   for (const evProp of GLOBAL_EVENT_HANDLERS) {
-    Element.prototype[evProp] = null;
+    Object.defineProperty(Element.prototype, evProp, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return this._inlineHandlers ? (this._inlineHandlers[evProp] ?? null) : null;
+      },
+      set(fn) {
+        if (!this._inlineHandlers) this._inlineHandlers = Object.create(null);
+        this._inlineHandlers[evProp] = typeof fn === 'function' ? fn : null;
+        if (this._id !== undefined) _updateListenerPin(this);
+      },
+    });
   }
+
   class HTMLDivElement extends HTMLElement {}
   class HTMLSpanElement extends HTMLElement {}
   class HTMLLabelElement extends HTMLElement {}
@@ -1972,15 +2286,16 @@
   class HTMLDialogElement extends HTMLElement {}
 
   class HTMLInputElement extends HTMLElement {
-    get value() { return this._value; }
-    set value(v) {
-      this._value = v === null || v === undefined ? '' : String(v);
-      if (this._id >= 0) host.setInputValue(this._id, this._value);
+    get value() {
+      return this._id >= 0 ? g.__keel.getInputValue(this._id) : '';
     }
-    get checked() { return this._checked; }
+    set value(v) {
+      const s = v === null || v === undefined ? '' : String(v);
+      if (this._id >= 0) g.__keel.setInputValue(this._id, s);
+    }
+    get checked() { return this.hasAttribute('checked'); }
     set checked(v) {
-      this._checked = Boolean(v);
-      if (this._checked) this.setAttribute('checked', '');
+      if (v) this.setAttribute('checked', '');
       else this.removeAttribute('checked');
     }
     select() {}
@@ -1988,10 +2303,12 @@
   }
 
   class HTMLTextAreaElement extends HTMLElement {
-    get value() { return this._value; }
+    get value() {
+      return this._id >= 0 ? g.__keel.getInputValue(this._id) : '';
+    }
     set value(v) {
-      this._value = v === null || v === undefined ? '' : String(v);
-      if (this._id >= 0) host.setInputValue(this._id, this._value);
+      const s = v === null || v === undefined ? '' : String(v);
+      if (this._id >= 0) g.__keel.setInputValue(this._id, s);
     }
     select() {}
     setSelectionRange() {}
@@ -2011,18 +2328,21 @@
   }
 
   class HTMLSelectElement extends HTMLElement {
-    get value() { return this._value; }
+    get value() {
+      return this._id >= 0 ? g.__keel.getInputValue(this._id) : '';
+    }
     set value(v) {
-      this._value = v === null || v === undefined ? '' : String(v);
-      if (this._id >= 0) host.setInputValue(this._id, this._value);
+      const s = v === null || v === undefined ? '' : String(v);
+      if (this._id >= 0) g.__keel.setInputValue(this._id, s);
     }
     get options() {
       return this.querySelectorAll('option');
     }
     get selectedIndex() {
+      const cur = this.value;
       const opts = this.options;
       for (let i = 0; i < opts.length; i++) {
-        if (opts[i].value === this._value) return i;
+        if (opts[i].value === cur) return i;
       }
       return opts.length > 0 ? 0 : -1;
     }
@@ -2101,40 +2421,35 @@
       this.documentElement.ownerDocument = this;
       this.head.ownerDocument = this;
       this.body.ownerDocument = this;
-      this.documentElement.parentNode = this;
-      this.head.parentNode = this.documentElement;
-      this.body.parentNode = this.documentElement;
-      this.childNodes.push(this.documentElement);
-      this.documentElement.childNodes.push(this.head, this.body);
       this.activeElement = this.body;
       this.scrollingElement = this.documentElement;
       this.defaultView = g;
     }
     createElement(tag) {
       const lower = String(tag).toLowerCase();
-      const id = host.createElement(lower);
+      const id = g.__keel.createElement(lower);
       const el = instantiateElement(id, lower, false);
       el.ownerDocument = this;
       return el;
     }
     createElementNS(ns, tag) {
       const lower = String(tag).toLowerCase();
-      const id = host.createElement(lower);
       const isSvg = ns === 'http://www.w3.org/2000/svg';
+      const id = g.__keel.createElementNS(lower, isSvg);
       const el = instantiateElement(id, lower, isSvg);
       el.ownerDocument = this;
       return el;
     }
     createTextNode(text) {
       const s = String(text ?? '');
-      const id = host.createText(s);
+      const id = g.__keel.createText(s);
       const t = new Text(id, s);
       t.ownerDocument = this;
       return t;
     }
     createComment(text) {
       const s = String(text ?? '');
-      const id = host.createComment(s);
+      const id = g.__keel.createComment(s);
       const c = new Comment(id, s);
       c.ownerDocument = this;
       return c;
@@ -2153,9 +2468,8 @@
       return new Event('');
     }
     getElementById(id) {
-      const foundId = host.getElementById(String(id));
-      if (foundId >= 0) return _nodesById.get(foundId) || null;
-      return this.documentElement.querySelector('#' + id);
+      const foundId = g.__keel.getElementById(String(id));
+      return foundId >= 0 ? wrapNode(foundId) : null;
     }
     querySelector(sel) { return this.documentElement.querySelector(sel); }
     querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); }
@@ -2177,19 +2491,19 @@
   const _rafs = new Map();
 
   g.performance = {
-    now: () => host.nowMs(),
-    timeOrigin: Date.now(),
+    now: () => g.__keel.nowMs(),
+    timeOrigin: 0,
   };
   g.setTimeout = (fn, delay = 0, ...args) => {
     const id = _nextTimerId++;
-    _timers.set(id, { fn, args, at: host.nowMs() + Math.max(0, Number(delay) || 0), interval: null });
+    _timers.set(id, { fn, args, at: g.__keel.nowMs() + Math.max(0, Number(delay) || 0), interval: null });
     return id;
   };
   g.clearTimeout = (id) => { _timers.delete(id); };
   g.setInterval = (fn, delay = 0, ...args) => {
     const id = _nextTimerId++;
     const ms = Math.max(1, Number(delay) || 1);
-    _timers.set(id, { fn, args, at: host.nowMs() + ms, interval: ms });
+    _timers.set(id, { fn, args, at: g.__keel.nowMs() + ms, interval: ms });
     return id;
   };
   g.clearInterval = (id) => { _timers.delete(id); };
@@ -2229,15 +2543,16 @@
     }
   }
 
-  // ---- Window / Global wiring ----
-  const doc = new Document(host.docId, host.htmlId, host.headId, host.bodyId);
+  // ---- Snapshot-safe Window / Global wiring ----
   const winTarget = new EventTarget();
 
   g.window = g;
   g.self = g;
   g.top = g;
   g.parent = g;
-  g.document = doc;
+  // Lightweight prototype placeholder before `__keelBootDocument` so vendor snapshots
+  // (e.g. React's `canUseDOM` check) succeed without touching Rust `HostSlot`.
+  g.document = Object.create(Document.prototype);
   g.navigator = {
     userAgent: 'Keel/0.1 (Macintosh; Intel Mac OS X 10_15_7) Native Rust Web Engine',
     language: 'ko-KR',
@@ -2246,11 +2561,11 @@
     maxTouchPoints: 0,
   };
   g.location = { href: 'keel://localhost/', protocol: 'keel:', host: 'localhost', hostname: 'localhost', pathname: '/', search: '', hash: '' };
-  g.innerWidth = host.viewportWidth;
-  g.innerHeight = host.viewportHeight;
-  g.outerWidth = host.viewportWidth;
-  g.outerHeight = host.viewportHeight;
-  g.devicePixelRatio = host.dpr;
+  g.innerWidth = 1024;
+  g.innerHeight = 768;
+  g.outerWidth = 1024;
+  g.outerHeight = 768;
+  g.devicePixelRatio = 1;
   g.scrollX = 0;
   g.scrollY = 0;
   g.pageXOffset = 0;
@@ -2340,10 +2655,46 @@
   g.getComputedStyle = (el, pseudoElt) => createComputedStyleProxy(el, pseudoElt);
 
   g.console = {
-    log: (...args) => host.log(0, args.map(String).join(' ')),
-    info: (...args) => host.log(0, args.map(String).join(' ')),
-    warn: (...args) => host.log(1, args.map(String).join(' ')),
-    error: (...args) => host.log(2, args.map(String).join(' ')),
+    log: (...args) => g.__keel.log(0, args.map(String).join(' ')),
+    info: (...args) => g.__keel.log(0, args.map(String).join(' ')),
+    warn: (...args) => g.__keel.log(1, args.map(String).join(' ')),
+    error: (...args) => g.__keel.log(2, args.map(String).join(' ')),
+  };
+
+  // ---- Phase 2: Boot-time Document & GC Registry Initialization ----
+  g.__keelBootDocument = (docId, htmlId, headId, bodyId, width, height, dpr) => {
+    _wrappers = new Map();
+    _listenerPins = new Set();
+    _wrapperRegistry = new FinalizationRegistry((held) => {
+      if (_wrappers && _wrappers.get(held.id) === held.ref) {
+        _wrappers.delete(held.id);
+        g.__keel.onWrapperGc(held.id);
+      }
+    });
+    _timers.clear();
+    _rafs.clear();
+    _mutationObservers.clear();
+    _resizeObservers.clear();
+    _intersectionObservers.clear();
+    _mutationFlushScheduled = false;
+    _resizeFlushScheduled = false;
+    _intersectionFlushScheduled = false;
+
+    g.innerWidth = width;
+    g.innerHeight = height;
+    g.outerWidth = width;
+    g.outerHeight = height;
+    g.devicePixelRatio = dpr;
+    g.performance.timeOrigin = Date.now();
+
+    doc = new Document(docId, htmlId, headId, bodyId);
+    g.document = doc;
+
+    const host = g.__keel;
+    host.markWrapped(docId);
+    host.markWrapped(htmlId);
+    host.markWrapped(headId);
+    host.markWrapped(bodyId);
   };
 
   // ---- Host -> JS hooks ----
@@ -2355,7 +2706,7 @@
   function findFocusableAncestor(node) {
     let cur = node;
     while (cur && cur.nodeType === 1) {
-      if (cur._id >= 0 && host.isFocusable(cur._id)) return cur;
+      if (cur._id >= 0 && g.__keel.isFocusable(cur._id)) return cur;
       if (!cur.disabled && cur.tabIndex >= 0) return cur;
       cur = cur.parentElement;
     }
@@ -2363,7 +2714,7 @@
   }
 
   g.__keelDispatchPointer = (type, targetId, x, y, button) => {
-    const target = _nodesById.get(targetId) || doc.body;
+    const target = wrapNode(targetId) || doc.body;
     const isPtr = POINTER_EVENT_TYPES.has(type);
     const isDown = type === 'pointerdown' || type === 'mousedown';
     const Ctor = isPtr ? PointerEvent : MouseEvent;
@@ -2394,7 +2745,7 @@
   };
 
   g.__keelDispatchClickSequence = (targetId, x, y, button) => {
-    const target = _nodesById.get(targetId) || doc.body;
+    const target = wrapNode(targetId) || doc.body;
     if (target.nodeType === 1 && target.disabled) return;
 
     const ptrDown = new PointerEvent('pointerdown', {
@@ -2497,9 +2848,9 @@
 
     if (type === 'keydown' && !ev.defaultPrevented) {
       if (key === 'Tab') {
-        const nextId = host.nextTabTarget(Boolean(shift));
+        const nextId = g.__keel.nextTabTarget(Boolean(shift));
         if (nextId >= 0) {
-          const nextEl = _nodesById.get(nextId);
+          const nextEl = wrapNode(nextId);
           if (nextEl && typeof nextEl.focus === 'function') nextEl.focus();
         }
       } else if ((key === 'Enter' || key === ' ') && target.nodeType === 1 && (target.localName === 'button' || target.role === 'button')) {
@@ -2535,7 +2886,7 @@
   };
 
   g.__keelTick = () => {
-    const now = host.nowMs();
+    const now = g.__keel.nowMs();
     for (const [id, t] of Array.from(_timers.entries())) {
       if (t.at <= now) {
         if (t.interval !== null) {
