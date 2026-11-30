@@ -2437,9 +2437,11 @@ mod tests {
             })
             .expect("gray strikethrough decoration quad");
 
+        let origin_y = dom.node(para).unwrap().abs_rect.y;
+        let abs_baseline = origin_y + baseline;
         assert!(mark_idx < underline_idx && mark_idx < strike_idx);
-        assert!(scene.quads[underline_idx].bounds[1] > baseline - 0.5);
-        assert!(scene.quads[strike_idx].bounds[1] < baseline);
+        assert!(scene.quads[underline_idx].bounds[1] > abs_baseline - 0.5);
+        assert!(scene.quads[strike_idx].bounds[1] < abs_baseline);
         assert!(scene.quads[underline_idx].bounds[2] > 10.0);
         assert!(scene.quads[strike_idx].bounds[2] > 10.0);
         assert!(!scene.glyphs.is_empty());
