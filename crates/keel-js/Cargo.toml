@@ -12,3 +12,4 @@ style_dom.workspace = true
 v8.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+flate2 = "1"

@@ -2463,6 +2463,12 @@ fn spawn_engine_thread_with_config(
                 let wait = if core
                     .engine
                     .as_ref()
+                    .is_some_and(|e| e.js.has_pending_native_jobs())
+                {
+                    Duration::from_millis(4)
+                } else if core
+                    .engine
+                    .as_ref()
                     .is_some_and(|e| e.style.has_active_animations())
                 {
                     Duration::from_millis(16)
