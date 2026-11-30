@@ -1729,6 +1729,7 @@ dependencies = [
  "bytemuck",
  "keel-dom",
  "keel-layout",
+ "keel-style",
  "parley",
  "png",
  "pollster",

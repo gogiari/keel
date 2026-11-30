@@ -372,6 +372,7 @@ mod tests {
             scroll_offset: [0.0, 0.0],
             max_scroll,
             clip_rect: Some(viewport_rect),
+            clip_radii: [0.0; 4],
             translate: [0.0, 0.0],
             opacity: 1.0,
             viewport_rect,
@@ -417,6 +418,7 @@ mod tests {
         let dl = Arc::new(DisplayList {
             quads: Vec::new(),
             glyphs: Vec::new(),
+            gradients: Vec::new(),
             batches: Vec::new(),
             layers: vec![root, outer, inner],
             clear_color: [1.0; 4],

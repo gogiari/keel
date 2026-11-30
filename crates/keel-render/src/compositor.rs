@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 use keel_dom::{NodeId, Rect};
 
 /// Maximum number of compositor layers uploaded into the GPU layer storage buffer.
-/// 256 layers * 32 bytes = 8 KiB, trivially updated at 120-240Hz without rebuilding geometry.
+/// 256 layers * 48 bytes = 12 KiB, trivially updated at 120-240Hz without rebuilding geometry.
 pub const MAX_COMPOSITOR_LAYERS: usize = 256;
 
 /// Per-layer compositor state stored on `DisplayList::layers`.
@@ -19,6 +19,8 @@ pub struct CompositorLayer {
     pub max_scroll: [f32; 2],
     /// Optional clip rectangle in CSS px (`None` = unclipped).
     pub clip_rect: Option<Rect>,
+    /// Corner radii `[tl, tr, br, bl]` in CSS px for rounded `overflow: hidden` SDF clipping.
+    pub clip_radii: [f32; 4],
     /// Additional GPU compositor translation `[dx, dy]` in CSS px (e.g. CSS transitions / overscroll).
     pub translate: [f32; 2],
     /// Additional GPU compositor opacity multiplier (`0.0..=1.0`, default `1.0`).
@@ -39,6 +41,7 @@ impl Default for CompositorLayer {
             scroll_offset: [0.0, 0.0],
             max_scroll: [0.0, 0.0],
             clip_rect: None,
+            clip_radii: [0.0; 4],
             translate: [0.0, 0.0],
             opacity: 1.0,
             viewport_rect: Rect::default(),
@@ -56,6 +59,7 @@ impl CompositorLayer {
             scroll_offset: [0.0, 0.0],
             max_scroll: [0.0, 0.0],
             clip_rect: None,
+            clip_radii: [0.0; 4],
             translate: [0.0, 0.0],
             opacity: 1.0,
             viewport_rect,
@@ -65,7 +69,7 @@ impl CompositorLayer {
     }
 }
 
-/// 32-byte GPU storage buffer element matching `struct GpuLayer` in `quad.wgsl` and `glyph.wgsl`.
+/// 48-byte GPU storage buffer element matching `struct GpuLayer` in `quad.wgsl` and `glyph.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
 pub struct GpuLayer {
@@ -73,13 +77,50 @@ pub struct GpuLayer {
     pub transform_opacity: [f32; 4],
     /// `[min_x, min_y, max_x, max_y]` in CSS pixels.
     pub clip_rect: [f32; 4],
+    /// `[tl, tr, br, bl]` corner radii of `clip_rect` in CSS pixels.
+    pub clip_radii: [f32; 4],
 }
 
 impl GpuLayer {
     pub const IDENTITY: Self = Self {
         transform_opacity: [0.0, 0.0, 1.0, 0.0],
         clip_rect: [0.0, 0.0, 0.0, 0.0],
+        clip_radii: [0.0, 0.0, 0.0, 0.0],
     };
+}
+
+/// Computes the effective corner radii `[tl, tr, br, bl]` of the intersection `eff = a ∩ b`
+/// of two axis-aligned rounded clip rects.
+fn intersect_clip_radii(a: Rect, a_radii: [f32; 4], b: Rect, b_radii: [f32; 4], eff: Rect) -> [f32; 4] {
+    if eff.width <= 0.0 || eff.height <= 0.0 {
+        return [0.0; 4];
+    }
+    const EPS: f32 = 0.01;
+    let a_l = (eff.x - a.x).abs() < EPS;
+    let a_t = (eff.y - a.y).abs() < EPS;
+    let a_r = ((eff.x + eff.width) - (a.x + a.width)).abs() < EPS;
+    let a_b = ((eff.y + eff.height) - (a.y + a.height)).abs() < EPS;
+
+    let b_l = (eff.x - b.x).abs() < EPS;
+    let b_t = (eff.y - b.y).abs() < EPS;
+    let b_r = ((eff.x + eff.width) - (b.x + b.width)).abs() < EPS;
+    let b_b = ((eff.y + eff.height) - (b.y + b.height)).abs() < EPS;
+
+    let corner = |from_a: bool, ra: f32, from_b: bool, rb: f32| -> f32 {
+        match (from_a, from_b) {
+            (true, true) => ra.max(rb),
+            (false, true) => rb,
+            (true, false) => ra,
+            (false, false) => 0.0,
+        }
+    };
+
+    [
+        corner(a_l && a_t, a_radii[0], b_l && b_t, b_radii[0]),
+        corner(a_r && a_t, a_radii[1], b_r && b_t, b_radii[1]),
+        corner(a_r && a_b, a_radii[2], b_r && b_b, b_radii[2]),
+        corner(a_l && a_b, a_radii[3], b_l && b_b, b_radii[3]),
+    ]
 }
 
 /// Flattens a hierarchical `CompositorLayer` slice (where `parent_layer < index`) into
@@ -92,7 +133,7 @@ pub fn pack_gpu_layers(layers: &[CompositorLayer]) -> Vec<GpuLayer> {
     let count = layers.len().min(MAX_COMPOSITOR_LAYERS);
     let mut resolved_offsets: Vec<(f32, f32)> = Vec::with_capacity(count);
     let mut resolved_opacity: Vec<f32> = Vec::with_capacity(count);
-    let mut resolved_clips: Vec<Option<Rect>> = Vec::with_capacity(count);
+    let mut resolved_clips: Vec<Option<(Rect, [f32; 4])>> = Vec::with_capacity(count);
     let mut out = Vec::with_capacity(count);
 
     for (i, layer) in layers.iter().take(count).enumerate() {
@@ -107,14 +148,23 @@ pub fn pack_gpu_layers(layers: &[CompositorLayer]) -> Vec<GpuLayer> {
                 let pop = resolved_opacity[p];
                 let pclip = resolved_clips[p];
 
-                let shifted_own_clip = layer.clip_rect.map(|r| Rect {
-                    x: r.x + pdx,
-                    y: r.y + pdy,
-                    width: r.width,
-                    height: r.height,
+                let shifted_own_clip = layer.clip_rect.map(|r| {
+                    (
+                        Rect {
+                            x: r.x + pdx,
+                            y: r.y + pdy,
+                            width: r.width,
+                            height: r.height,
+                        },
+                        layer.clip_radii,
+                    )
                 });
                 let eff_clip = match (pclip, shifted_own_clip) {
-                    (Some(a), Some(b)) => Some(a.intersect(b)),
+                    (Some((a, ar)), Some((b, br))) => {
+                        let inter = a.intersect(b);
+                        let ir = intersect_clip_radii(a, ar, b, br, inter);
+                        Some((inter, ir))
+                    }
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
@@ -126,20 +176,26 @@ pub fn pack_gpu_layers(layers: &[CompositorLayer]) -> Vec<GpuLayer> {
                     eff_clip,
                 )
             } else {
-                (own_dx, own_dy, own_op, layer.clip_rect)
+                (
+                    own_dx,
+                    own_dy,
+                    own_op,
+                    layer.clip_rect.map(|r| (r, layer.clip_radii)),
+                )
             };
 
         resolved_offsets.push((total_dx, total_dy));
         resolved_opacity.push(total_op);
         resolved_clips.push(eff_clip);
 
-        let (clip_enabled, clip_rect) = match eff_clip {
-            Some(r) => (1.0, [r.x, r.y, r.x + r.width, r.y + r.height]),
-            None => (0.0, [0.0, 0.0, 0.0, 0.0]),
+        let (clip_enabled, clip_rect, clip_radii) = match eff_clip {
+            Some((r, radii)) => (1.0, [r.x, r.y, r.x + r.width, r.y + r.height], radii),
+            None => (0.0, [0.0, 0.0, 0.0, 0.0], [0.0; 4]),
         };
         out.push(GpuLayer {
             transform_opacity: [total_dx, total_dy, total_op, clip_enabled],
             clip_rect,
+            clip_radii,
         });
     }
 
@@ -171,6 +227,7 @@ mod tests {
                 width: 400.0,
                 height: 300.0,
             }),
+            clip_radii: [12.0, 12.0, 12.0, 12.0],
             translate: [5.0, 0.0],
             opacity: 0.8,
             viewport_rect: Rect {
@@ -192,6 +249,7 @@ mod tests {
                 width: 200.0,
                 height: 150.0,
             }),
+            clip_radii: [6.0, 6.0, 6.0, 6.0],
             translate: [0.0, 0.0],
             opacity: 0.5,
             viewport_rect: Rect {
@@ -209,9 +267,71 @@ mod tests {
         assert_eq!(packed[0], GpuLayer::IDENTITY);
         assert_eq!(packed[1].transform_opacity, [5.0, -40.0, 0.8, 1.0]);
         assert_eq!(packed[1].clip_rect, [10.0, 20.0, 410.0, 320.0]);
+        assert_eq!(packed[1].clip_radii, [12.0, 12.0, 12.0, 12.0]);
         // Child shifted by parent offset (+5, -40): own clip becomes (5, 10, 205, 160),
         // intersected with parent clip (10, 20, 410, 320) -> (10, 20, 205, 160).
+        // TL corner comes from parent (12.0), BR comes from child (6.0), TR & BL are mixed edges (0.0).
         assert_eq!(packed[2].transform_opacity, [-5.0, -55.0, 0.4, 1.0]);
         assert_eq!(packed[2].clip_rect, [10.0, 20.0, 205.0, 160.0]);
+        assert_eq!(packed[2].clip_radii, [12.0, 0.0, 6.0, 0.0]);
+    }
+
+    #[test]
+    fn gpu_layer_alignment_and_nested_rounded_clip_preservation() {
+        assert_eq!(std::mem::size_of::<GpuLayer>(), 48);
+        assert_eq!(std::mem::size_of::<GpuLayer>() % 16, 0);
+
+        let root = CompositorLayer::root(
+            0,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+        );
+        let rounded_parent = CompositorLayer {
+            node_id: 1,
+            clip_rect: Some(Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 300.0,
+                height: 200.0,
+            }),
+            clip_radii: [10.0, 10.0, 10.0, 10.0],
+            parent_layer: 0,
+            ..Default::default()
+        };
+        // Unrounded child scroller with identical bounds inherits parent's rounded corners
+        let unrounded_child = CompositorLayer {
+            node_id: 2,
+            clip_rect: Some(Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 300.0,
+                height: 200.0,
+            }),
+            clip_radii: [0.0; 4],
+            parent_layer: 1,
+            ..Default::default()
+        };
+        // Strictly inset rounded child keeps its own radii
+        let inner_rounded = CompositorLayer {
+            node_id: 3,
+            clip_rect: Some(Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 100.0,
+                height: 80.0,
+            }),
+            clip_radii: [4.0, 8.0, 12.0, 16.0],
+            parent_layer: 1,
+            ..Default::default()
+        };
+
+        let packed = pack_gpu_layers(&[root, rounded_parent, unrounded_child, inner_rounded]);
+        assert_eq!(packed[1].clip_radii, [10.0, 10.0, 10.0, 10.0]);
+        assert_eq!(packed[2].clip_radii, [10.0, 10.0, 10.0, 10.0]);
+        assert_eq!(packed[3].clip_radii, [4.0, 8.0, 12.0, 16.0]);
     }
 }
