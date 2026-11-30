@@ -1,9 +1,13 @@
+pub mod fonts;
+
+use fonts::{FontBootInfo, SystemFontManager, font_families_from_computed};
 use keel_dom::{Dom, NodeId, NodeKind, Rect};
 use parley::{
-    FontContext, FontFamily, FontWeight, GenericFamily, Layout as ParleyLayout, LayoutContext,
-    LineHeight, StyleProperty,
+    FontContext, FontFamily, FontFamilyName, FontWeight, GenericFamily, Layout as ParleyLayout,
+    LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
 };
 use std::collections::HashMap;
+use std::path::Path;
 use style::color::ColorSpace;
 use style::properties::ComputedValues;
 use stylo_taffy::Atom;
@@ -18,10 +22,87 @@ use taffy::{
 
 pub type TextBrush = [u8; 4];
 
+const MAX_MEASURE_CACHE_ENTRIES: usize = 2048;
+
+#[inline]
+fn f32_cache_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CachedFontFamily {
+    Named(String),
+    Generic(u8),
+}
+
+impl CachedFontFamily {
+    fn from_parley(family: &FontFamilyName<'_>) -> Self {
+        match family {
+            FontFamilyName::Named(name) => Self::Named(name.as_ref().to_string()),
+            FontFamilyName::Generic(g) => Self::Generic(*g as u8),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TextShapeKey {
+    text: String,
+    font_size_bits: u32,
+    font_weight_bits: u32,
+    line_height_bits: u32,
+    color: [u8; 4],
+    families: Vec<CachedFontFamily>,
+    font_epoch: u64,
+}
+
+impl TextShapeKey {
+    fn new(
+        text: &str,
+        font_size: f32,
+        font_weight: f32,
+        line_height: f32,
+        color: [u8; 4],
+        families: &[FontFamilyName<'_>],
+        font_epoch: u64,
+    ) -> Self {
+        Self {
+            text: text.to_string(),
+            font_size_bits: f32_cache_bits(font_size),
+            font_weight_bits: f32_cache_bits(font_weight),
+            line_height_bits: f32_cache_bits(line_height),
+            color,
+            families: families.iter().map(CachedFontFamily::from_parley).collect(),
+            font_epoch,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TextMeasureKey {
+    shape: TextShapeKey,
+    max_width_bits: Option<u32>,
+}
+
+struct CachedLayoutMeta {
+    shape_key: TextShapeKey,
+    broken_max_width_bits: Option<u32>,
+    last_pass: u64,
+}
+
 pub struct TextContext {
     pub font_cx: FontContext,
     pub layout_cx: LayoutContext<TextBrush>,
     pub layouts: HashMap<NodeId, ParleyLayout<TextBrush>>,
+    font_manager: SystemFontManager,
+    layout_meta: HashMap<NodeId, CachedLayoutMeta>,
+    measure_cache: HashMap<TextMeasureKey, (f32, f32)>,
+    layout_pass: u64,
+    font_epoch: u64,
+    shape_count: u64,
 }
 
 impl Default for TextContext {
@@ -32,15 +113,125 @@ impl Default for TextContext {
 
 impl TextContext {
     pub fn new() -> Self {
+        let (font_cx, font_manager) = SystemFontManager::new_fast_boot();
         Self {
-            font_cx: FontContext::new(),
+            font_cx,
             layout_cx: LayoutContext::new(),
             layouts: HashMap::new(),
+            font_manager,
+            layout_meta: HashMap::new(),
+            measure_cache: HashMap::new(),
+            layout_pass: 0,
+            font_epoch: 0,
+            shape_count: 0,
         }
+    }
+
+    /// Creates a `TextContext` using an explicit list of curated candidate font paths.
+    /// Falls back to full system font scanning if none of the paths yield any fonts.
+    pub fn with_curated_paths(candidate_paths: &[&Path]) -> Self {
+        let (font_cx, font_manager) = SystemFontManager::from_curated_paths(candidate_paths);
+        Self {
+            font_cx,
+            layout_cx: LayoutContext::new(),
+            layouts: HashMap::new(),
+            font_manager,
+            layout_meta: HashMap::new(),
+            measure_cache: HashMap::new(),
+            layout_pass: 0,
+            font_epoch: 0,
+            shape_count: 0,
+        }
+    }
+
+    pub fn font_boot_info(&self) -> &FontBootInfo {
+        self.font_manager.boot_info()
+    }
+
+    pub fn has_system_fonts(&self) -> bool {
+        self.font_manager.has_system_fonts()
+    }
+
+    pub fn is_background_font_scan_running(&self) -> bool {
+        self.font_manager.is_background_scan_running()
+    }
+
+    /// Starts a non-blocking background full system font scan if not already started/loaded.
+    pub fn start_background_system_font_scan(&mut self) {
+        self.font_manager
+            .start_background_scan(&self.font_cx.collection);
+    }
+
+    /// Non-blocking check for completion of a background full system font scan.
+    /// Returns `true` if newly merged system fonts resolved previously-missing families/glyphs.
+    pub fn poll_system_fonts(&mut self) -> bool {
+        let invalidated = self
+            .font_manager
+            .poll_background_scan(&mut self.font_cx.collection);
+        if invalidated {
+            self.font_epoch = self.font_epoch.wrapping_add(1);
+            self.measure_cache.clear();
+        }
+        invalidated
+    }
+
+    /// Synchronously ensures full system fonts are loaded and merged into `font_cx`.
+    /// Returns `true` if cached layouts were invalidated due to newly resolved fonts.
+    pub fn ensure_system_fonts_loaded(&mut self) -> bool {
+        let invalidated = self
+            .font_manager
+            .ensure_system_fonts_loaded(&mut self.font_cx.collection);
+        if invalidated {
+            self.font_epoch = self.font_epoch.wrapping_add(1);
+            self.measure_cache.clear();
+        }
+        invalidated
+    }
+
+    /// Total number of Parley shaping invocations performed by this context (useful for profiling/tests).
+    pub fn shape_count(&self) -> u64 {
+        self.shape_count
     }
 
     pub fn clear_layouts(&mut self) {
         self.layouts.clear();
+        self.layout_meta.clear();
+        self.measure_cache.clear();
+    }
+
+    fn begin_layout_pass(&mut self) {
+        self.poll_system_fonts();
+        self.layout_pass = self.layout_pass.wrapping_add(1);
+    }
+
+    fn end_layout_pass(&mut self) {
+        let pass = self.layout_pass;
+        let layouts = &mut self.layouts;
+        self.layout_meta.retain(|id, meta| {
+            let keep = meta.last_pass == pass;
+            if !keep {
+                layouts.remove(id);
+            }
+            keep
+        });
+    }
+
+    fn check_families_for_lazy_scan(&mut self, families: &[FontFamilyName<'_>]) {
+        if self.font_manager.has_system_fonts() {
+            return;
+        }
+        let mut missing_names: Vec<String> = Vec::new();
+        for family in families {
+            if let FontFamilyName::Named(name) = family
+                && self.font_cx.collection.family_id(name.as_ref()).is_none()
+            {
+                missing_names.push(name.as_ref().to_string());
+            }
+        }
+        for name in missing_names {
+            self.font_manager
+                .note_unresolved_family(&self.font_cx.collection, &name);
+        }
     }
 
     pub fn shape_text(
@@ -52,6 +243,31 @@ impl TextContext {
         color: [u8; 4],
         max_width: Option<f32>,
     ) -> ParleyLayout<TextBrush> {
+        let default_families = [FontFamilyName::Generic(GenericFamily::SansSerif)];
+        self.shape_text_with_families(
+            text,
+            font_size,
+            font_weight,
+            line_height,
+            color,
+            max_width,
+            &default_families,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shape_text_with_families(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: f32,
+        line_height: f32,
+        color: [u8; 4],
+        max_width: Option<f32>,
+        families: &[FontFamilyName<'_>],
+    ) -> ParleyLayout<TextBrush> {
+        self.check_families_for_lazy_scan(families);
+
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, 1.0, true);
@@ -59,13 +275,168 @@ impl TextContext {
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(font_weight)));
         builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(line_height)));
         builder.push_default(StyleProperty::Brush(color));
-        builder.push_default(StyleProperty::FontFamily(FontFamily::from(
-            GenericFamily::SansSerif,
-        )));
+        if families.is_empty() {
+            builder.push_default(StyleProperty::FontFamily(FontFamily::from(
+                GenericFamily::SansSerif,
+            )));
+        } else {
+            builder.push_default(StyleProperty::FontFamily(FontFamily::from(families)));
+        }
         let mut layout = builder.build(text);
         layout.break_all_lines(max_width);
+        self.shape_count = self.shape_count.wrapping_add(1);
+
+        if !self.font_manager.has_system_fonts() && layout_has_missing_glyphs(&layout) {
+            self.font_manager.note_missing_glyph(&self.font_cx.collection);
+        }
+
         layout
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn measure_or_cache_layout(
+        &mut self,
+        id: NodeId,
+        text: &str,
+        font_size: f32,
+        font_weight: f32,
+        line_height: f32,
+        color: [u8; 4],
+        max_width: Option<f32>,
+        families: &[FontFamilyName<'_>],
+        run_mode: RunMode,
+        sizing_mode: SizingMode,
+    ) -> (f32, f32) {
+        let shape_key = TextShapeKey::new(
+            text,
+            font_size,
+            font_weight,
+            line_height,
+            color,
+            families,
+            self.font_epoch,
+        );
+        let max_width_bits = max_width.map(f32_cache_bits);
+        let store_for_render =
+            run_mode == RunMode::PerformLayout || sizing_mode == SizingMode::ContentSize;
+
+        // Fast path 1: exact match against this node's existing shaped + broken Parley layout.
+        if let Some(meta) = self.layout_meta.get_mut(&id)
+            && meta.shape_key == shape_key
+        {
+            if meta.broken_max_width_bits == max_width_bits {
+                if let Some(existing) = self.layouts.get(&id) {
+                    if store_for_render {
+                        meta.last_pass = self.layout_pass;
+                    }
+                    return (existing.width(), existing.height());
+                }
+            } else {
+                // Same shaped text, different `max_width`: check intrinsic measure cache first
+                // for sizing probes so we don't disturb the final broken layout.
+                if run_mode != RunMode::PerformLayout {
+                    let measure_key = TextMeasureKey {
+                        shape: shape_key.clone(),
+                        max_width_bits,
+                    };
+                    if let Some(&dims) = self.measure_cache.get(&measure_key) {
+                        if store_for_render && meta.last_pass == 0 {
+                            meta.last_pass = self.layout_pass;
+                        }
+                        return dims;
+                    }
+                }
+
+                // Reuse already-shaped `ParleyLayout` and only re-run fast line breaking
+                // (avoids re-running HarfRust shaping during Taffy's multi-pass probes).
+                if let Some(existing) = self.layouts.get_mut(&id) {
+                    existing.break_all_lines(max_width);
+                    let dims = (existing.width(), existing.height());
+                    meta.broken_max_width_bits = max_width_bits;
+                    if store_for_render {
+                        meta.last_pass = self.layout_pass;
+                    }
+                    if self.measure_cache.len() >= MAX_MEASURE_CACHE_ENTRIES {
+                        self.measure_cache.clear();
+                    }
+                    self.measure_cache.insert(
+                        TextMeasureKey {
+                            shape: shape_key,
+                            max_width_bits,
+                        },
+                        dims,
+                    );
+                    return dims;
+                }
+            }
+        }
+
+        // Fast path 2: probe-only call where we don't need to build a layout for rendering.
+        if !store_for_render && self.layouts.contains_key(&id) {
+            let measure_key = TextMeasureKey {
+                shape: shape_key.clone(),
+                max_width_bits,
+            };
+            if let Some(&dims) = self.measure_cache.get(&measure_key) {
+                return dims;
+            }
+        }
+
+        // Cache miss: shape once with Parley and store so subsequent probes in the same pass
+        // only call `break_all_lines` instead of re-shaping.
+        let layout = self.shape_text_with_families(
+            text,
+            font_size,
+            font_weight,
+            line_height,
+            color,
+            max_width,
+            families,
+        );
+        let dims = (layout.width(), layout.height());
+
+        if self.measure_cache.len() >= MAX_MEASURE_CACHE_ENTRIES {
+            self.measure_cache.clear();
+        }
+        self.measure_cache.insert(
+            TextMeasureKey {
+                shape: shape_key.clone(),
+                max_width_bits,
+            },
+            dims,
+        );
+
+        self.layouts.insert(id, layout);
+        self.layout_meta.insert(
+            id,
+            CachedLayoutMeta {
+                shape_key,
+                broken_max_width_bits: max_width_bits,
+                last_pass: if store_for_render {
+                    self.layout_pass
+                } else {
+                    0
+                },
+            },
+        );
+
+        dims
+    }
+}
+
+fn layout_has_missing_glyphs(layout: &ParleyLayout<TextBrush>) -> bool {
+    for line in layout.lines() {
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                for glyph in glyph_run.glyphs() {
+                    if glyph.id == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn rgba_from_computed_color(cv: &ComputedValues) -> [u8; 4] {
@@ -105,10 +476,10 @@ fn input_display_text(dom: &Dom, id: NodeId) -> (String, bool) {
     if !el.input_value.is_empty() {
         return (el.input_value.clone(), false);
     }
-    if let Some(ph) = el.get_attr("placeholder") {
-        if !ph.is_empty() {
-            return (ph.to_string(), true);
-        }
+    if let Some(ph) = el.get_attr("placeholder")
+        && !ph.is_empty()
+    {
+        return (ph.to_string(), true);
     }
     (String::new(), false)
 }
@@ -129,7 +500,15 @@ fn is_text_only_container(dom: &Dom, id: NodeId) -> bool {
     has_text
 }
 
-fn text_style_for_node(dom: &Dom, node_id: NodeId) -> (f32, f32, f32, [u8; 4]) {
+struct TextStyleSpec {
+    font_size: f32,
+    weight: f32,
+    line_height: f32,
+    color: [u8; 4],
+    families: Vec<FontFamilyName<'static>>,
+}
+
+fn text_style_for_node(dom: &Dom, node_id: NodeId) -> TextStyleSpec {
     let mut cur = Some(node_id);
     while let Some(pid) = cur {
         if let Some(cv) = dom.nodes[pid].computed_values() {
@@ -142,11 +521,24 @@ fn text_style_for_node(dom: &Dom, node_id: NodeId) -> (f32, f32, f32, [u8; 4]) {
                 style::values::computed::font::LineHeight::Length(l) => l.0.px(),
             };
             let color = rgba_from_computed_color(&cv);
-            return (font_size, weight, line_height, color);
+            let families = font_families_from_computed(&font.font_family);
+            return TextStyleSpec {
+                font_size,
+                weight,
+                line_height,
+                color,
+                families,
+            };
         }
         cur = dom.nodes[pid].parent;
     }
-    (16.0, 400.0, 22.4, [15, 23, 42, 255])
+    TextStyleSpec {
+        font_size: 16.0,
+        weight: 400.0,
+        line_height: 22.4,
+        color: [15, 23, 42, 255],
+        families: vec![FontFamilyName::Generic(GenericFamily::SansSerif)],
+    }
 }
 
 struct KeelLayoutTree<'a> {
@@ -274,9 +666,9 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                 } else {
                     (tree.dom.collect_text(id), false)
                 };
-                let (font_size, weight, line_height, mut color) = text_style_for_node(tree.dom, id);
+                let mut text_style = text_style_for_node(tree.dom, id);
                 if is_placeholder {
-                    color = [148, 163, 184, 200];
+                    text_style.color = [148, 163, 184, 200];
                 }
                 let is_input = is_input_leaf(tree.dom, id);
                 let style = tree.dom.nodes[id].taffy_style.clone();
@@ -289,7 +681,9 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                             if is_input {
                                 return Size {
                                     width: known_dimensions.width.unwrap_or(180.0),
-                                    height: known_dimensions.height.unwrap_or(line_height.ceil()),
+                                    height: known_dimensions
+                                        .height
+                                        .unwrap_or(text_style.line_height.ceil()),
                                 };
                             }
                             return Size::ZERO;
@@ -300,31 +694,31 @@ impl<'a> LayoutPartialTree for KeelLayoutTree<'a> {
                             (None, AvailableSpace::MinContent) => Some(0.0),
                             (None, AvailableSpace::MaxContent) => None,
                         };
-                        let layout = tree.text.shape_text(
+                        let (layout_w, layout_h) = tree.text.measure_or_cache_layout(
+                            id,
                             &text,
-                            font_size,
-                            weight,
-                            line_height,
-                            color,
+                            text_style.font_size,
+                            text_style.weight,
+                            text_style.line_height,
+                            text_style.color,
                             max_width,
+                            &text_style.families,
+                            inputs.run_mode,
+                            inputs.sizing_mode,
                         );
-                        let measured = Size {
-                            width: known_dimensions
-                                .width
-                                .unwrap_or_else(|| {
-                                    let w = (layout.width() + 1.0).ceil();
-                                    if is_input { w.max(180.0) } else { w }
-                                }),
-                            height: known_dimensions
-                                .height
-                                .unwrap_or_else(|| layout.height().ceil().max(if is_input { line_height.ceil() } else { 0.0 })),
-                        };
-                        if inputs.run_mode == RunMode::PerformLayout
-                            || inputs.sizing_mode == SizingMode::ContentSize
-                        {
-                            tree.text.layouts.insert(id, layout);
+                        Size {
+                            width: known_dimensions.width.unwrap_or_else(|| {
+                                let w = (layout_w + 1.0).ceil();
+                                if is_input { w.max(180.0) } else { w }
+                            }),
+                            height: known_dimensions.height.unwrap_or_else(|| {
+                                layout_h.ceil().max(if is_input {
+                                    text_style.line_height.ceil()
+                                } else {
+                                    0.0
+                                })
+                            }),
                         }
-                        measured
                     },
                 );
             }
@@ -461,12 +855,12 @@ impl<'a> RoundTree for KeelLayoutTree<'a> {
 }
 
 pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height: f32) {
-    // Clear caches for clean v0 recomputation (incremental dirty cache is v1).
+    // Clear Taffy caches for clean recomputation while preserving unchanged Parley text layouts.
     for (_, node) in dom.nodes.iter_mut() {
         node.taffy_cache.clear();
         node.hoisted_children.clear();
     }
-    text.clear_layouts();
+    text.begin_layout_pass();
 
     // Ensure root <html> and <body> cover at least viewport width/height so fixed overlays span full screen.
     let html_id = dom.html_id;
@@ -491,6 +885,7 @@ pub fn layout_document(dom: &mut Dom, text: &mut TextContext, width: f32, height
         round_layout(&mut tree, root);
     }
 
+    text.end_layout_pass();
     compute_abs_rects(dom, html_id, 0.0, 0.0);
 }
 
@@ -616,6 +1011,21 @@ fn hit_test_node(dom: &Dom, id: NodeId, px: f32, py: f32) -> Option<NodeId> {
 mod tests {
     use super::*;
     use keel_style::StyleEngine;
+    use std::time::Instant;
+
+    fn collect_glyph_ids(layout: &ParleyLayout<TextBrush>) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                    for glyph in glyph_run.glyphs() {
+                        ids.push(glyph.id);
+                    }
+                }
+            }
+        }
+        ids
+    }
 
     #[test]
     fn taffy_parley_layouts_grid_and_text_in_place() {
@@ -687,9 +1097,305 @@ mod tests {
         layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
 
         let mr = dom.get_bounding_client_rect(modal);
-        assert!((mr.x - 250.0).abs() < 2.0, "expected centered x~250, got {}", mr.x);
-        assert!((mr.y - 200.0).abs() < 2.0, "expected centered y~200, got {}", mr.y);
+        assert!(
+            (mr.x - 250.0).abs() < 2.0,
+            "expected centered x~250, got {}",
+            mr.x
+        );
+        assert!(
+            (mr.y - 200.0).abs() < 2.0,
+            "expected centered y~200, got {}",
+            mr.y
+        );
         assert_eq!(hit_test(&dom, 400.0, 300.0), Some(modal));
         assert_eq!(hit_test(&dom, 20.0, 20.0), Some(behind));
+    }
+
+    #[test]
+    fn fast_boot_skips_eager_system_scan_and_resolves_generics() {
+        let t0 = Instant::now();
+        let mut text_ctx = TextContext::new();
+        let boot_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert!(
+            !text_ctx.font_boot_info().loaded_paths.is_empty(),
+            "curated OS font paths should load on desktop"
+        );
+        assert!(
+            !text_ctx.has_system_fonts(),
+            "fast boot should not eagerly scan full system fonts"
+        );
+        // Generous ceiling for debug/CI variance; release is typically <3ms.
+        assert!(
+            boot_ms < 250.0,
+            "fast boot TextContext::new() took unexpectedly long: {boot_ms:.2}ms"
+        );
+
+        for generic in [
+            GenericFamily::SansSerif,
+            GenericFamily::SystemUi,
+            GenericFamily::Monospace,
+            GenericFamily::Serif,
+        ] {
+            let count = text_ctx.font_cx.collection.generic_families(generic).count();
+            assert!(
+                count > 0,
+                "generic family {generic:?} should have at least one curated font"
+            );
+        }
+
+        // Verify monospace and serif actually resolve to distinct font metrics/faces.
+        let mono_layout = text_ctx.shape_text_with_families(
+            "iiiiMMMM",
+            16.0,
+            400.0,
+            22.0,
+            [255, 255, 255, 255],
+            None,
+            &[FontFamilyName::Generic(GenericFamily::Monospace)],
+        );
+        let sans_layout = text_ctx.shape_text_with_families(
+            "iiiiMMMM",
+            16.0,
+            400.0,
+            22.0,
+            [255, 255, 255, 255],
+            None,
+            &[FontFamilyName::Generic(GenericFamily::SansSerif)],
+        );
+        assert!(mono_layout.width() > 0.0 && sans_layout.width() > 0.0);
+        // In monospace, 'i' and 'M' have identical advances so "iiiiMMMM" differs in width from proportional sans.
+        assert!(
+            (mono_layout.width() - sans_layout.width()).abs() > 1.0,
+            "expected monospace ({}) and sans-serif ({}) widths to differ",
+            mono_layout.width(),
+            sans_layout.width()
+        );
+    }
+
+    #[test]
+    fn system_ui_bold_weight_resolves_distinct_static_face() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 2.0);
+        style.add_author_stylesheet(
+            r#"
+            body { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", Helvetica, sans-serif; }
+            .reg { font-weight: 400; font-size: 20px; }
+            .bold { font-weight: 700; font-size: 20px; }
+            "#,
+        );
+        let reg = dom.create_element("div");
+        dom.set_attribute(reg, "class", "reg");
+        let reg_txt = dom.create_text("Keel Native Web Engine");
+        dom.append_child(reg, reg_txt);
+        dom.append_child(dom.body_id, reg);
+
+        let bold = dom.create_element("div");
+        dom.set_attribute(bold, "class", "bold");
+        let bold_txt = dom.create_text("Keel Native Web Engine");
+        dom.append_child(bold, bold_txt);
+        dom.append_child(dom.body_id, bold);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        let first_face = |layout: &ParleyLayout<TextBrush>| -> Option<(u64, u32)> {
+            for line in layout.lines() {
+                for item in line.items() {
+                    if let PositionedLayoutItem::GlyphRun(gr) = item {
+                        let f = gr.run().font();
+                        return Some((f.data.id(), f.index));
+                    }
+                }
+            }
+            None
+        };
+
+        let reg_face = first_face(&text_ctx.layouts[&reg]).expect("regular face");
+        let bold_face = first_face(&text_ctx.layouts[&bold]).expect("bold face");
+        assert_ne!(
+            reg_face, bold_face,
+            "font-weight 400 ({reg_face:?}) and 700 ({bold_face:?}) must resolve to distinct static font faces"
+        );
+    }
+
+    #[test]
+    fn korean_hangul_shapes_from_frame_one_without_full_system_scan() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 2.0);
+        style.add_author_stylesheet(
+            r#"
+            body { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", Helvetica, sans-serif; }
+            .ko-generic { font-family: sans-serif; font-size: 16px; }
+            .ko-explicit { font-family: "Apple SD Gothic Neo", sans-serif; font-size: 16px; }
+            "#,
+        );
+
+        let generic_el = dom.create_element("div");
+        dom.set_attribute(generic_el, "class", "ko-generic");
+        let generic_txt = dom.create_text("안녕하세요 Keel 엔진");
+        dom.append_child(generic_el, generic_txt);
+        dom.append_child(dom.body_id, generic_el);
+
+        let explicit_el = dom.create_element("div");
+        dom.set_attribute(explicit_el, "class", "ko-explicit");
+        let explicit_txt = dom.create_text("한글 렌더링 테스트");
+        dom.append_child(explicit_el, explicit_txt);
+        dom.append_child(dom.body_id, explicit_el);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        for (label, id) in [("generic", generic_el), ("explicit", explicit_el)] {
+            let layout = text_ctx
+                .layouts
+                .get(&id)
+                .expect("Korean node should have Parley layout");
+            let glyphs = collect_glyph_ids(layout);
+            assert!(
+                !glyphs.is_empty(),
+                "{label} Korean text should produce shaped glyphs"
+            );
+            assert!(
+                glyphs.iter().all(|&gid| gid != 0),
+                "{label} Korean text should not fall back to .notdef glyph 0: {glyphs:?}"
+            );
+            assert!(layout.width() > 40.0, "{label} Korean width should be positive");
+        }
+
+        // Neither `-apple-system`, `sans-serif`, nor `"Apple SD Gothic Neo"` should require full system scan.
+        assert!(
+            !text_ctx.has_system_fonts() && !text_ctx.is_background_font_scan_running(),
+            "curated Korean + Latin stack should not trigger background full system scan"
+        );
+    }
+
+    #[test]
+    fn graceful_fallback_when_curated_paths_missing() {
+        let nonexistent = [Path::new("/nonexistent/keel-font-test-does-not-exist.ttf")];
+        let mut text_ctx = TextContext::with_curated_paths(&nonexistent);
+        assert!(
+            text_ctx.has_system_fonts(),
+            "missing curated paths must gracefully fall back to full system scan"
+        );
+        let layout = text_ctx.shape_text("Fallback OK", 16.0, 400.0, 22.0, [0, 0, 0, 255], None);
+        let glyphs = collect_glyph_ids(&layout);
+        assert!(!glyphs.is_empty() && glyphs.iter().all(|&g| g != 0));
+    }
+
+    #[test]
+    fn lazy_background_scan_triggers_on_unknown_family_and_merges_cleanly() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .custom { font-family: "Georgia", serif; font-size: 18px; }
+            "#,
+        );
+        let el = dom.create_element("div");
+        dom.set_attribute(el, "class", "custom");
+        let txt = dom.create_text("Georgia fallback test");
+        dom.append_child(el, txt);
+        dom.append_child(dom.body_id, el);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // Frame 1 renders immediately with serif fallback while background scan runs non-blockingly.
+        let r1 = dom.get_bounding_client_rect(el);
+        assert!(r1.width > 50.0 && r1.height > 15.0);
+        assert!(
+            text_ctx.is_background_font_scan_running() || text_ctx.has_system_fonts(),
+            "unknown CSS family should trigger background full system scan"
+        );
+
+        // Waiting for background scan merges cleanly into collection without breaking layout.
+        let _invalidated = text_ctx.ensure_system_fonts_loaded();
+        assert!(text_ctx.has_system_fonts());
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let r2 = dom.get_bounding_client_rect(el);
+        assert!(r2.width > 50.0 && r2.height > 15.0);
+    }
+
+    #[test]
+    fn parley_layout_cache_reuses_unchanged_nodes_and_prunes_removed() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .row { display: flex; gap: 12px; }
+            .item { padding: 8px; font-family: sans-serif; font-size: 16px; }
+            .mono { font-family: monospace; font-size: 16px; }
+            "#,
+        );
+        let row = dom.create_element("div");
+        dom.set_attribute(row, "class", "row");
+        dom.append_child(dom.body_id, row);
+
+        let a = dom.create_element("div");
+        dom.set_attribute(a, "class", "item");
+        let a_txt = dom.create_text("Static label");
+        dom.append_child(a, a_txt);
+        dom.append_child(row, a);
+
+        let b = dom.create_element("div");
+        dom.set_attribute(b, "class", "item");
+        let b_txt = dom.create_text("Count: 0");
+        dom.append_child(b, b_txt);
+        dom.append_child(row, b);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let shapes_frame1 = text_ctx.shape_count();
+        assert!(shapes_frame1 >= 2);
+        assert!(text_ctx.layouts.contains_key(&a));
+        assert!(text_ctx.layouts.contains_key(&b));
+
+        // Frame 2 with zero changes -> 0 Parley shapes!
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        assert_eq!(
+            text_ctx.shape_count(),
+            shapes_frame1,
+            "unchanged frame should reuse cached Parley layouts without re-shaping"
+        );
+
+        // Frame 3: mutate only `b`'s text -> `a` stays cached, only `b` re-shapes.
+        dom.set_text(b_txt, "Count: 1");
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let shapes_frame3 = text_ctx.shape_count();
+        assert!(
+            shapes_frame3 > shapes_frame1,
+            "mutated text node must re-shape"
+        );
+        assert!(
+            shapes_frame3 - shapes_frame1 <= 2,
+            "only mutated node should re-shape (got {} shapes)",
+            shapes_frame3 - shapes_frame1
+        );
+
+        // Frame 4: change `a`'s CSS font-family -> `a` re-shapes with monospace.
+        let prev_a_w = text_ctx.layouts[&a].width();
+        dom.set_attribute(a, "class", "item mono");
+        style.resolve(&mut dom);
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        let new_a_w = text_ctx.layouts[&a].width();
+        assert!(
+            (new_a_w - prev_a_w).abs() > 0.5,
+            "changing font-family from sans-serif ({prev_a_w}) to monospace ({new_a_w}) must invalidate cache and re-shape"
+        );
+
+        // Frame 5: hide `b` -> pruned from `text_ctx.layouts`.
+        dom.set_attribute(b, "style", "display: none");
+        style.resolve(&mut dom);
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        assert!(
+            !text_ctx.layouts.contains_key(&b),
+            "hidden node must be pruned from active layouts"
+        );
+        assert!(text_ctx.layouts.contains_key(&a));
     }
 }
