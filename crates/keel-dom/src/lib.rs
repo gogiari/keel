@@ -679,6 +679,11 @@ impl Dom {
     }
 
     #[inline]
+    pub fn child_at(&self, id: NodeId, index: usize) -> Option<NodeId> {
+        self.nodes.get(id).and_then(|n| n.children.get(index).copied())
+    }
+
+    #[inline]
     pub fn is_connected(&self, id: NodeId) -> bool {
         self.nodes
             .get(id)
@@ -1221,5 +1226,8 @@ mod tests {
         assert_eq!(dom.compare_document_position(parent, a), 16 | 4); // CONTAINED_BY | FOLLOWING
         assert_eq!(dom.compare_document_position(a, parent), 8 | 2); // CONTAINS | PRECEDING
         assert_ne!(dom.compare_document_position(a, detached) & 1, 0); // DISCONNECTED
+        assert_eq!(dom.child_at(parent, 0), Some(a));
+        assert_eq!(dom.child_at(parent, 1), Some(b));
+        assert_eq!(dom.child_at(parent, 2), None);
     }
 }

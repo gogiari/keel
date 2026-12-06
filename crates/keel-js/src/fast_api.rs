@@ -503,6 +503,34 @@ pub(crate) static OVERLOADS_GET_CHILD_COUNT: SyncOverloads<1> = SyncOverloads([C
     &INFO_GET_CHILD_COUNT.0,
 )]);
 
+pub(crate) extern "C" fn fast_get_child_at(
+    _recv: v8::Local<v8::Object>,
+    id: u32,
+    index: u32,
+    options: &FastApiCallbackOptions,
+) -> i32 {
+    host_slot(options).with_dom(|dom| {
+        dom.child_at(id as usize, index as usize)
+            .map(|cid| cid as i32)
+            .unwrap_or(-1)
+    })
+}
+
+pub(crate) static INFO_GET_CHILD_AT: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+    Type::Int32.as_info(),
+    &[
+        Type::V8Value.as_info(),
+        Type::Uint32.as_info(),
+        Type::Uint32.as_info(),
+        Type::CallbackOptions.as_info(),
+    ],
+    Int64Representation::Number,
+));
+pub(crate) static OVERLOADS_GET_CHILD_AT: SyncOverloads<1> = SyncOverloads([CFunction::new(
+    fast_get_child_at as *const c_void,
+    &INFO_GET_CHILD_AT.0,
+)]);
+
 pub(crate) extern "C" fn fast_is_connected(
     _recv: v8::Local<v8::Object>,
     id: u32,

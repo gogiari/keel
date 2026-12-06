@@ -770,6 +770,7 @@ pub(crate) fn push_webgpu_external_references(v: &mut Vec<ExternalReference>) {
     push_cb!(cb_gpu_command_encoder_finish);
     push_cb!(cb_gpu_queue_write_buffer);
     push_cb!(cb_gpu_queue_write_texture);
+    push_cb!(cb_gpu_queue_copy_external_image_to_texture);
     push_cb!(cb_gpu_queue_submit);
     push_cb!(cb_gpu_queue_on_submitted_work_done);
     push_cb!(cb_gpu_canvas_configure);
@@ -895,6 +896,12 @@ pub(crate) fn install_webgpu_bindings(scope: &mut v8::PinScope<'_, '_>) {
     set_gpu_fn(scope, gpu, "commandEncoderFinish", cb_gpu_command_encoder_finish);
     set_gpu_fn(scope, gpu, "queueWriteBuffer", cb_gpu_queue_write_buffer);
     set_gpu_fn(scope, gpu, "queueWriteTexture", cb_gpu_queue_write_texture);
+    set_gpu_fn(
+        scope,
+        gpu,
+        "queueCopyExternalImageToTexture",
+        cb_gpu_queue_copy_external_image_to_texture,
+    );
     set_gpu_fn(scope, gpu, "queueSubmit", cb_gpu_queue_submit);
     set_gpu_fn(scope, gpu, "queueOnSubmittedWorkDone", cb_gpu_queue_on_submitted_work_done);
     set_gpu_fn(scope, gpu, "canvasConfigure", cb_gpu_canvas_configure);
@@ -4564,6 +4571,309 @@ pub(crate) fn cb_gpu_queue_write_texture(
     }
 }
 
+/// Extracts a `(copy_w x copy_h)` sub-rectangle from a premultiplied RGBA8 `tiny_skia::Pixmap`,
+/// applying `origin`, `flip_y`, `premultiplied_alpha`, and optional R/B swizzle for BGRA textures.
+fn extract_premul_pixmap_for_webgpu(
+    pm: &tiny_skia::Pixmap,
+    origin_x: u32,
+    origin_y: u32,
+    copy_w: u32,
+    copy_h: u32,
+    flip_y: bool,
+    premultiplied_alpha: bool,
+    swap_rb: bool,
+) -> Vec<u8> {
+    let pw = pm.width() as i64;
+    let ph = pm.height() as i64;
+    let src = pm.data();
+    let mut out = vec![0u8; (copy_w as usize) * (copy_h as usize) * 4];
+    for row in 0..copy_h {
+        let sy = origin_y as i64
+            + if flip_y {
+                (copy_h - 1 - row) as i64
+            } else {
+                row as i64
+            };
+        if sy < 0 || sy >= ph {
+            continue;
+        }
+        let row_dst_base = (row as usize) * (copy_w as usize) * 4;
+        let row_src_base = (sy as usize) * (pw as usize) * 4;
+        for col in 0..copy_w {
+            let sx = origin_x as i64 + col as i64;
+            if sx < 0 || sx >= pw {
+                continue;
+            }
+            let s_idx = row_src_base + (sx as usize) * 4;
+            let d_idx = row_dst_base + (col as usize) * 4;
+            let pr = src[s_idx];
+            let pg = src[s_idx + 1];
+            let pb = src[s_idx + 2];
+            let a = src[s_idx + 3];
+            let (r, g, b) = if premultiplied_alpha || a == 0 || a == 255 {
+                (pr, pg, pb)
+            } else {
+                let a32 = a as u32;
+                let half = a32 / 2;
+                (
+                    (((pr as u32) * 255 + half) / a32).min(255) as u8,
+                    (((pg as u32) * 255 + half) / a32).min(255) as u8,
+                    (((pb as u32) * 255 + half) / a32).min(255) as u8,
+                )
+            };
+            if swap_rb {
+                out[d_idx] = b;
+                out[d_idx + 1] = g;
+                out[d_idx + 2] = r;
+                out[d_idx + 3] = a;
+            } else {
+                out[d_idx] = r;
+                out[d_idx + 1] = g;
+                out[d_idx + 2] = b;
+                out[d_idx + 3] = a;
+            }
+        }
+    }
+    out
+}
+
+/// Extracts a `(copy_w x copy_h)` sub-rectangle from a straight RGBA8 buffer (`ImageData`),
+/// applying `origin`, `flip_y`, `premultiplied_alpha`, and optional R/B swizzle for BGRA textures.
+fn extract_straight_rgba_for_webgpu(
+    raw: &[u8],
+    src_w: u32,
+    src_h: u32,
+    origin_x: u32,
+    origin_y: u32,
+    copy_w: u32,
+    copy_h: u32,
+    flip_y: bool,
+    premultiplied_alpha: bool,
+    swap_rb: bool,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (copy_w as usize) * (copy_h as usize) * 4];
+    let sw = src_w as i64;
+    let sh = src_h as i64;
+    for row in 0..copy_h {
+        let sy = origin_y as i64
+            + if flip_y {
+                (copy_h - 1 - row) as i64
+            } else {
+                row as i64
+            };
+        if sy < 0 || sy >= sh {
+            continue;
+        }
+        let row_dst_base = (row as usize) * (copy_w as usize) * 4;
+        let row_src_base = (sy as usize) * (src_w as usize) * 4;
+        for col in 0..copy_w {
+            let sx = origin_x as i64 + col as i64;
+            if sx < 0 || sx >= sw {
+                continue;
+            }
+            let s_idx = row_src_base + (sx as usize) * 4;
+            if s_idx + 4 > raw.len() {
+                continue;
+            }
+            let d_idx = row_dst_base + (col as usize) * 4;
+            let sr = raw[s_idx];
+            let sg = raw[s_idx + 1];
+            let sb = raw[s_idx + 2];
+            let a = raw[s_idx + 3];
+            let (r, g, b) = if premultiplied_alpha && a < 255 {
+                let a32 = a as u32;
+                (
+                    (((sr as u32) * a32 + 127) / 255) as u8,
+                    (((sg as u32) * a32 + 127) / 255) as u8,
+                    (((sb as u32) * a32 + 127) / 255) as u8,
+                )
+            } else {
+                (sr, sg, sb)
+            };
+            if swap_rb {
+                out[d_idx] = b;
+                out[d_idx + 1] = g;
+                out[d_idx + 2] = r;
+                out[d_idx + 3] = a;
+            } else {
+                out[d_idx] = r;
+                out[d_idx + 1] = g;
+                out[d_idx + 2] = b;
+                out[d_idx + 3] = a;
+            }
+        }
+    }
+    out
+}
+
+/// Native zero-JS-copy implementation of `GPUQueue.prototype.copyExternalImageToTexture`
+/// supporting `HTMLCanvasElement` (kind=0), `HTMLImageElement` src string (kind=1),
+/// encoded image bytes e.g. `blob:` URL (kind=2), and straight RGBA8 `ImageData` (kind=3).
+pub(crate) fn cb_gpu_queue_copy_external_image_to_texture(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let kind = args.get(0).uint32_value(scope).unwrap_or(u32::MAX);
+    let src_val = args.get(1);
+    let src_w = args.get(2).uint32_value(scope).unwrap_or(0);
+    let src_h = args.get(3).uint32_value(scope).unwrap_or(0);
+    let origin_x = args.get(4).uint32_value(scope).unwrap_or(0);
+    let origin_y = args.get(5).uint32_value(scope).unwrap_or(0);
+    let flip_y = args.get(6).boolean_value(scope);
+    let premultiplied_alpha = args.get(7).boolean_value(scope);
+    let Some(p_dest) = parse_texel_copy_texture_args(scope, args.get(8)) else {
+        throw_error(scope, "copyExternalImageToTexture invalid destination");
+        return;
+    };
+    let copy_w = args.get(9).uint32_value(scope).unwrap_or(0);
+    let copy_h = args.get(10).uint32_value(scope).unwrap_or(0);
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+
+    // Resolve destination texture format first (dropping webgpu borrow before reading canvas2d).
+    let dest_resolved = {
+        let slot = scope.get_slot::<HostSlot>().unwrap();
+        let state = slot.webgpu.borrow();
+        state.resolve_texel_texture(p_dest)
+    };
+    let Some(dest) = dest_resolved else {
+        throw_error(
+            scope,
+            "copyExternalImageToTexture destination texture not found",
+        );
+        return;
+    };
+    let swap_rb = matches!(
+        dest.texture.format(),
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
+
+    let pixels_opt: Option<Vec<u8>> = match kind {
+        0 => {
+            // HTMLCanvasElement: read Canvas2D surface pixmap directly in Rust.
+            let node_id = src_val.uint32_value(scope).unwrap_or(0) as usize;
+            let pm = {
+                let slot = scope.get_slot::<HostSlot>().unwrap();
+                let mut c2d = slot.canvas2d.borrow_mut();
+                slot.with_dom(|dom| c2d.canvas_pixmap_copy(dom, node_id))
+            };
+            pm.map(|p| {
+                extract_premul_pixmap_for_webgpu(
+                    &p,
+                    origin_x,
+                    origin_y,
+                    copy_w,
+                    copy_h,
+                    flip_y,
+                    premultiplied_alpha,
+                    swap_rb,
+                )
+            })
+        }
+        1 => {
+            // HTMLImageElement: decode data URI / local file via Canvas2D image cache.
+            let src_str = src_val.to_rust_string_lossy(scope);
+            let pm = {
+                let slot = scope.get_slot::<HostSlot>().unwrap();
+                let mut c2d = slot.canvas2d.borrow_mut();
+                c2d.image_src_pixmap_copy(&src_str)
+            };
+            pm.map(|p| {
+                extract_premul_pixmap_for_webgpu(
+                    &p,
+                    origin_x,
+                    origin_y,
+                    copy_w,
+                    copy_h,
+                    flip_y,
+                    premultiplied_alpha,
+                    swap_rb,
+                )
+            })
+        }
+        2 => {
+            // Encoded image bytes (e.g. from blob: URL)
+            let raw_encoded = match extract_buffer_bytes(scope, src_val, None, None, false) {
+                Ok(b) => b,
+                Err(_) => return,
+            };
+            crate::canvas2d::decode_bytes_to_pixmap(&raw_encoded).map(|p| {
+                extract_premul_pixmap_for_webgpu(
+                    &p,
+                    origin_x,
+                    origin_y,
+                    copy_w,
+                    copy_h,
+                    flip_y,
+                    premultiplied_alpha,
+                    swap_rb,
+                )
+            })
+        }
+        3 => {
+            // ImageData / raw straight RGBA8 buffer
+            let raw = match extract_buffer_bytes(scope, src_val, None, None, false) {
+                Ok(b) => b,
+                Err(e) => {
+                    throw_error(scope, &e);
+                    return;
+                }
+            };
+            let w_src = if src_w > 0 { src_w } else { copy_w };
+            let h_src = if src_h > 0 { src_h } else { copy_h };
+            Some(extract_straight_rgba_for_webgpu(
+                &raw,
+                w_src,
+                h_src,
+                origin_x,
+                origin_y,
+                copy_w,
+                copy_h,
+                flip_y,
+                premultiplied_alpha,
+                swap_rb,
+            ))
+        }
+        _ => None,
+    };
+
+    let Some(pixels) = pixels_opt else {
+        return;
+    };
+
+    let res: Result<(), String> = {
+        let slot = scope.get_slot::<HostSlot>().unwrap();
+        let mut state = slot.webgpu.borrow_mut();
+        state.ensure_backend().map(|backend| {
+            backend.queue().write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &dest.texture,
+                    mip_level: dest.mip_level,
+                    origin: dest.origin,
+                    aspect: dest.aspect,
+                },
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(copy_w * 4),
+                    rows_per_image: Some(copy_h),
+                },
+                wgpu::Extent3d {
+                    width: copy_w,
+                    height: copy_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        })
+    };
+
+    if let Err(e) = res {
+        throw_error(scope, &e);
+    }
+}
+
 pub(crate) fn cb_gpu_queue_submit(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -5106,5 +5416,212 @@ mod tests {
         let comp: serde_json::Value = serde_json::from_str(&comp_str).expect("comp json");
         assert_eq!(comp["ok"], true, "snapshot compute failed: {comp_str}");
         assert_eq!(comp["out"], serde_json::json!([6, 12, 18, 24]));
+    }
+
+    fn run_copy_external_image_suite(from_snapshot: bool) {
+        use base64::Engine as _;
+        // Build a real 2x2 PNG data URI:
+        // (0,0)=Red [255,0,0,255], (1,0)=Green [0,255,0,255],
+        // (0,1)=Blue [0,0,255,255], (1,1)=Yellow [255,255,0,255]
+        let mut png_img = image::RgbaImage::new(2, 2);
+        png_img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        png_img.put_pixel(1, 0, image::Rgba([0, 255, 0, 255]));
+        png_img.put_pixel(0, 1, image::Rgba([0, 0, 255, 255]));
+        png_img.put_pixel(1, 1, image::Rgba([255, 255, 0, 255]));
+        let mut png_bytes = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            image::DynamicImage::ImageRgba8(png_img)
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("encode 2x2 png");
+        }
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+
+        let mut dom = Dom::new();
+        let mut rt = if from_snapshot {
+            let snap = V8Runtime::create_snapshot("").expect("create base snapshot");
+            V8Runtime::from_snapshot_owned(snap, &mut dom, 400.0, 300.0, 1.0)
+                .expect("from_snapshot_owned")
+        } else {
+            V8Runtime::new(&mut dom, 400.0, 300.0, 1.0).expect("V8Runtime::new")
+        };
+
+        let script = format!(
+            r#"
+            globalThis.__copyExtResult = null;
+            (async () => {{
+              const adapter = await navigator.gpu.requestAdapter();
+              const device = await adapter.requestDevice();
+
+              async function readTex(tex, w, h) {{
+                const bpr = Math.ceil((w * 4) / 256) * 256;
+                const staging = device.createBuffer({{
+                  size: bpr * h,
+                  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                }});
+                const enc = device.createCommandEncoder();
+                enc.copyTextureToBuffer(
+                  {{ texture: tex }},
+                  {{ buffer: staging, bytesPerRow: bpr, rowsPerImage: h }},
+                  {{ width: w, height: h, depthOrArrayLayers: 1 }},
+                );
+                device.queue.submit([enc.finish()]);
+                await staging.mapAsync(GPUMapMode.READ);
+                const mapped = new Uint8Array(staging.getMappedRange());
+                const pixels = [];
+                for (let y = 0; y < h; y++) {{
+                  for (let x = 0; x < w; x++) {{
+                    const o = y * bpr + x * 4;
+                    pixels.push([mapped[o], mapped[o + 1], mapped[o + 2], mapped[o + 3]]);
+                  }}
+                }}
+                staging.unmap();
+                staging.destroy();
+                return pixels;
+              }}
+
+              // 1. HTMLCanvasElement (4x4 with 4 colored 2x2 quadrants)
+              const canvas = document.createElement('canvas');
+              canvas.width = 4;
+              canvas.height = 4;
+              const ctx = canvas.getContext('2d');
+              ctx.fillStyle = 'rgb(255, 0, 0)'; ctx.fillRect(0, 0, 2, 2);     // TL red
+              ctx.fillStyle = 'rgb(0, 255, 0)'; ctx.fillRect(2, 0, 2, 2);     // TR green
+              ctx.fillStyle = 'rgb(0, 0, 255)'; ctx.fillRect(0, 2, 2, 2);     // BL blue
+              ctx.fillStyle = 'rgb(255, 255, 0)'; ctx.fillRect(2, 2, 2, 2);   // BR yellow
+
+              const texCanvas = device.createTexture({{
+                size: [4, 4, 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+              }});
+              device.queue.copyExternalImageToTexture({{ source: canvas }}, {{ texture: texCanvas }}, [4, 4]);
+              const canvasPixels = await readTex(texCanvas, 4, 4);
+
+              // 2. HTMLCanvasElement sub-rect with origin + flipY into BGRA texture
+              const texSubFlip = device.createTexture({{
+                size: [2, 4, 1],
+                format: 'bgra8unorm',
+                usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+              }});
+              device.queue.copyExternalImageToTexture(
+                {{ source: canvas, origin: [2, 0], flipY: true }},
+                {{ texture: texSubFlip }},
+                {{ width: 2, height: 4 }},
+              );
+              const subFlipPixels = await readTex(texSubFlip, 2, 4);
+
+              // 3. HTMLImageElement (2x2 PNG data URI, normal + flipY)
+              const img = new Image();
+              img.src = "{data_uri}";
+              const texImg = device.createTexture({{
+                size: [2, 2, 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+              }});
+              device.queue.copyExternalImageToTexture({{ source: img }}, {{ texture: texImg }}, [2, 2]);
+              const imgPixels = await readTex(texImg, 2, 2);
+
+              const texImgFlip = device.createTexture({{
+                size: [2, 2, 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+              }});
+              device.queue.copyExternalImageToTexture({{ source: img, flipY: true }}, {{ texture: texImgFlip }}, [2, 2]);
+              const imgFlipPixels = await readTex(texImgFlip, 2, 2);
+
+              // 4. ImageData with premultipliedAlpha + origin + flipY
+              const idata = new ImageData(new Uint8ClampedArray([
+                200, 100, 0, 128,   10, 20, 30, 255,
+                40,  50,  60, 255,  100, 200, 50, 128,
+              ]), 2, 2);
+              const texId = device.createTexture({{
+                size: [1, 2, 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+              }});
+              device.queue.copyExternalImageToTexture(
+                {{ source: idata, origin: {{ x: 0, y: 0 }}, flipY: true }},
+                {{ texture: texId, premultipliedAlpha: true }},
+                [1, 2],
+              );
+              const idataPixels = await readTex(texId, 1, 2);
+
+              globalThis.__copyExtResult = JSON.stringify({{
+                ok: true,
+                canvasTL: canvasPixels[0],
+                canvasTR: canvasPixels[3],
+                canvasBL: canvasPixels[12],
+                canvasBR: canvasPixels[15],
+                subFlipTop: subFlipPixels[0],
+                subFlipBot: subFlipPixels[6],
+                imgPixels,
+                imgFlipPixels,
+                idataPixels,
+              }});
+            }})().catch((e) => {{
+              globalThis.__copyExtResult = JSON.stringify({{ ok: false, error: String(e && e.stack || e) }});
+            }});
+            "#
+        );
+
+        rt.eval(&mut dom, &script, "test-copy-ext.js")
+            .expect("eval copyExternalImageToTexture test");
+        rt.tick(&mut dom).expect("tick");
+
+        let res_str = rt
+            .eval_string(&mut dom, "String(globalThis.__copyExtResult)", "read-copy-ext.js")
+            .expect("read copyExtResult");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&res_str).expect("valid JSON copyExtResult");
+        assert_eq!(parsed["ok"], true, "copyExternalImageToTexture failed: {res_str}");
+
+        // 1. Canvas quadrants (RGBA8)
+        assert_eq!(parsed["canvasTL"], serde_json::json!([255, 0, 0, 255]));
+        assert_eq!(parsed["canvasTR"], serde_json::json!([0, 255, 0, 255]));
+        assert_eq!(parsed["canvasBL"], serde_json::json!([0, 0, 255, 255]));
+        assert_eq!(parsed["canvasBR"], serde_json::json!([255, 255, 0, 255]));
+
+        // 2. Canvas right half (x=2..4) flipped vertically into BGRA8:
+        // top row came from BR yellow (RGBA [255,255,0,255] -> BGRA [0,255,255,255])
+        // bottom row came from TR green (RGBA [0,255,0,255] -> BGRA [0,255,0,255])
+        assert_eq!(parsed["subFlipTop"], serde_json::json!([0, 255, 255, 255]));
+        assert_eq!(parsed["subFlipBot"], serde_json::json!([0, 255, 0, 255]));
+
+        // 3. HTMLImageElement 2x2 PNG (normal and flipY)
+        assert_eq!(
+            parsed["imgPixels"],
+            serde_json::json!([
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [255, 255, 0, 255],
+            ])
+        );
+        assert_eq!(
+            parsed["imgFlipPixels"],
+            serde_json::json!([
+                [0, 0, 255, 255],
+                [255, 255, 0, 255],
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+            ])
+        );
+
+        // 4. ImageData col 0 flipped + premultiplied:
+        // top = (0,1) [40,50,60,255], bottom = (0,0) [200,100,0,128] premul -> [100,50,0,128]
+        assert_eq!(
+            parsed["idataPixels"],
+            serde_json::json!([[40, 50, 60, 255], [100, 50, 0, 128]])
+        );
+    }
+
+    #[test]
+    fn webgpu_copy_external_image_to_texture_works_fresh_and_snapshot() {
+        run_copy_external_image_suite(false);
+        run_copy_external_image_suite(true);
     }
 }

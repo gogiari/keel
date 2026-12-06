@@ -12,7 +12,7 @@ use crate::native_escape::{
 use crate::{
     DOM_PRELUDE_JS, cb_compare_document_position, cb_contains, cb_create_comment,
     cb_create_element, cb_create_element_ns, cb_create_text, cb_get_active_element,
-    cb_get_attribute, cb_get_attribute_names, cb_get_child_count, cb_get_client_height,
+    cb_get_attribute, cb_get_attribute_names, cb_get_child_at, cb_get_child_count, cb_get_client_height,
     cb_get_client_width, cb_get_computed_style, cb_get_element_by_id, cb_get_first_child,
     cb_get_input_value, cb_get_last_child, cb_get_next_sibling, cb_get_node_type, cb_get_parent,
     cb_get_prev_sibling, cb_get_rect_h, cb_get_rect_w, cb_get_rect_x, cb_get_rect_y,
@@ -110,6 +110,7 @@ pub fn external_references() -> &'static [ExternalReference] {
             push_fast_refs!(v, cb_get_prev_sibling, fast_get_prev_sibling, INFO_GET_PREV_SIBLING, OVERLOADS_GET_PREV_SIBLING);
             push_fast_refs!(v, cb_get_node_type, fast_get_node_type, INFO_GET_NODE_TYPE, OVERLOADS_GET_NODE_TYPE);
             push_fast_refs!(v, cb_get_child_count, fast_get_child_count, INFO_GET_CHILD_COUNT, OVERLOADS_GET_CHILD_COUNT);
+            push_fast_refs!(v, cb_get_child_at, fast_get_child_at, INFO_GET_CHILD_AT, OVERLOADS_GET_CHILD_AT);
             push_fast_refs!(v, cb_is_connected, fast_is_connected, INFO_IS_CONNECTED, OVERLOADS_IS_CONNECTED);
             push_fast_refs!(v, cb_contains, fast_contains, INFO_CONTAINS, OVERLOADS_CONTAINS);
             push_fast_refs!(v, cb_is_svg, fast_is_svg, INFO_IS_SVG, OVERLOADS_IS_SVG);

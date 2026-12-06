@@ -1365,6 +1365,15 @@ struct CachedDrawImage {
     last_used: u64,
 }
 
+pub(crate) fn decode_bytes_to_pixmap(bytes: &[u8]) -> Option<Pixmap> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let dyn_img = reader.decode().ok()?;
+    let rgba = dyn_img.to_rgba8();
+    straight_rgba_to_pixmap(rgba.width(), rgba.height(), rgba.as_raw())
+}
+
 fn decode_image_src_to_pixmap(src: &str) -> Option<Pixmap> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
@@ -1402,12 +1411,7 @@ fn decode_image_src_to_pixmap(src: &str) -> Option<Pixmap> {
         std::fs::read(path).ok()?
     };
 
-    let reader = image::ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()?;
-    let dyn_img = reader.decode().ok()?;
-    let rgba = dyn_img.to_rgba8();
-    straight_rgba_to_pixmap(rgba.width(), rgba.height(), rgba.as_raw())
+    decode_bytes_to_pixmap(&bytes)
 }
 
 // ============================================================================
@@ -1774,6 +1778,18 @@ impl Canvas2dState {
             self.surfaces.insert(node_id, Canvas2dSurface::new(w, h));
         }
         self.surfaces.get_mut(&node_id).unwrap()
+    }
+
+    /// Returns a cloned premultiplied RGBA8 `Pixmap` for a Canvas2D element (used by WebGPU
+    /// `GPUQueue.copyExternalImageToTexture` without bouncing pixels through JS).
+    pub(crate) fn canvas_pixmap_copy(&mut self, dom: &Dom, node_id: NodeId) -> Option<Pixmap> {
+        self.ensure_surface_with_dom(dom, node_id).pixmap.clone()
+    }
+
+    /// Returns a cloned premultiplied RGBA8 `Pixmap` for an `<img>` `src` string via the
+    /// Canvas2D decoded-image LRU cache.
+    pub(crate) fn image_src_pixmap_copy(&mut self, src: &str) -> Option<Pixmap> {
+        self.get_or_decode_image(src).cloned()
     }
 
     fn get_or_decode_image(&mut self, src: &str) -> Option<&Pixmap> {

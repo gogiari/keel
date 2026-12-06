@@ -10,6 +10,7 @@
   let _wrappers = null;        // Map<NodeId, WeakRef<Node>>
   let _wrapperRegistry = null; // FinalizationRegistry<{ id, ref }>
   let _listenerPins = null;    // Set<Node> for connected nodes with active listeners
+  let _activeNodeIterators = null; // Set<WeakRef<NodeIterator>> for live pre-removal tracking
   let _imeComposing = false;
   let _imeTarget = null;
   let _colorScheme = 'light';
@@ -60,7 +61,26 @@
     } else {
       return null;
     }
-    node.ownerDocument = doc;
+    let ownerDoc = doc;
+    if (_wrappers) {
+      let pid = host.getParent(id);
+      while (pid >= 0) {
+        if (doc && pid === doc._id) {
+          ownerDoc = doc;
+          break;
+        }
+        const pwr = _wrappers.get(pid);
+        if (pwr) {
+          const pnode = pwr.deref();
+          if (pnode) {
+            ownerDoc = pnode.nodeType === 9 ? pnode : (pnode.ownerDocument || doc);
+            break;
+          }
+        }
+        pid = host.getParent(pid);
+      }
+    }
+    node.ownerDocument = ownerDoc;
     host.markWrapped(id);
     return node;
   }
@@ -2090,10 +2110,17 @@
   const NodeFilter = {
     SHOW_ALL: 0xFFFFFFFF,
     SHOW_ELEMENT: 0x1,
+    SHOW_ATTRIBUTE: 0x2,
     SHOW_TEXT: 0x4,
+    SHOW_CDATA_SECTION: 0x8,
+    SHOW_ENTITY_REFERENCE: 0x10,
+    SHOW_ENTITY: 0x20,
+    SHOW_PROCESSING_INSTRUCTION: 0x40,
     SHOW_COMMENT: 0x80,
     SHOW_DOCUMENT: 0x100,
+    SHOW_DOCUMENT_TYPE: 0x200,
     SHOW_DOCUMENT_FRAGMENT: 0x400,
+    SHOW_NOTATION: 0x800,
     FILTER_ACCEPT: 1,
     FILTER_REJECT: 2,
     FILTER_SKIP: 3,
@@ -2248,6 +2275,262 @@
     }
   }
 
+  // ---- NodeIterator (WHATWG live pre-removal tracking for DOMPurify / CKEditor) ----
+  function _treeOrderPrev(node, root) {
+    if (!node || node === root) return null;
+    let sib = node.previousSibling;
+    if (sib) {
+      while (sib.lastChild) sib = sib.lastChild;
+      return sib;
+    }
+    const p = node.parentNode;
+    return p && (p === root || root.contains(p)) ? p : null;
+  }
+
+  function _treeOrderNextFollowingSubtree(node, root) {
+    let cur = node;
+    while (cur && cur !== root) {
+      if (cur.nextSibling) return cur.nextSibling;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function _treeOrderNext(node, root) {
+    if (!node) return null;
+    if (node.firstChild) return node.firstChild;
+    return _treeOrderNextFollowingSubtree(node, root);
+  }
+
+  function _notifyNodeIteratorsBeforeRemove(removedNode) {
+    if (!_activeNodeIterators || _activeNodeIterators.size === 0 || !removedNode) return;
+    for (const wr of _activeNodeIterators) {
+      const iter = wr.deref();
+      if (!iter) {
+        _activeNodeIterators.delete(wr);
+        continue;
+      }
+      if (removedNode === iter.root) continue;
+      if (!removedNode.contains(iter._referenceNode)) continue;
+      if (iter._pointerBeforeReferenceNode) {
+        const next = _treeOrderNextFollowingSubtree(removedNode, iter.root);
+        if (next) {
+          iter._referenceNode = next;
+          continue;
+        }
+        iter._pointerBeforeReferenceNode = false;
+      }
+      const prev = _treeOrderPrev(removedNode, iter.root);
+      iter._referenceNode = prev || iter.root;
+    }
+  }
+
+  class NodeIterator {
+    constructor(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) {
+      if (!root) throw new TypeError("Failed to execute 'createNodeIterator': root is required");
+      this.root = root;
+      this.whatToShow = whatToShow >>> 0;
+      this.filter = filter;
+      this._referenceNode = root;
+      this._pointerBeforeReferenceNode = true;
+      this._wr = null;
+      if (_activeNodeIterators) {
+        this._wr = new WeakRef(this);
+        _activeNodeIterators.add(this._wr);
+      }
+    }
+    get referenceNode() { return this._referenceNode; }
+    get pointerBeforeReferenceNode() { return this._pointerBeforeReferenceNode; }
+    _accept(node) {
+      if (!nodeMatchesShow(node, this.whatToShow)) return NodeFilter.FILTER_SKIP;
+      if (!this.filter) return NodeFilter.FILTER_ACCEPT;
+      if (typeof this.filter === 'function') return this.filter(node);
+      if (typeof this.filter.acceptNode === 'function') return this.filter.acceptNode(node);
+      return NodeFilter.FILTER_ACCEPT;
+    }
+    nextNode() {
+      let node = this._referenceNode;
+      let before = this._pointerBeforeReferenceNode;
+      while (true) {
+        if (!before) {
+          node = _treeOrderNext(node, this.root);
+          if (!node) return null;
+        } else {
+          before = false;
+        }
+        const res = this._accept(node);
+        if (res === NodeFilter.FILTER_ACCEPT) {
+          this._referenceNode = node;
+          this._pointerBeforeReferenceNode = false;
+          return node;
+        }
+      }
+    }
+    previousNode() {
+      let node = this._referenceNode;
+      let before = this._pointerBeforeReferenceNode;
+      while (true) {
+        if (before) {
+          node = _treeOrderPrev(node, this.root);
+          if (!node) return null;
+        } else {
+          before = true;
+        }
+        const res = this._accept(node);
+        if (res === NodeFilter.FILTER_ACCEPT) {
+          this._referenceNode = node;
+          this._pointerBeforeReferenceNode = true;
+          return node;
+        }
+      }
+    }
+    detach() {
+      if (this._wr && _activeNodeIterators) {
+        _activeNodeIterators.delete(this._wr);
+        this._wr = null;
+      }
+    }
+  }
+
+  // ---- Live NodeList helper (backed by Rust Arena Fast API `getChildCount`/`getChildAt`) ----
+  function _isArrayIndexProp(prop) {
+    if (typeof prop !== 'string' || prop.length === 0) return -1;
+    const n = Number(prop);
+    if (Number.isInteger(n) && n >= 0 && String(n) === prop) return n;
+    return -1;
+  }
+
+  class NodeList {
+    constructor() {}
+    get length() { return 0; }
+    item(_index) { return null; }
+    forEach(cb, thisArg) {
+      const len = this.length;
+      for (let i = 0; i < len; i++) {
+        cb.call(thisArg, this[i], i, this);
+      }
+    }
+    *entries() {
+      for (let i = 0; i < this.length; i++) yield [i, this[i]];
+    }
+    *values() {
+      for (let i = 0; i < this.length; i++) yield this[i];
+    }
+    *keys() {
+      for (let i = 0; i < this.length; i++) yield i;
+    }
+    [Symbol.iterator]() {
+      return this.values();
+    }
+  }
+
+  function createLiveChildNodes(owner) {
+    const getLength = () => {
+      if (owner._id < 0) return owner._childNodes ? owner._childNodes.length : 0;
+      return g.__keel.getChildCount(owner._id);
+    };
+    const getItemAt = (idx) => {
+      if (idx < 0) return undefined;
+      if (owner._id < 0) {
+        return owner._childNodes && idx < owner._childNodes.length ? owner._childNodes[idx] : undefined;
+      }
+      const cid = g.__keel.getChildAt(owner._id, idx);
+      return cid >= 0 ? wrapNode(cid) : undefined;
+    };
+    const target = Object.create(NodeList.prototype);
+    return new Proxy(target, {
+      get(t, prop, receiver) {
+        if (prop === 'length') return getLength();
+        if (prop === 'item') {
+          return (index) => {
+            const idx = Number(index) >>> 0;
+            const v = getItemAt(idx);
+            return v === undefined ? null : v;
+          };
+        }
+        if (prop === Symbol.toStringTag) return 'NodeList';
+        const idx = _isArrayIndexProp(prop);
+        if (idx >= 0) return getItemAt(idx);
+        const val = Reflect.get(t, prop, receiver);
+        return typeof val === 'function' ? val.bind(receiver) : val;
+      },
+      has(t, prop) {
+        if (prop === 'length') return true;
+        const idx = _isArrayIndexProp(prop);
+        if (idx >= 0) return idx < getLength();
+        return Reflect.has(t, prop);
+      },
+      ownKeys() {
+        const len = getLength();
+        const keys = new Array(len);
+        for (let i = 0; i < len; i++) keys[i] = String(i);
+        return keys;
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        const idx = _isArrayIndexProp(prop);
+        if (idx >= 0) {
+          const v = getItemAt(idx);
+          if (v !== undefined) {
+            return { value: v, writable: false, enumerable: true, configurable: true };
+          }
+          return undefined;
+        }
+        return Reflect.getOwnPropertyDescriptor(t, prop);
+      },
+    });
+  }
+
+  function _setOwnerDocumentRecursive(node, targetDoc) {
+    if (!node) return;
+    if (node.nodeType !== 9) node.ownerDocument = targetDoc;
+    if (node._id < 0 && Array.isArray(node._childNodes)) {
+      for (let i = 0; i < node._childNodes.length; i++) {
+        _setOwnerDocumentRecursive(node._childNodes[i], targetDoc);
+      }
+    } else if (node._id >= 0 && _wrappers) {
+      const host = g.__keel;
+      const stack = [];
+      let cid = host.getFirstChild(node._id);
+      while (cid >= 0) {
+        stack.push(cid);
+        cid = host.getNextSibling(cid);
+      }
+      while (stack.length > 0) {
+        const curId = stack.pop();
+        const wr = _wrappers.get(curId);
+        if (wr) {
+          const w = wr.deref();
+          if (w && w.nodeType !== 9) w.ownerDocument = targetDoc;
+        }
+        let sub = host.getFirstChild(curId);
+        while (sub >= 0) {
+          stack.push(sub);
+          sub = host.getNextSibling(sub);
+        }
+      }
+    }
+  }
+
+  function _replaceChildrenImpl(parent, nodes) {
+    const ownerDoc = parent.nodeType === 9 ? parent : (parent.ownerDocument || doc);
+    const frag = ownerDoc ? ownerDoc.createDocumentFragment() : new DocumentFragment();
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n instanceof Node) {
+        frag.appendChild(n);
+      } else {
+        const text = ownerDoc ? ownerDoc.createTextNode(String(n)) : new Text(-1, String(n));
+        frag.appendChild(text);
+      }
+    }
+    while (parent.firstChild) {
+      parent.removeChild(parent.firstChild);
+    }
+    if (frag.firstChild) {
+      parent.appendChild(frag);
+    }
+  }
+
   // ---- Thin Lazy Node hierarchy (backed by Rust Arena DOM via Fast API) ----
   class Node extends EventTarget {
     constructor(id, nodeType, nodeName) {
@@ -2256,6 +2539,7 @@
       this.nodeType = nodeType;
       this.nodeName = nodeName;
       this._fragParent = null;
+      this._liveChildNodes = null;
       this.ownerDocument = nodeType === 9 ? null : doc;
       if (id >= 0) _registerWrapper(id, this);
     }
@@ -2270,16 +2554,10 @@
       return p && p.nodeType === 1 ? p : null;
     }
     get childNodes() {
-      if (this._id < 0) return this._childNodes;
-      const out = new NodeList();
-      const host = g.__keel;
-      let cid = host.getFirstChild(this._id);
-      while (cid >= 0) {
-        const w = wrapNode(cid);
-        if (w) out.push(w);
-        cid = host.getNextSibling(cid);
+      if (!this._liveChildNodes) {
+        this._liveChildNodes = createLiveChildNodes(this);
       }
-      return out;
+      return this._liveChildNodes;
     }
     get firstChild() {
       if (this._id < 0) return this._childNodes.length ? this._childNodes[0] : null;
@@ -2357,8 +2635,8 @@
       while (i < chainA.length && i < chainB.length && chainA[i] === chainB[i]) i++;
       const common = chainA[i - 1];
       const siblings = common.childNodes;
-      const posA = siblings.indexOf(chainA[i]);
-      const posB = siblings.indexOf(chainB[i]);
+      const posA = Array.prototype.indexOf.call(siblings, chainA[i]);
+      const posB = Array.prototype.indexOf.call(siblings, chainB[i]);
       return posA < posB ? Node.DOCUMENT_POSITION_FOLLOWING : Node.DOCUMENT_POSITION_PRECEDING;
     }
     appendChild(child) {
@@ -2452,6 +2730,7 @@
       if (this._id < 0) {
         const idx = this._childNodes.indexOf(child);
         if (idx < 0) return child;
+        _notifyNodeIteratorsBeforeRemove(child);
         const prevSib = idx > 0 ? this._childNodes[idx - 1] : null;
         const nextSib = idx + 1 < this._childNodes.length ? this._childNodes[idx + 1] : null;
         this._childNodes.splice(idx, 1);
@@ -2469,6 +2748,7 @@
 
       const host = g.__keel;
       if (child._id < 0 || host.getParent(child._id) !== this._id) return child;
+      _notifyNodeIteratorsBeforeRemove(child);
 
       const observe = _mutationObservers.size > 0;
       const prevSib = observe ? child.previousSibling : null;
@@ -2597,6 +2877,7 @@
   Node.TEXT_NODE = 3;
   Node.COMMENT_NODE = 8;
   Node.DOCUMENT_NODE = 9;
+  Node.DOCUMENT_TYPE_NODE = 10;
   Node.DOCUMENT_FRAGMENT_NODE = 11;
   Node.DOCUMENT_POSITION_DISCONNECTED = 1;
   Node.DOCUMENT_POSITION_PRECEDING = 2;
@@ -2634,12 +2915,35 @@
       this._childNodes = [];
     }
     get children() { return this._childNodes.filter((n) => n.nodeType === 1); }
+    get childElementCount() {
+      let c = 0;
+      for (let i = 0; i < this._childNodes.length; i++) {
+        if (this._childNodes[i].nodeType === 1) c++;
+      }
+      return c;
+    }
     get firstElementChild() { return this._childNodes.find((n) => n.nodeType === 1) || null; }
     get lastElementChild() {
       for (let i = this._childNodes.length - 1; i >= 0; i--) {
         if (this._childNodes[i].nodeType === 1) return this._childNodes[i];
       }
       return null;
+    }
+    append(...nodes) {
+      const d = this.ownerDocument || doc;
+      for (const n of nodes) {
+        this.appendChild(n instanceof Node ? n : d.createTextNode(String(n)));
+      }
+    }
+    prepend(...nodes) {
+      const d = this.ownerDocument || doc;
+      const first = this.firstChild;
+      for (const n of nodes) {
+        this.insertBefore(n instanceof Node ? n : d.createTextNode(String(n)), first);
+      }
+    }
+    replaceChildren(...nodes) {
+      _replaceChildrenImpl(this, nodes);
     }
     querySelector(sel) {
       for (const c of this._childNodes) {
@@ -2705,6 +3009,155 @@
     });
   }
 
+  // ---- Attr & NamedNodeMap (live Element.prototype.attributes) ----
+  class Attr {
+    constructor(name, value, ownerElement = null) {
+      const k = String(name).toLowerCase();
+      this.nodeType = 2;
+      this.name = k;
+      this.localName = k;
+      this.nodeName = k;
+      this.prefix = null;
+      this.namespaceURI = null;
+      this.specified = true;
+      this.ownerElement = ownerElement;
+      this._value = value === null || value === undefined ? '' : String(value);
+    }
+    get value() {
+      if (this.ownerElement && this.ownerElement.hasAttribute(this.name)) {
+        return this.ownerElement.getAttribute(this.name) ?? '';
+      }
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v ?? '');
+      if (this.ownerElement) {
+        this.ownerElement.setAttribute(this.name, this._value);
+      }
+    }
+    get nodeValue() { return this.value; }
+    set nodeValue(v) { this.value = v; }
+    get textContent() { return this.value; }
+    set textContent(v) { this.value = v; }
+  }
+
+  class NamedNodeMap {
+    constructor() {}
+    get length() { return 0; }
+    item(_index) { return null; }
+    getNamedItem(_name) { return null; }
+    getNamedItemNS(_ns, _localName) { return null; }
+    setNamedItem(_attr) { return null; }
+    setNamedItemNS(_attr) { return null; }
+    removeNamedItem(_name) { return null; }
+    removeNamedItemNS(_ns, _localName) { return null; }
+    *[Symbol.iterator]() {}
+  }
+
+  function createNamedNodeMap(el) {
+    const getNames = () => el.getAttributeNames();
+    const makeAttr = (name) => {
+      const k = String(name).toLowerCase();
+      const v = el.getAttribute(k);
+      if (v === null) return null;
+      return new Attr(k, v, el);
+    };
+    const api = {
+      item(index) {
+        const idx = Number(index) >>> 0;
+        const names = getNames();
+        if (idx >= names.length) return null;
+        return makeAttr(names[idx]);
+      },
+      getNamedItem(name) {
+        return makeAttr(name);
+      },
+      getNamedItemNS(_ns, localName) {
+        return makeAttr(localName);
+      },
+      setNamedItem(attr) {
+        if (!attr || typeof attr !== 'object' || !attr.name) {
+          throw new TypeError("Failed to execute 'setNamedItem' on 'NamedNodeMap': parameter 1 is not of type 'Attr'.");
+        }
+        const k = String(attr.name).toLowerCase();
+        const prev = makeAttr(k);
+        if (prev) prev.ownerElement = null;
+        el.setAttribute(k, attr.value ?? '');
+        if (attr instanceof Attr) attr.ownerElement = el;
+        return prev;
+      },
+      setNamedItemNS(attr) {
+        return api.setNamedItem(attr);
+      },
+      removeNamedItem(name) {
+        const k = String(name).toLowerCase();
+        const prev = makeAttr(k);
+        if (!prev) {
+          throw new DOMException(`Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '${name}' was found.`, 'NotFoundError');
+        }
+        prev.ownerElement = null;
+        el.removeAttribute(k);
+        return prev;
+      },
+      removeNamedItemNS(_ns, localName) {
+        return api.removeNamedItem(localName);
+      },
+      *[Symbol.iterator]() {
+        const names = getNames();
+        for (let i = 0; i < names.length; i++) {
+          const a = makeAttr(names[i]);
+          if (a) yield a;
+        }
+      },
+    };
+    const target = Object.create(NamedNodeMap.prototype);
+    return new Proxy(target, {
+      get(t, prop, receiver) {
+        if (prop === 'length') return getNames().length;
+        if (prop === Symbol.toStringTag) return 'NamedNodeMap';
+        if (prop === Symbol.iterator) return api[Symbol.iterator];
+        if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(api, prop)) {
+          return api[prop];
+        }
+        const idx = _isArrayIndexProp(prop);
+        if (idx >= 0) {
+          const names = getNames();
+          return idx < names.length ? makeAttr(names[idx]) : undefined;
+        }
+        if (typeof prop === 'string' && !(prop in t)) {
+          const named = makeAttr(prop);
+          if (named) return named;
+        }
+        const val = Reflect.get(t, prop, receiver);
+        return typeof val === 'function' ? val.bind(receiver) : val;
+      },
+      has(t, prop) {
+        if (prop === 'length') return true;
+        const idx = _isArrayIndexProp(prop);
+        if (idx >= 0) return idx < getNames().length;
+        if (typeof prop === 'string' && el.hasAttribute(prop)) return true;
+        return Reflect.has(t, prop);
+      },
+      ownKeys() {
+        const names = getNames();
+        const keys = new Array(names.length);
+        for (let i = 0; i < names.length; i++) keys[i] = String(i);
+        return keys;
+      },
+      getOwnPropertyDescriptor(t, prop) {
+        const idx = _isArrayIndexProp(prop);
+        if (idx >= 0) {
+          const names = getNames();
+          if (idx < names.length) {
+            return { value: makeAttr(names[idx]), writable: false, enumerable: true, configurable: true };
+          }
+          return undefined;
+        }
+        return Reflect.getOwnPropertyDescriptor(t, prop);
+      },
+    });
+  }
+
   const NATIVELY_FOCUSABLE_TAGS = new Set(['button', 'input', 'select', 'textarea']);
 
   class Element extends Node {
@@ -2717,9 +3170,14 @@
       this._style = null;
       this._classList = null;
       this._dataset = null;
+      this._attributes = null;
       this._scrollTop = 0;
       this._scrollLeft = 0;
       this._capturedPointers = null;
+    }
+    get attributes() {
+      if (!this._attributes) this._attributes = createNamedNodeMap(this);
+      return this._attributes;
     }
     get style() {
       if (!this._style) this._style = createStyleDeclaration(this);
@@ -2991,6 +3449,9 @@
       this.before(...nodes);
       this.remove();
     }
+    replaceChildren(...nodes) {
+      _replaceChildrenImpl(this, nodes);
+    }
     insertAdjacentElement(position, element) {
       if (!element) return null;
       const pos = String(position).toLowerCase();
@@ -3099,6 +3560,18 @@
     }
     removeAttributeNS(_ns, name) {
       this.removeAttribute(name);
+    }
+    getAttributeNode(name) {
+      return this.attributes.getNamedItem(name);
+    }
+    setAttributeNode(attr) {
+      return this.attributes.setNamedItem(attr);
+    }
+    removeAttributeNode(attr) {
+      if (!attr || !attr.name) {
+        throw new TypeError("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
+      }
+      return this.attributes.removeNamedItem(attr.name);
     }
     getBoundingClientRect() {
       if (this._id < 0) return new DOMRect(0, 0, 0, 0);
@@ -4253,7 +4726,303 @@
       return g.__keelCanvas.toDataURL(this._id, String(type || 'image/png'), quality);
     }
   }
-  class HTMLStyleElement extends HTMLElement {}
+  // ---- CSSOM: CSSRule, CSSRuleList, CSSStyleSheet & HTMLStyleElement.sheet ----
+  function _classifyCssRuleType(text) {
+    const t = text.trimStart();
+    if (!t.startsWith('@')) return 1; // STYLE_RULE
+    const lower = t.toLowerCase();
+    if (lower.startsWith('@charset')) return 2;
+    if (lower.startsWith('@import')) return 3;
+    if (lower.startsWith('@media')) return 4;
+    if (lower.startsWith('@font-face')) return 5;
+    if (lower.startsWith('@page')) return 6;
+    if (lower.startsWith('@keyframes') || lower.startsWith('@-webkit-keyframes')) return 7;
+    if (lower.startsWith('@supports')) return 12;
+    return 0;
+  }
+
+  class CSSRule {
+    constructor(cssText, parentStyleSheet = null) {
+      const trimmed = String(cssText ?? '').trim();
+      this.cssText = trimmed;
+      this.type = _classifyCssRuleType(trimmed);
+      this.parentStyleSheet = parentStyleSheet;
+      this.parentRule = null;
+      if (this.type === 1) {
+        const brace = trimmed.indexOf('{');
+        this.selectorText = brace >= 0 ? trimmed.slice(0, brace).trim() : '';
+      }
+    }
+  }
+  CSSRule.STYLE_RULE = 1;
+  CSSRule.CHARSET_RULE = 2;
+  CSSRule.IMPORT_RULE = 3;
+  CSSRule.MEDIA_RULE = 4;
+  CSSRule.FONT_FACE_RULE = 5;
+  CSSRule.PAGE_RULE = 6;
+  CSSRule.KEYFRAMES_RULE = 7;
+  CSSRule.KEYFRAME_RULE = 8;
+  CSSRule.NAMESPACE_RULE = 10;
+  CSSRule.SUPPORTS_RULE = 12;
+
+  class CSSRuleList extends Array {
+    item(index) {
+      const idx = Number(index) >>> 0;
+      return idx < this.length ? this[idx] : null;
+    }
+  }
+
+  function _parseCssRules(cssText, sheet) {
+    const out = new CSSRuleList();
+    const s = String(cssText ?? '');
+    const len = s.length;
+    let i = 0;
+    let start = 0;
+    let depth = 0;
+    let inQuote = '';
+    while (i < len) {
+      const ch = s[i];
+      if (inQuote) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === inQuote) inQuote = '';
+        i++;
+        continue;
+      }
+      if (ch === '/' && s[i + 1] === '*') {
+        const end = s.indexOf('*/', i + 2);
+        i = end >= 0 ? end + 2 : len;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        i++;
+        continue;
+      }
+      if (ch === '{') {
+        depth++;
+        i++;
+        continue;
+      }
+      if (ch === '}') {
+        if (depth > 0) depth--;
+        i++;
+        if (depth === 0) {
+          const piece = s.slice(start, i).trim();
+          if (piece) out.push(new CSSRule(piece, sheet));
+          start = i;
+        }
+        continue;
+      }
+      if (ch === ';' && depth === 0) {
+        i++;
+        const piece = s.slice(start, i).trim();
+        if (piece) out.push(new CSSRule(piece, sheet));
+        start = i;
+        continue;
+      }
+      i++;
+    }
+    const tail = s.slice(start).trim();
+    if (tail && !/^\/\*[\s\S]*\*\/$/.test(tail)) {
+      out.push(new CSSRule(tail, sheet));
+    }
+    return out;
+  }
+
+  class CSSStyleSheet {
+    constructor(ownerNode = null) {
+      this.ownerNode = ownerNode;
+      this.type = 'text/css';
+      this.href = null;
+      this.title = null;
+      this.disabled = false;
+      this.media = { mediaText: '', length: 0, item: () => null };
+      this.parentStyleSheet = null;
+      this._rules = new CSSRuleList();
+      this._lastSyncedCss = null;
+      this._syncFromOwnerNode();
+    }
+    _syncFromOwnerNode() {
+      if (!this.ownerNode) return;
+      const cur = this.ownerNode.textContent;
+      if (cur !== this._lastSyncedCss) {
+        this._rules = _parseCssRules(cur, this);
+        this._lastSyncedCss = cur;
+      }
+    }
+    _writeFullCssToOwner() {
+      if (!this.ownerNode) return;
+      const css = this._rules.map((r) => r.cssText).join('\n');
+      this.ownerNode.textContent = css;
+      this._lastSyncedCss = this.ownerNode.textContent;
+    }
+    get cssRules() {
+      this._syncFromOwnerNode();
+      return this._rules;
+    }
+    get rules() {
+      return this.cssRules;
+    }
+    insertRule(rule, index = 0) {
+      this._syncFromOwnerNode();
+      const idx = index === undefined ? 0 : Math.trunc(Number(index));
+      if (!Number.isFinite(idx) || idx < 0 || idx > this._rules.length) {
+        throw new DOMException(
+          `Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (${index}) is larger than the maximum index (${this._rules.length}).`,
+          'IndexSizeError',
+        );
+      }
+      const text = String(rule ?? '').trim();
+      const cssRule = new CSSRule(text, this);
+      const isAppend = idx === this._rules.length;
+      const wasEmpty = this._rules.length === 0;
+      this._rules.splice(idx, 0, cssRule);
+      if (this.ownerNode) {
+        if (isAppend && !wasEmpty) {
+          // O(1) append: push only the new rule to Stylo's pending_stylesheets while keeping textContent synced.
+          const d = this.ownerNode.ownerDocument || doc;
+          const tn = d ? d.createTextNode('\n' + text) : new Text(-1, '\n' + text);
+          this.ownerNode.appendChild(tn);
+          this._lastSyncedCss = this.ownerNode.textContent;
+        } else {
+          this._writeFullCssToOwner();
+        }
+      }
+      return idx;
+    }
+    deleteRule(index) {
+      this._syncFromOwnerNode();
+      const idx = Math.trunc(Number(index));
+      if (!Number.isFinite(idx) || idx < 0 || idx >= this._rules.length) {
+        throw new DOMException(
+          `Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (${index}) is larger than the maximum index (${Math.max(0, this._rules.length - 1)}).`,
+          'IndexSizeError',
+        );
+      }
+      this._rules.splice(idx, 1);
+      this._writeFullCssToOwner();
+    }
+    addRule(selector, style = '', index) {
+      const idx = index === undefined ? this.cssRules.length : index;
+      this.insertRule(`${selector} { ${style} }`, idx);
+      return -1;
+    }
+    removeRule(index = 0) {
+      this.deleteRule(index);
+    }
+    replaceSync(text) {
+      const css = String(text ?? '');
+      this._rules = _parseCssRules(css, this);
+      if (this.ownerNode) {
+        this.ownerNode.textContent = css;
+        this._lastSyncedCss = this.ownerNode.textContent;
+      } else {
+        this._lastSyncedCss = css;
+      }
+    }
+    replace(text) {
+      this.replaceSync(text);
+      return Promise.resolve(this);
+    }
+  }
+
+  class HTMLStyleElement extends HTMLElement {
+    constructor(id, tag) {
+      super(id, tag);
+      this._sheet = null;
+    }
+    get sheet() {
+      if (!this._sheet) this._sheet = new CSSStyleSheet(this);
+      return this._sheet;
+    }
+    get media() { return this.getAttribute('media') || ''; }
+    set media(v) { this.setAttribute('media', String(v ?? '')); }
+    get disabled() { return this._sheet ? this._sheet.disabled : false; }
+    set disabled(v) { this.sheet.disabled = Boolean(v); }
+  }
+
+  class HTMLMediaElement extends HTMLElement {
+    constructor(id, tag) {
+      super(id, tag);
+      this.readyState = 0;
+      this.networkState = 0;
+      this.paused = true;
+      this.ended = false;
+      this.muted = false;
+      this.defaultMuted = false;
+      this.volume = 1;
+      this.currentTime = 0;
+      this.duration = NaN;
+      this.playbackRate = 1;
+      this.defaultPlaybackRate = 1;
+      const emptyRanges = { length: 0, start: () => 0, end: () => 0 };
+      this.buffered = emptyRanges;
+      this.played = emptyRanges;
+      this.seekable = emptyRanges;
+    }
+    canPlayType(_type) {
+      return '';
+    }
+    load() {}
+    pause() { this.paused = true; }
+    play() {
+      return Promise.reject(new DOMException('Media playback is not supported.', 'NotSupportedError'));
+    }
+    get src() { return this.getAttribute('src') || ''; }
+    set src(v) { this.setAttribute('src', String(v ?? '')); }
+    get currentSrc() { return ''; }
+    get autoplay() { return this.hasAttribute('autoplay'); }
+    set autoplay(v) { if (v) this.setAttribute('autoplay', ''); else this.removeAttribute('autoplay'); }
+    get loop() { return this.hasAttribute('loop'); }
+    set loop(v) { if (v) this.setAttribute('loop', ''); else this.removeAttribute('loop'); }
+    get controls() { return this.hasAttribute('controls'); }
+    set controls(v) { if (v) this.setAttribute('controls', ''); else this.removeAttribute('controls'); }
+    get preload() { return this.getAttribute('preload') || 'metadata'; }
+    set preload(v) { this.setAttribute('preload', String(v ?? '')); }
+    get crossOrigin() { return this.getAttribute('crossorigin'); }
+    set crossOrigin(v) {
+      if (v === null || v === undefined) this.removeAttribute('crossorigin');
+      else this.setAttribute('crossorigin', String(v));
+    }
+  }
+  HTMLMediaElement.NETWORK_EMPTY = 0;
+  HTMLMediaElement.NETWORK_IDLE = 1;
+  HTMLMediaElement.NETWORK_LOADING = 2;
+  HTMLMediaElement.NETWORK_NO_SOURCE = 3;
+  HTMLMediaElement.HAVE_NOTHING = 0;
+  HTMLMediaElement.HAVE_METADATA = 1;
+  HTMLMediaElement.HAVE_CURRENT_DATA = 2;
+  HTMLMediaElement.HAVE_FUTURE_DATA = 3;
+  HTMLMediaElement.HAVE_ENOUGH_DATA = 4;
+
+  class HTMLVideoElement extends HTMLMediaElement {
+    constructor(id, tag) {
+      super(id, tag);
+      this.videoWidth = 0;
+      this.videoHeight = 0;
+    }
+    get width() {
+      const a = this.getAttribute('width');
+      const n = a !== null ? parseInt(a, 10) : 0;
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    }
+    set width(v) { this.setAttribute('width', String(Math.max(0, Math.trunc(Number(v) || 0)))); }
+    get height() {
+      const a = this.getAttribute('height');
+      const n = a !== null ? parseInt(a, 10) : 0;
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    }
+    set height(v) { this.setAttribute('height', String(Math.max(0, Math.trunc(Number(v) || 0)))); }
+    get poster() { return this.getAttribute('poster') || ''; }
+    set poster(v) { this.setAttribute('poster', String(v ?? '')); }
+  }
+
+  class HTMLAudioElement extends HTMLMediaElement {}
+  function Audio(src) {
+    const el = doc ? doc.createElement('audio') : new HTMLAudioElement(g.__keel.createElement('audio'), 'audio');
+    if (src !== undefined) el.src = String(src);
+    return el;
+  }
   class HTMLIFrameElement extends HTMLElement {}
   class HTMLDialogElement extends HTMLElement {
     constructor(id, tag) {
@@ -4516,7 +5285,6 @@
   class SVGSVGElement extends SVGElement {}
   class ShadowRoot extends DocumentFragment {}
   class Window extends EventTarget {}
-  class NodeList extends Array {}
   class HTMLCollection extends Array {}
   class DOMException extends Error {
     constructor(message = '', name = 'Error') {
@@ -4555,6 +5323,8 @@
       case 'img': return new HTMLImageElement(id, lower);
       case 'canvas': return new HTMLCanvasElement(id, lower);
       case 'style': return new HTMLStyleElement(id, lower);
+      case 'video': return new HTMLVideoElement(id, lower);
+      case 'audio': return new HTMLAudioElement(id, lower);
       case 'iframe': return new HTMLIFrameElement(id, lower);
       case 'dialog': return new HTMLDialogElement(id, lower);
       case 'template': return new HTMLTemplateElement(id, lower);
@@ -4746,6 +5516,70 @@
     }
   }
 
+  class DocumentType extends Node {
+    constructor(name = 'html', publicId = '', systemId = '') {
+      super(-1, 10, String(name));
+      this.name = String(name);
+      this.publicId = String(publicId ?? '');
+      this.systemId = String(systemId ?? '');
+    }
+  }
+
+  class DOMImplementation {
+    constructor(ownerDoc = null) {
+      this._ownerDoc = ownerDoc;
+    }
+    hasFeature() {
+      return true;
+    }
+    createDocumentType(qualifiedName, publicId = '', systemId = '') {
+      const dt = new DocumentType(qualifiedName, publicId, systemId);
+      dt.ownerDocument = this._ownerDoc || doc;
+      return dt;
+    }
+    createHTMLDocument(title) {
+      const d = Document._createDetached(null, null, null, 'text/html', false);
+      const htmlEl = d.createElement('html');
+      const headEl = d.createElement('head');
+      const bodyEl = d.createElement('body');
+      htmlEl.appendChild(headEl);
+      htmlEl.appendChild(bodyEl);
+      if (title !== undefined) {
+        const titleEl = d.createElement('title');
+        titleEl.textContent = String(title);
+        headEl.appendChild(titleEl);
+      }
+      d.doctype = new DocumentType('html', '', '');
+      d.doctype.ownerDocument = d;
+      d.documentElement = htmlEl;
+      d.head = headEl;
+      d.body = bodyEl;
+      d.scrollingElement = htmlEl;
+      htmlEl._fragParent = d;
+      d._childNodes = [htmlEl];
+      _setOwnerDocumentRecursive(htmlEl, d);
+      return d;
+    }
+    createDocument(namespaceURI, qualifiedName, doctype = null) {
+      const isSvg = namespaceURI === 'http://www.w3.org/2000/svg';
+      const mime = isSvg ? 'image/svg+xml' : 'application/xml';
+      const d = Document._createDetached(null, null, null, mime, true);
+      if (doctype) {
+        doctype.ownerDocument = d;
+        d.doctype = doctype;
+      }
+      if (qualifiedName) {
+        const root = namespaceURI
+          ? d.createElementNS(namespaceURI, String(qualifiedName))
+          : d.createElement(String(qualifiedName));
+        d.documentElement = root;
+        root._fragParent = d;
+        d._childNodes = [root];
+      }
+      return d;
+    }
+  }
+
   class DOMParser {
     parseFromString(str, type = 'text/html') {
       const mime = String(type || 'text/html').trim().toLowerCase();
@@ -4799,47 +5633,7 @@
         }
       }
 
-      const parsedDoc = {
-        nodeType: 9,
-        nodeName: '#document',
-        contentType: mime,
-        compatMode: 'CSS1Compat',
-        documentElement,
-        head,
-        body,
-        get childNodes() { return documentElement ? [documentElement] : []; },
-        get firstChild() { return documentElement; },
-        get firstElementChild() { return documentElement; },
-        get children() { return documentElement ? [documentElement] : []; },
-        get title() {
-          const t = documentElement ? documentElement.querySelector('title') : null;
-          return t ? t.textContent : '';
-        },
-        querySelector(sel) {
-          if (!documentElement) return null;
-          if (documentElement.matches(sel)) return documentElement;
-          return documentElement.querySelector(sel);
-        },
-        querySelectorAll(sel) {
-          if (!documentElement) return [];
-          const out = [];
-          if (documentElement.matches(sel)) out.push(documentElement);
-          return out.concat(documentElement.querySelectorAll(sel));
-        },
-        getElementById(id) {
-          return this.querySelector('#' + String(id));
-        },
-        getElementsByTagName(tag) {
-          const lower = String(tag).toLowerCase();
-          return this.querySelectorAll(lower === '*' ? '*' : lower);
-        },
-        getElementsByClassName(cls) {
-          const names = String(cls).trim().split(/\s+/).filter(Boolean);
-          if (names.length === 0) return [];
-          return this.querySelectorAll(names.map((n) => '.' + n).join(''));
-        },
-      };
-      return parsedDoc;
+      return Document._createDetached(documentElement, head, body, mime, isXmlMime);
     }
   }
 
@@ -4847,19 +5641,186 @@
     constructor(docId, htmlId, headId, bodyId) {
       super(docId, 9, '#document');
       this.compatMode = 'CSS1Compat';
+      this.contentType = 'text/html';
       this.readyState = 'complete';
       this.hidden = false;
       this.visibilityState = 'visible';
-      this.styleSheets = [];
-      this.documentElement = new HTMLElement(htmlId, 'html');
-      this.head = new HTMLElement(headId, 'head');
-      this.body = new HTMLElement(bodyId, 'body');
-      this.documentElement.ownerDocument = this;
-      this.head.ownerDocument = this;
-      this.body.ownerDocument = this;
-      this.activeElement = this.body;
-      this.scrollingElement = this.documentElement;
-      this.defaultView = g;
+      this.doctype = null;
+      this._cookies = new Map();
+      this._implementation = null;
+      this._extraStyleSheets = [];
+      if (docId >= 0) {
+        this.documentElement = new HTMLElement(htmlId, 'html');
+        this.head = new HTMLElement(headId, 'head');
+        this.body = new HTMLElement(bodyId, 'body');
+        this.documentElement.ownerDocument = this;
+        this.head.ownerDocument = this;
+        this.body.ownerDocument = this;
+        this.activeElement = this.body;
+        this.scrollingElement = this.documentElement;
+        this.defaultView = g;
+      } else {
+        this._childNodes = [];
+        this.documentElement = null;
+        this.head = null;
+        this.body = null;
+        this.activeElement = null;
+        this.scrollingElement = null;
+        this.defaultView = null;
+      }
+    }
+    static _createDetached(documentElement, head, body, contentType = 'text/html', isXml = false) {
+      const d = isXml ? new XMLDocument(-1, -1, -1, -1) : new HTMLDocument(-1, -1, -1, -1);
+      d.contentType = contentType;
+      d.documentElement = documentElement;
+      d.head = head;
+      d.body = body;
+      d.scrollingElement = documentElement;
+      d.activeElement = body;
+      if (documentElement) {
+        documentElement._fragParent = d;
+        d._childNodes = [documentElement];
+        _setOwnerDocumentRecursive(documentElement, d);
+      }
+      return d;
+    }
+    get implementation() {
+      if (!this._implementation) this._implementation = new DOMImplementation(this);
+      return this._implementation;
+    }
+    get cookie() {
+      if (!this._cookies || this._cookies.size === 0) return '';
+      const parts = [];
+      for (const [k, v] of this._cookies.entries()) {
+        parts.push(k ? `${k}=${v}` : v);
+      }
+      return parts.join('; ');
+    }
+    set cookie(raw) {
+      if (!this._cookies) this._cookies = new Map();
+      const s = String(raw ?? '');
+      const segments = s.split(';');
+      const pair = segments[0] ?? '';
+      const eq = pair.indexOf('=');
+      const name = eq >= 0 ? pair.slice(0, eq).trim() : '';
+      const value = eq >= 0 ? pair.slice(eq + 1).trim() : pair.trim();
+      let expired = false;
+      for (let i = 1; i < segments.length; i++) {
+        const attr = segments[i].trim();
+        if (!attr) continue;
+        const aeq = attr.indexOf('=');
+        if (aeq < 0) continue;
+        const ak = attr.slice(0, aeq).trim().toLowerCase();
+        const av = attr.slice(aeq + 1).trim();
+        if (ak === 'max-age') {
+          const secs = Number(av);
+          if (Number.isFinite(secs) && secs <= 0) expired = true;
+        } else if (ak === 'expires') {
+          const ts = Date.parse(av);
+          if (Number.isFinite(ts) && ts <= Date.now()) expired = true;
+        }
+      }
+      if (expired) {
+        this._cookies.delete(name);
+      } else if (name || value) {
+        this._cookies.set(name, value);
+      }
+    }
+    get title() {
+      const root = this.head || this.documentElement;
+      const t = root ? root.querySelector('title') : null;
+      return t ? t.textContent : '';
+    }
+    set title(v) {
+      const text = String(v ?? '');
+      const root = this.head || this.documentElement;
+      if (!root) return;
+      let t = root.querySelector('title');
+      if (!t) {
+        t = this.createElement('title');
+        root.appendChild(t);
+      }
+      t.textContent = text;
+    }
+    get styleSheets() {
+      const sheets = [];
+      if (this.documentElement) {
+        const styles = this.documentElement.querySelectorAll('style');
+        for (let i = 0; i < styles.length; i++) {
+          if (styles[i] && styles[i].sheet) sheets.push(styles[i].sheet);
+        }
+      }
+      if (this._extraStyleSheets) {
+        for (let i = 0; i < this._extraStyleSheets.length; i++) {
+          sheets.push(this._extraStyleSheets[i]);
+        }
+      }
+      sheets.item = (index) => {
+        const idx = Number(index) >>> 0;
+        return idx < sheets.length ? sheets[idx] : null;
+      };
+      return sheets;
+    }
+    get children() {
+      if (this._id < 0) return this._childNodes.filter((n) => n.nodeType === 1);
+      const out = new HTMLCollection();
+      const host = g.__keel;
+      let cid = host.getFirstChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) {
+          const w = wrapNode(cid);
+          if (w) out.push(w);
+        }
+        cid = host.getNextSibling(cid);
+      }
+      return out;
+    }
+    get firstElementChild() {
+      if (this._id < 0) return this._childNodes.find((n) => n.nodeType === 1) || null;
+      const host = g.__keel;
+      let cid = host.getFirstChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) return wrapNode(cid);
+        cid = host.getNextSibling(cid);
+      }
+      return null;
+    }
+    get lastElementChild() {
+      if (this._id < 0) {
+        for (let i = this._childNodes.length - 1; i >= 0; i--) {
+          if (this._childNodes[i].nodeType === 1) return this._childNodes[i];
+        }
+        return null;
+      }
+      const host = g.__keel;
+      let cid = host.getLastChild(this._id);
+      while (cid >= 0) {
+        if (host.getNodeType(cid) === 1) return wrapNode(cid);
+        cid = host.getPrevSibling(cid);
+      }
+      return null;
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        this.appendChild(n instanceof Node ? n : this.createTextNode(String(n)));
+      }
+    }
+    prepend(...nodes) {
+      const first = this.firstChild;
+      for (const n of nodes) {
+        this.insertBefore(n instanceof Node ? n : this.createTextNode(String(n)), first);
+      }
+    }
+    replaceChildren(...nodes) {
+      _replaceChildrenImpl(this, nodes);
+      const nextRoot = this.firstElementChild;
+      this.documentElement = nextRoot;
+      this.scrollingElement = nextRoot;
+      this.head = nextRoot ? nextRoot.querySelector('head') : null;
+      this.body = nextRoot ? nextRoot.querySelector('body') : null;
     }
     createElement(tag) {
       const lower = String(tag).toLowerCase();
@@ -4890,10 +5851,16 @@
       c.ownerDocument = this;
       return c;
     }
+    createAttribute(name) {
+      return new Attr(String(name).toLowerCase(), '', null);
+    }
     createDocumentFragment() {
       const f = new DocumentFragment();
       f.ownerDocument = this;
       return f;
+    }
+    createNodeIterator(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) {
+      return new NodeIterator(root, whatToShow, filter);
     }
     createTreeWalker(root, whatToShow = NodeFilter.SHOW_ALL, filter = null) {
       return new TreeWalker(root, whatToShow, filter);
@@ -4901,27 +5868,79 @@
     createRange() {
       return new Range(this);
     }
-    get location() { return g.location; }
-    set location(v) { g.location.href = String(v); }
-    get URL() { return g.location.href; }
-    get documentURI() { return g.location.href; }
-    get domain() { return g.location.hostname; }
+    importNode(externalNode, deep = false) {
+      if (!externalNode) return null;
+      const cloned = externalNode.cloneNode(Boolean(deep));
+      _setOwnerDocumentRecursive(cloned, this);
+      return cloned;
+    }
+    adoptNode(externalNode) {
+      if (!externalNode) return null;
+      if (externalNode.parentNode) {
+        externalNode.parentNode.removeChild(externalNode);
+      }
+      _setOwnerDocumentRecursive(externalNode, this);
+      return externalNode;
+    }
+    get location() { return this.defaultView ? g.location : null; }
+    set location(v) { if (this.defaultView) g.location.href = String(v); }
+    get URL() { return this.defaultView ? g.location.href : 'about:blank'; }
+    get documentURI() { return this.defaultView ? g.location.href : 'about:blank'; }
+    get domain() { return this.defaultView ? g.location.hostname : ''; }
     createEvent(type) {
       if (type === 'MouseEvents' || type === 'MouseEvent') return new MouseEvent('');
       if (type === 'CustomEvent') return new CustomEvent('');
       return new Event('');
     }
     getElementById(id) {
-      const foundId = g.__keel.getElementById(String(id));
+      const target = String(id);
+      if (this._id < 0) {
+        if (!this.documentElement) return null;
+        const walk = (el) => {
+          if (el.getAttribute('id') === target) return el;
+          let c = el.firstElementChild;
+          while (c) {
+            const found = walk(c);
+            if (found) return found;
+            c = c.nextElementSibling;
+          }
+          return null;
+        };
+        return walk(this.documentElement);
+      }
+      const foundId = g.__keel.getElementById(target);
       return foundId >= 0 ? wrapNode(foundId) : null;
     }
-    querySelector(sel) { return this.documentElement.querySelector(sel); }
-    querySelectorAll(sel) { return this.documentElement.querySelectorAll(sel); }
-    getElementsByTagName(tag) { return this.documentElement.getElementsByTagName(tag); }
-    getElementsByClassName(cls) { return this.documentElement.getElementsByClassName(cls); }
+    querySelector(sel) {
+      if (!this.documentElement) return null;
+      if (this.documentElement.matches(sel)) return this.documentElement;
+      return this.documentElement.querySelector(sel);
+    }
+    querySelectorAll(sel) {
+      if (!this.documentElement) return [];
+      const out = [];
+      if (this.documentElement.matches(sel)) out.push(this.documentElement);
+      const rest = this.documentElement.querySelectorAll(sel);
+      for (let i = 0; i < rest.length; i++) out.push(rest[i]);
+      return out;
+    }
+    getElementsByTagName(tag) {
+      if (!this.documentElement) return [];
+      const lower = String(tag).toLowerCase();
+      return this.querySelectorAll(lower === '*' ? '*' : lower);
+    }
+    getElementsByClassName(cls) {
+      if (!this.documentElement) return [];
+      const names = String(cls).trim().split(/\s+/).filter(Boolean);
+      if (names.length === 0) return [];
+      return this.querySelectorAll(names.map((n) => '.' + n).join(''));
+    }
     getSelection() { return SELECTION_STUB; }
     hasFocus() { return true; }
   }
+
+  class HTMLDocument extends Document {}
+  class XMLDocument extends Document {}
 
   for (const evProp of GLOBAL_EVENT_HANDLERS) {
     Document.prototype[evProp] = null;
@@ -6647,8 +7666,11 @@
   g.AbortSignal = AbortSignal;
   g.NodeFilter = NodeFilter;
   g.TreeWalker = TreeWalker;
+  g.NodeIterator = NodeIterator;
   g.Range = Range;
   g.DOMParser = DOMParser;
+  g.DOMImplementation = DOMImplementation;
+  g.DocumentType = DocumentType;
   g.TextEncoder = TextEncoder;
   g.TextDecoder = TextDecoder;
   g.URL = URL;
@@ -6685,6 +7707,13 @@
   g.CanvasPattern = CanvasPattern;
   g.TextMetrics = TextMetrics;
   g.HTMLStyleElement = HTMLStyleElement;
+  g.CSSStyleSheet = CSSStyleSheet;
+  g.CSSRule = CSSRule;
+  g.CSSRuleList = CSSRuleList;
+  g.HTMLMediaElement = HTMLMediaElement;
+  g.HTMLVideoElement = HTMLVideoElement;
+  g.HTMLAudioElement = HTMLAudioElement;
+  g.Audio = Audio;
   g.HTMLIFrameElement = HTMLIFrameElement;
   g.HTMLDialogElement = HTMLDialogElement;
   g.HTMLTemplateElement = HTMLTemplateElement;
@@ -6693,6 +7722,10 @@
   g.ShadowRoot = ShadowRoot;
   g.Window = Window;
   g.Document = Document;
+  g.HTMLDocument = HTMLDocument;
+  g.XMLDocument = XMLDocument;
+  g.Attr = Attr;
+  g.NamedNodeMap = NamedNodeMap;
   g.NodeList = NodeList;
   g.HTMLCollection = HTMLCollection;
   g.DOMException = DOMException;
@@ -6719,6 +7752,7 @@
   g.__keelBootDocument = (docId, htmlId, headId, bodyId, width, height, dpr) => {
     _wrappers = new Map();
     _listenerPins = new Set();
+    _activeNodeIterators = new Set();
     _imeComposing = false;
     _imeTarget = null;
     _colorScheme = 'light';
@@ -6754,7 +7788,7 @@
     g.devicePixelRatio = dpr;
     g.performance.timeOrigin = Date.now();
 
-    doc = new Document(docId, htmlId, headId, bodyId);
+    doc = new HTMLDocument(docId, htmlId, headId, bodyId);
     g.document = doc;
 
     const host = g.__keel;
@@ -8064,15 +9098,61 @@
     }
     copyExternalImageToTexture(source, destination, copySize) {
       const src = source?.source;
-      if (src && src.data && (ArrayBuffer.isView(src.data) || src.data instanceof ArrayBuffer)) {
-        const w = Array.isArray(copySize) ? copySize[0] : (copySize?.width ?? src.width ?? 1);
-        const h = Array.isArray(copySize) ? (copySize[1] ?? 1) : (copySize?.height ?? src.height ?? 1);
-        g.__keelGpu.queueWriteTexture(
-          destination,
-          src.data,
-          { offset: 0, bytesPerRow: w * 4, rowsPerImage: h },
-          { width: w, height: h, depthOrArrayLayers: 1 },
-        );
+      if (!src || !destination) return;
+      const origin = source?.origin;
+      const ox = Array.isArray(origin)
+        ? Math.max(0, Math.trunc(Number(origin[0]) || 0))
+        : Math.max(0, Math.trunc(Number(origin?.x) || 0));
+      const oy = Array.isArray(origin)
+        ? Math.max(0, Math.trunc(Number(origin[1]) || 0))
+        : Math.max(0, Math.trunc(Number(origin?.y) || 0));
+      const flipY = Boolean(source?.flipY);
+      const premul = Boolean(destination?.premultipliedAlpha);
+
+      const isCanvas = src instanceof HTMLCanvasElement || (src.nodeType === 1 && src.localName === 'canvas');
+      const isImage = src instanceof HTMLImageElement || (src.nodeType === 1 && src.localName === 'img');
+      const srcW = isImage
+        ? (src.naturalWidth || src.width || 0)
+        : (src.width || 0);
+      const srcH = isImage
+        ? (src.naturalHeight || src.height || 0)
+        : (src.height || 0);
+
+      let w;
+      let h;
+      if (Array.isArray(copySize)) {
+        w = copySize[0] !== undefined ? Math.trunc(Number(copySize[0]) || 0) : srcW;
+        h = copySize[1] !== undefined
+          ? Math.trunc(Number(copySize[1]) || 0)
+          : (copySize.length === 1 ? 1 : srcH);
+      } else if (copySize && typeof copySize === 'object') {
+        w = copySize.width !== undefined ? Math.trunc(Number(copySize.width) || 0) : srcW;
+        h = copySize.height !== undefined ? Math.trunc(Number(copySize.height) || 0) : (copySize.width !== undefined ? 1 : srcH);
+      } else {
+        w = srcW;
+        h = srcH;
+      }
+      if (w <= 0 || h <= 0) return;
+
+      if (isCanvas && src._id >= 0) {
+        g.__keelGpu.queueCopyExternalImageToTexture(0, src._id, srcW, srcH, ox, oy, flipY, premul, destination, w, h);
+        return;
+      }
+      if (isImage) {
+        const imgSrc = src.src || (typeof src.getAttribute === 'function' ? src.getAttribute('src') : '') || '';
+        if (!imgSrc) return;
+        if (imgSrc.startsWith('blob:') && _blobUrls && _blobUrls.has(imgSrc)) {
+          const blob = _blobUrls.get(imgSrc);
+          if (blob && blob._bytes) {
+            g.__keelGpu.queueCopyExternalImageToTexture(2, blob._bytes, srcW, srcH, ox, oy, flipY, premul, destination, w, h);
+            return;
+          }
+        }
+        g.__keelGpu.queueCopyExternalImageToTexture(1, imgSrc, srcW, srcH, ox, oy, flipY, premul, destination, w, h);
+        return;
+      }
+      if (src.data && (ArrayBuffer.isView(src.data) || src.data instanceof ArrayBuffer)) {
+        g.__keelGpu.queueCopyExternalImageToTexture(3, src.data, srcW || w, srcH || h, ox, oy, flipY, premul, destination, w, h);
       }
     }
     submit(commandBuffers) {

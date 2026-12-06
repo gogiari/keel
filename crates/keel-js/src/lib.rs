@@ -960,6 +960,7 @@ pub(crate) fn install_host_bindings(scope: &mut v8::PinScope<'_, '_>) {
     set_fast_fn(scope, host, "getPrevSibling", cb_get_prev_sibling, &OVERLOADS_GET_PREV_SIBLING.0);
     set_fast_fn(scope, host, "getNodeType", cb_get_node_type, &OVERLOADS_GET_NODE_TYPE.0);
     set_fast_fn(scope, host, "getChildCount", cb_get_child_count, &OVERLOADS_GET_CHILD_COUNT.0);
+    set_fast_fn(scope, host, "getChildAt", cb_get_child_at, &OVERLOADS_GET_CHILD_AT.0);
     set_fast_fn(scope, host, "isConnected", cb_is_connected, &OVERLOADS_IS_CONNECTED.0);
     set_fast_fn(scope, host, "contains", cb_contains, &OVERLOADS_CONTAINS.0);
     set_fast_fn(scope, host, "isSvg", cb_is_svg, &OVERLOADS_IS_SVG.0);
@@ -1499,6 +1500,20 @@ pub(crate) fn cb_get_child_count(
         .unwrap()
         .with_dom(|dom| dom.child_count(id) as u32);
     rv.set_uint32(count);
+}
+
+pub(crate) fn cb_get_child_at(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+    let index = args.get(1).uint32_value(scope).unwrap_or(u32::MAX) as usize;
+    let cid = scope
+        .get_slot::<HostSlot>()
+        .unwrap()
+        .with_dom(|dom| dom.child_at(id, index).map(|c| c as i32).unwrap_or(-1));
+    rv.set_int32(cid);
 }
 
 pub(crate) fn cb_is_connected(
@@ -2714,5 +2729,242 @@ mod tests {
     #[test]
     fn native_os_integration_apis_work_from_v8_snapshot() {
         run_native_os_integration_suite(true);
+    }
+
+    fn run_p0_dom_compat_suite(from_snapshot: bool) {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        let mut text = TextContext::new();
+        let mut rt = if from_snapshot {
+            let snap = V8Runtime::create_snapshot("").expect("create base snapshot");
+            V8Runtime::from_snapshot_owned(snap, &mut dom, 800.0, 600.0, 1.0)
+                .expect("from_snapshot_owned")
+        } else {
+            V8Runtime::new(&mut dom, 800.0, 600.0, 1.0).expect("V8Runtime::new")
+        };
+
+        let result = rt.with_layout_context(&mut style, &mut text, 800.0, 600.0, |rt| {
+            rt.eval_string(
+                &mut dom,
+                r#"
+                (function () {
+                  function assert(cond, msg) {
+                    if (!cond) throw new Error('ASSERT FAILED: ' + msg);
+                  }
+
+                  // ---- 2. document.cookie (axios v1.15 xsrfCookieName pattern) ----
+                  assert(typeof document.cookie === 'string', 'document.cookie must be string');
+                  assert(document.cookie === '', 'document.cookie default empty');
+                  assert(document.cookie.match(/(^|;\s*)(XSRF-TOKEN)=([^;]*)/) === null, 'empty match null');
+                  document.cookie = 'XSRF-TOKEN=tok123; path=/';
+                  document.cookie = 'theme=dark; SameSite=Lax';
+                  const m = document.cookie.match(/(^|;\s*)(XSRF-TOKEN)=([^;]*)/);
+                  assert(m && m[3] === 'tok123', 'axios regex extracts XSRF-TOKEN');
+                  assert(document.cookie === 'XSRF-TOKEN=tok123; theme=dark', 'cookie jar format');
+                  document.cookie = 'XSRF-TOKEN=; max-age=0';
+                  assert(document.cookie === 'theme=dark', 'max-age=0 deletes cookie');
+                  document.cookie = 'theme=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+                  assert(document.cookie === '', 'past expires deletes cookie');
+
+                  // ---- 3. Element.prototype.attributes (NamedNodeMap: lucide & CKEditor & DOMPurify) ----
+                  const icon = document.createElement('i');
+                  icon.setAttribute('data-lucide', 'rocket');
+                  icon.setAttribute('class', 'w-4 h-4');
+                  assert(icon.attributes instanceof NamedNodeMap, 'attributes instanceof NamedNodeMap');
+                  assert(icon.attributes === icon.attributes, 'attributes identity cached');
+                  assert(icon.attributes.length === 2, 'attributes length 2');
+                  const attrsArr = Array.from(icon.attributes);
+                  assert(attrsArr.length === 2, 'Array.from(el.attributes) works');
+                  assert(attrsArr.every((a) => a instanceof Attr && a.specified === true), 'Attr instances');
+                  assert(icon.attributes.getNamedItem('data-lucide').value === 'rocket', 'getNamedItem');
+                  assert(icon.attributes.item(0).name === attrsArr[0].name, 'item(0)');
+                  assert(icon.attributes.item(99) === null, 'item out of range null');
+                  const addedAttr = document.createAttribute('aria-hidden');
+                  addedAttr.value = 'true';
+                  icon.attributes.setNamedItem(addedAttr);
+                  assert(icon.getAttribute('aria-hidden') === 'true', 'setNamedItem sets attr');
+                  const removedAttr = icon.attributes.removeNamedItem('class');
+                  assert(removedAttr.name === 'class' && removedAttr.value === 'w-4 h-4', 'removeNamedItem');
+                  assert(!icon.hasAttribute('class') && icon.attributes.length === 2, 'live length after remove');
+                  // Backwards attribute removal loop (DOMPurify pattern)
+                  for (let i = icon.attributes.length - 1; i >= 0; i--) {
+                    icon.removeAttribute(icon.attributes[i].name);
+                  }
+                  assert(icon.attributes.length === 0, 'backwards removal empties attributes');
+
+                  // ---- 4. replaceChildren (Element, DocumentFragment, Document — @xterm/xterm v6) ----
+                  const term = document.createElement('div');
+                  const oldA = document.createElement('span');
+                  const oldB = document.createElement('span');
+                  oldA.textContent = 'A';
+                  oldB.textContent = 'B';
+                  term.append(oldA, oldB);
+                  term.replaceChildren('hello ', oldB, '!');
+                  assert(term.childNodes.length === 3, 'Element.replaceChildren count');
+                  assert(term.textContent === 'hello B!', 'Element.replaceChildren content');
+                  term.replaceChildren();
+                  assert(term.childNodes.length === 0, 'Element.replaceChildren() empties');
+
+                  const frag = document.createDocumentFragment();
+                  frag.append(document.createElement('p'), 'old');
+                  const fSpan = document.createElement('span');
+                  fSpan.textContent = 'new';
+                  frag.replaceChildren('prefix-', fSpan);
+                  assert(frag.childNodes.length === 2 && frag.textContent === 'prefix-new', 'DocumentFragment.replaceChildren');
+
+                  const replDoc = document.implementation.createHTMLDocument('Old');
+                  const customHtml = replDoc.createElement('html');
+                  const customBody = replDoc.createElement('body');
+                  customBody.textContent = 'replaced-body';
+                  customHtml.appendChild(customBody);
+                  replDoc.replaceChildren(customHtml);
+                  assert(replDoc.documentElement === customHtml && replDoc.body === customBody, 'Document.replaceChildren');
+
+                  // ---- 5. HTMLStyleElement.prototype.sheet (FullCalendar injectStyles + Stylo sync) ----
+                  const targetBox = document.createElement('div');
+                  targetBox.className = 'fc-target';
+                  document.body.appendChild(targetBox);
+
+                  const styleEl = document.createElement('style');
+                  document.head.appendChild(styleEl);
+                  assert(styleEl.sheet instanceof CSSStyleSheet, 'style.sheet instanceof CSSStyleSheet');
+                  assert(styleEl.sheet.cssRules.length === 0, 'initial cssRules empty');
+                  assert(styleEl.sheet.rules === styleEl.sheet.cssRules, 'sheet.rules alias');
+                  const idx0 = styleEl.sheet.insertRule('.fc-target { color: rgb(12, 34, 56); }', styleEl.sheet.cssRules.length);
+                  assert(idx0 === 0 && styleEl.sheet.cssRules.length === 1, 'insertRule appended');
+                  assert(styleEl.textContent.includes('rgb(12, 34, 56)'), 'style.textContent synced');
+                  const resolvedColor = getComputedStyle(targetBox).color;
+                  assert(resolvedColor === 'rgb(12, 34, 56)', 'Stylo resolved insertRule color: got ' + resolvedColor);
+
+                  styleEl.sheet.insertRule('.fc-other { width: 100px; }', 0);
+                  assert(styleEl.sheet.cssRules.length === 2, 'insertRule at 0');
+                  assert(styleEl.sheet.cssRules[0].selectorText === '.fc-other', 'selectorText order');
+                  styleEl.sheet.deleteRule(0);
+                  assert(styleEl.sheet.cssRules.length === 1 && !styleEl.textContent.includes('.fc-other'), 'deleteRule synced');
+
+                  // Direct textContent edit syncs back into sheet.cssRules
+                  styleEl.textContent = '.a { margin: 1px; } @media screen { .b { padding: 2px; } }';
+                  assert(styleEl.sheet.cssRules.length === 2, 'textContent -> sheet.cssRules sync');
+                  assert(document.styleSheets.includes(styleEl.sheet), 'document.styleSheets includes style.sheet');
+
+                  // ---- 6. HTMLMediaElement.prototype.canPlayType (PixiJS 8 Assets.load) ----
+                  const video = document.createElement('video');
+                  const audio = document.createElement('audio');
+                  assert(video instanceof HTMLVideoElement && video instanceof HTMLMediaElement, 'video prototype chain');
+                  assert(audio instanceof HTMLAudioElement && audio instanceof HTMLMediaElement, 'audio prototype chain');
+                  assert(video.canPlayType('video/mp4') === '', 'video.canPlayType returns empty string');
+                  assert(video.canPlayType('video/webm; codecs="vp9"') === '', 'video.canPlayType webm');
+                  assert(audio.canPlayType('audio/mpeg') === '', 'audio.canPlayType returns empty string');
+
+                  // ---- 7. Security & Rich Text P0: createHTMLDocument + live childNodes + DOMParser + NodeIterator ----
+                  assert(
+                    document.implementation &&
+                    typeof document.implementation.createHTMLDocument === 'function' &&
+                    typeof document.createNodeIterator === 'function' &&
+                    typeof document.createDocumentFragment === 'function' &&
+                    typeof document.importNode === 'function' &&
+                    typeof document.adoptNode === 'function',
+                    'DOMPurify & CKEditor feature checks pass',
+                  );
+
+                  // CKEditor 5 live childNodes drain loop (must terminate!)
+                  const parsed = new DOMParser().parseFromString('<p>One</p><p>Two</p><p>Three</p>', 'text/html');
+                  assert(parsed instanceof Document, 'DOMParser returns real Document');
+                  assert(typeof parsed.createDocumentFragment === 'function', 'DOMParser doc has createDocumentFragment');
+                  const ckFrag = parsed.createDocumentFragment();
+                  const bodyNodes = parsed.body.childNodes;
+                  assert(bodyNodes instanceof NodeList, 'childNodes instanceof NodeList');
+                  assert(bodyNodes === parsed.body.childNodes, 'childNodes identity cached');
+                  assert(bodyNodes.length === 3, 'initial live childNodes length');
+                  assert(bodyNodes.item(1).textContent === 'Two', 'childNodes.item(1)');
+                  const iterSeen = [];
+                  bodyNodes.forEach((n) => iterSeen.push(n.textContent));
+                  assert(iterSeen.join(',') === 'One,Two,Three', 'childNodes.forEach');
+                  assert(Array.from(bodyNodes.keys()).join(',') === '0,1,2', 'childNodes.keys()');
+                  assert(Array.from(bodyNodes.values()).map((n) => n.textContent).join(',') === 'One,Two,Three', 'childNodes.values()');
+                  assert(Array.from(bodyNodes.entries()).map(([i, n]) => i + ':' + n.textContent).join(',') === '0:One,1:Two,2:Three', 'childNodes.entries()');
+
+                  let guard = 0;
+                  while (bodyNodes.length > 0) {
+                    ckFrag.appendChild(bodyNodes[0]);
+                    if (++guard > 20) throw new Error('INFINITE LOOP in CKEditor childNodes drain!');
+                  }
+                  assert(bodyNodes.length === 0 && ckFrag.childNodes.length === 3, 'CKEditor drain loop terminated cleanly');
+
+                  // Also verify `while (el.childNodes.length) el.removeChild(el.childNodes[0])`
+                  const rmBox = document.createElement('div');
+                  rmBox.innerHTML = '<span>1</span><span>2</span><span>3</span>';
+                  let rmGuard = 0;
+                  while (rmBox.childNodes.length) {
+                    rmBox.removeChild(rmBox.childNodes[0]);
+                    if (++rmGuard > 20) throw new Error('INFINITE LOOP in removeChild loop!');
+                  }
+                  assert(rmBox.childNodes.length === 0, 'removeChild live loop terminated cleanly');
+
+                  // DOMPurify v3.4.2 end-to-end sanitization pattern (createHTMLDocument + NodeIterator + live removal + importNode)
+                  const inertDoc = document.implementation.createHTMLDocument('Purify');
+                  assert(inertDoc instanceof Document && inertDoc instanceof HTMLDocument, 'createHTMLDocument instanceof Document');
+                  assert(inertDoc.title === 'Purify', 'createHTMLDocument title');
+                  assert(inertDoc.cookie === '', 'inertDoc cookie empty');
+                  assert(inertDoc.defaultView === null, 'inertDoc defaultView null');
+                  assert(!inertDoc.body.isConnected, 'inertDoc not connected to main document');
+
+                  inertDoc.body.innerHTML = '<div onclick="xss()"><p>Safe</p><script>alert(1)</script><a href="javascript:evil()" title="ok">Link</a></div>';
+                  const ni = inertDoc.createNodeIterator(
+                    inertDoc.body,
+                    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT,
+                    null,
+                  );
+                  let cur;
+                  while ((cur = ni.nextNode())) {
+                    if (cur.nodeType === 1) {
+                      if (cur.localName === 'script') {
+                        cur.parentNode.removeChild(cur);
+                        continue;
+                      }
+                      for (let i = cur.attributes.length - 1; i >= 0; i--) {
+                        const a = cur.attributes[i];
+                        if (a.name.startsWith('on') || (a.name === 'href' && a.value.trim().toLowerCase().startsWith('javascript:'))) {
+                          cur.removeAttribute(a.name);
+                        }
+                      }
+                    }
+                  }
+                  assert(inertDoc.body.querySelector('script') === null, 'DOMPurify stripped <script>');
+                  const cleanDiv = inertDoc.body.firstElementChild;
+                  assert(!cleanDiv.hasAttribute('onclick'), 'DOMPurify stripped onclick');
+                  const cleanLink = inertDoc.body.querySelector('a');
+                  assert(cleanLink && !cleanLink.hasAttribute('href') && cleanLink.getAttribute('title') === 'ok', 'DOMPurify continued past removed <script> and sanitized <a>');
+
+                  // importNode & adoptNode transfer ownerDocument cleanly
+                  const imported = document.importNode(cleanDiv, true);
+                  assert(imported.ownerDocument === document && imported.firstElementChild.ownerDocument === document, 'importNode updates ownerDocument');
+                  assert(imported.textContent === 'SafeLink', 'imported sanitized content preserved');
+
+                  const toAdopt = inertDoc.createElement('section');
+                  toAdopt.appendChild(inertDoc.createTextNode('adopted'));
+                  inertDoc.body.appendChild(toAdopt);
+                  const adopted = document.adoptNode(toAdopt);
+                  assert(adopted === toAdopt && adopted.parentNode === null && adopted.ownerDocument === document, 'adoptNode detaches and updates ownerDocument');
+
+                  // TreeWalker works on createHTMLDocument too
+                  const tw = inertDoc.createTreeWalker(inertDoc.body, NodeFilter.SHOW_ELEMENT);
+                  assert(tw.nextNode() === cleanDiv, 'createTreeWalker on inertDoc works');
+
+                  return 'ALL_P0_OK';
+                })()
+                "#,
+                "p0-dom-compat.js",
+            )
+            .expect("eval p0 dom compat suite")
+        });
+
+        assert_eq!(result, "ALL_P0_OK");
+    }
+
+    #[test]
+    fn p0_dom_compat_fresh_and_snapshot() {
+        run_p0_dom_compat_suite(false);
+        run_p0_dom_compat_suite(true);
     }
 }
