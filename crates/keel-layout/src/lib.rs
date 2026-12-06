@@ -4,7 +4,7 @@ pub mod replaced;
 pub mod scroll;
 mod table;
 
-use fonts::{FontBootInfo, SystemFontManager};
+use fonts::{FontBootInfo, SystemFontManager, font_face_descriptor_key, register_font_face};
 pub use inline::extract_pseudo_content_text;
 pub use replaced::{
     DEFAULT_REPLACED_HEIGHT, DEFAULT_REPLACED_WIDTH, is_replaced_element, parse_html_length_attr,
@@ -26,7 +26,7 @@ use parley::{
     Layout as ParleyLayout, LayoutContext, PositionedLayoutItem,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use style::color::ColorSpace;
 use style::properties::ComputedValues;
 use style::values::specified::box_::DisplayInside;
@@ -221,6 +221,9 @@ pub struct TextContext {
     pub(crate) ifc_atomics: HashMap<NodeId, HashMap<NodeId, AtomicInlineMetric>>,
     ifc_folded_pseudos: HashMap<NodeId, Vec<(NodeId, bool)>>,
     font_manager: SystemFontManager,
+    font_base_dir: Option<PathBuf>,
+    font_face_generation: u64,
+    loaded_font_faces: HashSet<u64>,
     layout_meta: HashMap<NodeId, CachedLayoutMeta>,
     ifc_meta: HashMap<NodeId, CachedIfcMeta>,
     measure_cache: HashMap<TextMeasureKey, (f32, f32)>,
@@ -249,6 +252,9 @@ impl TextContext {
             ifc_atomics: HashMap::new(),
             ifc_folded_pseudos: HashMap::new(),
             font_manager,
+            font_base_dir: None,
+            font_face_generation: 0,
+            loaded_font_faces: HashSet::new(),
             layout_meta: HashMap::new(),
             ifc_meta: HashMap::new(),
             measure_cache: HashMap::new(),
@@ -273,6 +279,9 @@ impl TextContext {
             ifc_atomics: HashMap::new(),
             ifc_folded_pseudos: HashMap::new(),
             font_manager,
+            font_base_dir: None,
+            font_face_generation: 0,
+            loaded_font_faces: HashSet::new(),
             layout_meta: HashMap::new(),
             ifc_meta: HashMap::new(),
             measure_cache: HashMap::new(),
@@ -324,6 +333,54 @@ impl TextContext {
             self.measure_cache.clear();
         }
         invalidated
+    }
+
+    /// Sets the base directory used to resolve relative/root-relative `@font-face` URLs
+    /// (typically the parent directory of `--css` or the bundle root).
+    pub fn set_font_base_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.font_base_dir = Some(dir.into());
+        // Force re-evaluation on next `sync_font_faces` in case earlier relative URLs failed.
+        self.font_face_generation = 0;
+    }
+
+    /// Registers a single CSS `@font-face` descriptor into `font_cx` if not already loaded.
+    /// Returns `true` if a new font face was registered.
+    pub fn register_font_face(&mut self, descriptor: &keel_style::FontFaceDescriptor) -> bool {
+        let key = font_face_descriptor_key(descriptor);
+        if self.loaded_font_faces.contains(&key) {
+            return false;
+        }
+        let registered = register_font_face(
+            &mut self.font_cx.collection,
+            descriptor,
+            self.font_base_dir.as_deref(),
+        );
+        if registered {
+            self.loaded_font_faces.insert(key);
+            self.font_epoch = self.font_epoch.wrapping_add(1);
+            self.measure_cache.clear();
+        }
+        registered
+    }
+
+    /// Synchronizes all effective CSS `@font-face` rules from `style` into `font_cx`.
+    ///
+    /// Fast-paths in O(1) when `style.stylesheet_generation()` has not changed since the
+    /// last sync. Returns the number of newly registered font faces.
+    pub fn sync_font_faces(&mut self, style: &mut keel_style::StyleEngine) -> usize {
+        let style_gen = style.stylesheet_generation();
+        if style_gen == self.font_face_generation {
+            return 0;
+        }
+        self.font_face_generation = style_gen;
+        let descriptors = style.extract_font_faces();
+        let mut loaded = 0usize;
+        for desc in &descriptors {
+            if self.register_font_face(desc) {
+                loaded += 1;
+            }
+        }
+        loaded
     }
 
     /// Total number of Parley shaping invocations performed by this context (useful for profiling/tests).
@@ -4516,5 +4573,487 @@ mod tests {
         // Verify ::before inline ("#") folded into `.badge` IFC layout (wider than "keel" alone).
         let badge_layout = &text_ctx.layouts[&badge];
         assert_eq!(collect_glyph_ids(badge_layout).len(), 5, "'#keel' should have 5 glyphs");
+    }
+
+    /// Builds a minimal, spec-valid TrueType font containing `.notdef` (glyph 0) and a filled
+    /// square glyph (glyph 1) mapped to `pua_codepoint` (e.g. `0xE900`).
+    fn build_minimal_pua_ttf(pua_codepoint: u16) -> Vec<u8> {
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+
+        // `cmap`: format 4 subtable mapping `pua_codepoint` -> glyph 1.
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // subtable offset
+        // Format 4 subtable (2 segments: [pua..pua] + [0xFFFF..0xFFFF])
+        let delta = (1i32 - pua_codepoint as i32) as i16;
+        let subtable_len: u16 = 14 + 2 * 2 + 2 + 2 * 2 + 2 * 2 + 2 * 2; // 32 bytes
+        cmap.extend_from_slice(&4u16.to_be_bytes()); // format
+        cmap.extend_from_slice(&subtable_len.to_be_bytes()); // length
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // language
+        cmap.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 2 * 2
+        cmap.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+        cmap.extend_from_slice(&pua_codepoint.to_be_bytes()); // endCode[0]
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        cmap.extend_from_slice(&pua_codepoint.to_be_bytes()); // startCode[0]
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+        cmap.extend_from_slice(&delta.to_be_bytes()); // idDelta[0]
+        cmap.extend_from_slice(&1i16.to_be_bytes()); // idDelta[1]
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+        tables.push((*b"cmap", cmap));
+
+        // `glyf`: glyph 0 empty; glyph 1 is a 4-point clockwise square (100,100)-(900,900).
+        let mut glyf = Vec::new();
+        glyf.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours = 1
+        glyf.extend_from_slice(&100i16.to_be_bytes()); // xMin
+        glyf.extend_from_slice(&100i16.to_be_bytes()); // yMin
+        glyf.extend_from_slice(&900i16.to_be_bytes()); // xMax
+        glyf.extend_from_slice(&900i16.to_be_bytes()); // yMax
+        glyf.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
+        glyf.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+        // 4 on-curve points using 16-bit signed deltas (flag = 0x01 = on-curve)
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+        // x deltas: 100, +800, 0, -800
+        for dx in [100i16, 800, 0, -800] {
+            glyf.extend_from_slice(&dx.to_be_bytes());
+        }
+        // y deltas: 100, 0, +800, 0
+        for dy in [100i16, 0, 800, 0] {
+            glyf.extend_from_slice(&dy.to_be_bytes());
+        }
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+        let glyf_len = glyf.len() as u32;
+        tables.push((*b"glyf", glyf));
+
+        // `head` (54 bytes, indexToLocFormat = 1 for 32-bit `loca`)
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+        head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // fontRevision
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head[36..38].copy_from_slice(&100i16.to_be_bytes()); // xMin
+        head[38..40].copy_from_slice(&100i16.to_be_bytes()); // yMin
+        head[40..42].copy_from_slice(&900i16.to_be_bytes()); // xMax
+        head[42..44].copy_from_slice(&900i16.to_be_bytes()); // yMax
+        head[46..48].copy_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+        head[48..50].copy_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = long (32-bit)
+        tables.push((*b"head", head));
+
+        // `hhea` (36 bytes)
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+        hhea[10..12].copy_from_slice(&1000u16.to_be_bytes()); // advanceWidthMax
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes()); // numberOfHMetrics = 2
+        tables.push((*b"hhea", hhea));
+
+        // `hmtx` (2 metrics * 4 bytes)
+        let mut hmtx = Vec::new();
+        hmtx.extend_from_slice(&500u16.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+        hmtx.extend_from_slice(&1000u16.to_be_bytes());
+        hmtx.extend_from_slice(&100i16.to_be_bytes());
+        tables.push((*b"hmtx", hmtx));
+
+        // `loca` (3 u32 offsets: glyph 0 [0..0], glyph 1 [0..glyf_len])
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        loca.extend_from_slice(&glyf_len.to_be_bytes());
+        tables.push((*b"loca", loca));
+
+        // `maxp` (32 bytes, version 1.0, numGlyphs = 2)
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes()); // numGlyphs = 2
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints = 4
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours = 1
+        tables.push((*b"maxp", maxp));
+
+        // `name` table (family "MinimalIcon")
+        let fam_utf16: Vec<u8> = "MinimalIcon"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes()); // format
+        name.extend_from_slice(&1u16.to_be_bytes()); // count
+        name.extend_from_slice(&18u16.to_be_bytes()); // stringOffset = 6 + 12
+        name.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        name.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        name.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID = en-US
+        name.extend_from_slice(&1u16.to_be_bytes()); // nameID = Font Family
+        name.extend_from_slice(&(fam_utf16.len() as u16).to_be_bytes());
+        name.extend_from_slice(&0u16.to_be_bytes()); // offset
+        name.extend_from_slice(&fam_utf16);
+        tables.push((*b"name", name));
+
+        // `OS/2` (version 1, 86 bytes)
+        let mut os2 = vec![0u8; 86];
+        os2[0..2].copy_from_slice(&1u16.to_be_bytes()); // version
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass = Normal
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection = REGULAR
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes()); // sTypoAscender
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes()); // sTypoDescender
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes()); // usWinAscent
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes()); // usWinDescent
+        tables.push((*b"OS/2", os2));
+
+        // `post` (version 3.0, 32 bytes)
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        tables.push((*b"post", post));
+
+        tables.sort_by_key(|(tag, _)| *tag);
+        let num_tables = tables.len() as u16;
+        let mut max_pow2 = 0u16;
+        while (1u32 << (max_pow2 + 1)) <= num_tables as u32 {
+            max_pow2 += 1;
+        }
+        let search_range = (1u16 << max_pow2) * 16;
+        let range_shift = num_tables * 16 - search_range;
+
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        sfnt.extend_from_slice(&num_tables.to_be_bytes());
+        sfnt.extend_from_slice(&search_range.to_be_bytes());
+        sfnt.extend_from_slice(&max_pow2.to_be_bytes());
+        sfnt.extend_from_slice(&range_shift.to_be_bytes());
+
+        let mut offset = 12usize + tables.len() * 16;
+        let mut table_records = Vec::new();
+        for (tag, data) in &tables {
+            let mut sum = 0u32;
+            for chunk in data.chunks(4) {
+                let mut b = [0u8; 4];
+                b[..chunk.len()].copy_from_slice(chunk);
+                sum = sum.wrapping_add(u32::from_be_bytes(b));
+            }
+            table_records.push((*tag, sum, offset as u32, data.len() as u32));
+            offset += (data.len() + 3) & !3;
+        }
+        for (tag, checksum, off, len) in table_records {
+            sfnt.extend_from_slice(&tag);
+            sfnt.extend_from_slice(&checksum.to_be_bytes());
+            sfnt.extend_from_slice(&off.to_be_bytes());
+            sfnt.extend_from_slice(&len.to_be_bytes());
+        }
+        for (_, data) in tables {
+            sfnt.extend_from_slice(&data);
+            while sfnt.len() % 4 != 0 {
+                sfnt.push(0);
+            }
+        }
+        sfnt
+    }
+
+    /// Wraps raw SFNT (`ttf`) bytes into a valid uncompressed WOFF1 container (`b"wOFF"`).
+    fn wrap_sfnt_as_woff1(sfnt: &[u8]) -> Vec<u8> {
+        let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+        let header_size = 44usize;
+        let dir_size = num_tables * 20;
+        let mut data_offset = header_size + dir_size;
+        let mut dir = Vec::with_capacity(dir_size);
+        let mut body = Vec::new();
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = &sfnt[rec..rec + 4];
+            let checksum = u32::from_be_bytes(sfnt[rec + 4..rec + 8].try_into().unwrap());
+            let off = u32::from_be_bytes(sfnt[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(sfnt[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            dir.extend_from_slice(tag);
+            dir.extend_from_slice(&(data_offset as u32).to_be_bytes());
+            dir.extend_from_slice(&(len as u32).to_be_bytes()); // compLength == origLength (raw)
+            dir.extend_from_slice(&(len as u32).to_be_bytes()); // origLength
+            dir.extend_from_slice(&checksum.to_be_bytes());
+            body.extend_from_slice(&sfnt[off..off + len]);
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+            data_offset = header_size + dir_size + body.len();
+        }
+        let total_len = (header_size + dir_size + body.len()) as u32;
+        let mut woff = Vec::with_capacity(total_len as usize);
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&sfnt[0..4]); // flavor
+        woff.extend_from_slice(&total_len.to_be_bytes());
+        woff.extend_from_slice(&(num_tables as u16).to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        woff.extend_from_slice(&(sfnt.len() as u32).to_be_bytes()); // totalSfntSize
+        woff.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+        woff.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        woff.extend_from_slice(&[0u8; 20]); // meta + priv fields
+        woff.extend_from_slice(&dir);
+        woff.extend_from_slice(&body);
+        woff
+    }
+
+    /// Encodes a small payload (< 65536 bytes) as a valid RFC 7932 Brotli uncompressed stream.
+    fn brotli_store_uncompressed(data: &[u8]) -> Vec<u8> {
+        // WBITS=16 (bit 0 = 0), ISLAST=0 (bit 1 = 0), MNIBBLES=4 (bits 2..4 = 00 -> 4 nibbles),
+        // MLEN-1 (16 bits), ISUNCOMPRESSED=1 (1 bit), pad to byte boundary, raw bytes,
+        // then final empty last block: ISLAST=1, ISLASTEMPTY=1.
+        let mut out = Vec::with_capacity(data.len() + 8);
+        let mlen_minus_1 = (data.len() - 1) as u32;
+        // Pack header bits LSB-first:
+        // bit 0: 0 (WBITS=16)
+        // bit 1: 0 (ISLAST=0)
+        // bits 2..4: 00 (MNIBBLES=4)
+        // bits 4..20: mlen_minus_1 (16 bits)
+        // bit 20: 1 (ISUNCOMPRESSED=1)
+        // bits 21..24: 000 (pad to byte boundary = 3 bytes total)
+        let header: u32 = (mlen_minus_1 << 4) | (1u32 << 20);
+        out.push((header & 0xFF) as u8);
+        out.push(((header >> 8) & 0xFF) as u8);
+        out.push(((header >> 16) & 0xFF) as u8);
+        out.extend_from_slice(data);
+        // Empty last meta-block: ISLAST=1 (bit 0), ISLASTEMPTY=1 (bit 1) -> 0x03
+        out.push(0x03);
+        out
+    }
+
+    fn write_woff2_base128(out: &mut Vec<u8>, mut val: u32) {
+        let mut buf = [0u8; 5];
+        let mut n = 0;
+        loop {
+            buf[n] = (val & 0x7F) as u8;
+            val >>= 7;
+            n += 1;
+            if val == 0 {
+                break;
+            }
+        }
+        for i in (0..n).rev() {
+            let b = if i > 0 { buf[i] | 0x80 } else { buf[i] };
+            out.push(b);
+        }
+    }
+
+    /// Wraps raw SFNT (`ttf`) bytes into a valid WOFF2 container (`b"wOF2"`) using null table
+    /// transforms and an uncompressed Brotli stream.
+    fn wrap_sfnt_as_woff2(sfnt: &[u8]) -> Vec<u8> {
+        const KNOWN_TAGS: [&[u8; 4]; 10] = [
+            b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm",
+        ];
+        let known_idx = |tag: &[u8; 4]| -> Option<u8> {
+            match tag {
+                b"cmap" => Some(0),
+                b"head" => Some(1),
+                b"hhea" => Some(2),
+                b"hmtx" => Some(3),
+                b"maxp" => Some(4),
+                b"name" => Some(5),
+                b"OS/2" => Some(6),
+                b"post" => Some(7),
+                b"glyf" => Some(10),
+                b"loca" => Some(11),
+                _ => {
+                    let _ = KNOWN_TAGS;
+                    None
+                }
+            }
+        };
+
+        let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+        let mut dir = Vec::new();
+        let mut concat_tables = Vec::new();
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag: [u8; 4] = sfnt[rec..rec + 4].try_into().unwrap();
+            let off = u32::from_be_bytes(sfnt[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(sfnt[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            let idx = known_idx(&tag).expect("known tag in minimal ttf");
+            // WOFF2: for `glyf` (10) and `loca` (11), transform version 3 means null transform!
+            let flags = if idx == 10 || idx == 11 {
+                (3u8 << 6) | idx
+            } else {
+                idx
+            };
+            dir.push(flags);
+            write_woff2_base128(&mut dir, len as u32);
+            concat_tables.extend_from_slice(&sfnt[off..off + len]);
+        }
+
+        let compressed = brotli_store_uncompressed(&concat_tables);
+        let mut padded_compressed = compressed.clone();
+        while (48 + dir.len() + padded_compressed.len()) % 4 != 0 {
+            padded_compressed.push(0);
+        }
+        let total_len = (48 + dir.len() + padded_compressed.len()) as u32;
+
+        let mut woff2 = Vec::with_capacity(total_len as usize);
+        woff2.extend_from_slice(b"wOF2");
+        woff2.extend_from_slice(&sfnt[0..4]); // flavor
+        woff2.extend_from_slice(&total_len.to_be_bytes());
+        woff2.extend_from_slice(&(num_tables as u16).to_be_bytes());
+        woff2.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        woff2.extend_from_slice(&(sfnt.len() as u32).to_be_bytes()); // totalSfntSize
+        woff2.extend_from_slice(&(compressed.len() as u32).to_be_bytes()); // totalCompressedSize
+        woff2.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+        woff2.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        woff2.extend_from_slice(&[0u8; 20]); // meta + priv fields
+        woff2.extend_from_slice(&dir);
+        woff2.extend_from_slice(&padded_compressed);
+        woff2
+    }
+
+    #[test]
+    fn symbol_fallbacks_resolve_multiplication_x_and_down_arrowhead_without_notdef() {
+        let mut text_ctx = TextContext::new();
+        for (label, sample) in [
+            ("standalone U+2715", "\u{2715}"),
+            ("standalone U+2304", "\u{2304}"),
+            ("mixed Latin + symbols", "Close \u{2715} Store \u{2304}"),
+            ("mixed Korean + symbols", "매장 선택 \u{2304} 닫기 \u{2715}"),
+        ] {
+            let layout = text_ctx.shape_text(sample, 16.0, 400.0, 22.0, [0, 0, 0, 255], None);
+            let gids = collect_glyph_ids(&layout);
+            assert!(
+                !gids.is_empty(),
+                "{label} must produce shaped glyphs"
+            );
+            assert!(
+                gids.iter().all(|&gid| gid != 0),
+                "{label} must resolve to real glyph IDs (not .notdef/0), got {gids:?}"
+            );
+        }
+        assert!(
+            !text_ctx.is_background_font_scan_running(),
+            "curated OS symbol fallbacks should resolve U+2715 and U+2304 on frame 1 without triggering a full OS scan"
+        );
+    }
+
+    #[test]
+    fn color_emoji_shapes_to_nonzero_glyph_ids() {
+        let mut text_ctx = TextContext::new();
+        for emoji in ["\u{2699}\u{FE0F}", "\u{1F680}", "\u{1F9EA}", "\u{1F525}"] {
+            let layout = text_ctx.shape_text(emoji, 24.0, 400.0, 30.0, [0, 0, 0, 255], None);
+            let gids = collect_glyph_ids(&layout);
+            assert!(
+                !gids.is_empty() && gids.iter().all(|&gid| gid != 0),
+                "emoji {emoji:?} must resolve to real glyph IDs (not .notdef/0), got {gids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn css_font_face_loads_data_uri_ttf_woff_woff2_and_local_paths_into_font_context() {
+        use base64::Engine as _;
+
+        let ttf = build_minimal_pua_ttf(0xE900);
+        let woff1 = wrap_sfnt_as_woff1(&ttf);
+        let woff2 = wrap_sfnt_as_woff2(&ttf);
+
+        // Verify wuff decodes both WOFF1 and WOFF2 cleanly into valid SFNT bytes.
+        assert!(fonts::decode_font_bytes(&ttf).is_some());
+        assert!(fonts::decode_font_bytes(&woff1).is_some(), "WOFF1 decode failed");
+        assert!(fonts::decode_font_bytes(&woff2).is_some(), "WOFF2 decode failed");
+
+        let ttf_b64 = base64::engine::general_purpose::STANDARD.encode(&ttf);
+        let woff2_b64 = base64::engine::general_purpose::STANDARD.encode(&woff2);
+
+        // Also write a local .woff2 file to a temp dir to verify relative & root-relative resolution.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "keel-font-face-test-{}",
+            std::process::id()
+        ));
+        let assets_dir = tmp_dir.join("assets");
+        let _ = std::fs::create_dir_all(&assets_dir);
+        let local_woff2_path = assets_dir.join("local-icons.woff2");
+        std::fs::write(&local_woff2_path, &woff2).expect("write temp woff2");
+
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.set_base_path(&assets_dir.join("index.css"));
+        style.set_bundle_stylesheet(&format!(
+            r#"
+            @font-face {{
+                font-family: "DataTtfIcons";
+                src: url("data:font/ttf;base64,{ttf_b64}") format("truetype");
+                font-weight: 400;
+                font-style: normal;
+            }}
+            @font-face {{
+                font-family: "DataWoff2Icons";
+                src: url("data:font/woff2;base64,{woff2_b64}") format("woff2");
+            }}
+            @font-face {{
+                font-family: LocalRootIcons;
+                src: url(/assets/local-icons.woff2?v=1#hash) format("woff2");
+            }}
+            .icon-ttf::before {{
+                content: "\E900";
+                font-family: "DataTtfIcons";
+                font-size: 24px;
+            }}
+            .icon-woff2 {{
+                font-family: "DataWoff2Icons";
+                font-size: 24px;
+            }}
+            .icon-local {{
+                font-family: "LocalRootIcons";
+                font-size: 24px;
+            }}
+            "#
+        ));
+
+        let el_ttf = dom.create_element("div");
+        dom.set_attribute(el_ttf, "class", "icon-ttf");
+        let el_woff2 = dom.create_element("div");
+        dom.set_attribute(el_woff2, "class", "icon-woff2");
+        let t_woff2 = dom.create_text("\u{E900}");
+        dom.append_child(el_woff2, t_woff2);
+        let el_local = dom.create_element("div");
+        dom.set_attribute(el_local, "class", "icon-local");
+        let t_local = dom.create_text("\u{E900}");
+        dom.append_child(el_local, t_local);
+        for el in [el_ttf, el_woff2, el_local] {
+            dom.append_child(dom.body_id, el);
+        }
+
+        let mut text_ctx = TextContext::new();
+        text_ctx.set_font_base_dir(&assets_dir);
+        let loaded = text_ctx.sync_font_faces(&mut style);
+        assert_eq!(loaded, 3, "expected all 3 @font-face fonts (ttf data, woff2 data, local woff2) to register");
+        // Second sync with unchanged stylesheet generation must fast-path to 0.
+        assert_eq!(text_ctx.sync_font_faces(&mut style), 0);
+
+        style.resolve(&mut dom);
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+
+        // Verify ::before icon shaped glyph ID 1 (NOT .notdef/0) from DataTtfIcons!
+        let before_layout = text_ctx
+            .layouts
+            .get(&el_ttf)
+            .or_else(|| {
+                text_ctx
+                    .pseudo_elements
+                    .get(&(el_ttf, false))
+                    .and_then(|pl| pl.layout.as_ref())
+            })
+            .expect("::before layout for DataTtfIcons");
+        let before_gids = collect_glyph_ids(before_layout);
+        assert_eq!(before_gids, vec![1], "DataTtfIcons ::before U+E900 must shape to glyph 1");
+
+        // Verify DataWoff2Icons shaped glyph ID 1!
+        let woff2_gids = collect_glyph_ids(&text_ctx.layouts[&el_woff2]);
+        assert_eq!(woff2_gids, vec![1], "DataWoff2Icons U+E900 must shape to glyph 1");
+
+        // Verify LocalRootIcons (/assets/local-icons.woff2?v=1#hash) shaped glyph ID 1!
+        let local_gids = collect_glyph_ids(&text_ctx.layouts[&el_local]);
+        assert_eq!(local_gids, vec![1], "LocalRootIcons U+E900 must shape to glyph 1");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

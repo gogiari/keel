@@ -285,11 +285,17 @@ impl KeelEngine {
                 })
         };
 
+        let css_base_path = css_path
+            .clone()
+            .or_else(|| args.bundle_dir.clone())
+            .or_else(|| js_path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf));
+
         Self::boot_from_sources_with_options(
             vendor_src.as_deref(),
             js_src.as_deref(),
             &js_name,
             css_src.as_deref(),
+            css_base_path.as_deref(),
             args.width as f32,
             args.height as f32,
             args.dpr,
@@ -317,6 +323,7 @@ impl KeelEngine {
             bundle_js,
             js_filename,
             css_src,
+            None,
             width,
             height,
             dpr,
@@ -334,6 +341,7 @@ impl KeelEngine {
         bundle_js: Option<&str>,
         js_filename: &str,
         css_src: Option<&str>,
+        css_base_path: Option<&Path>,
         width: f32,
         height: f32,
         dpr: f32,
@@ -348,9 +356,23 @@ impl KeelEngine {
         let mut style = StyleEngine::new(dom.shared_lock.clone(), width, height, dpr);
         let mut text = TextContext::new();
 
+        if let Some(base_path) = css_base_path {
+            style.set_base_path(base_path);
+            let font_dir = if base_path.is_dir() {
+                base_path.to_path_buf()
+            } else {
+                base_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| base_path.to_path_buf())
+            };
+            text.set_font_base_dir(font_dir);
+        }
+
         let t_css = Instant::now();
         if let Some(css) = css_src {
             style.set_bundle_stylesheet(css);
+            text.sync_font_faces(&mut style);
         }
         let css_parse_ms = t_css.elapsed().as_secs_f64() * 1000.0;
 
@@ -412,6 +434,7 @@ impl KeelEngine {
 
         let t_style = Instant::now();
         style.resolve(&mut dom);
+        text.sync_font_faces(&mut style);
         let style_ms = t_style.elapsed().as_secs_f64() * 1000.0;
 
         let t_layout = Instant::now();
@@ -424,6 +447,7 @@ impl KeelEngine {
         });
         if dom.generation != 0 {
             style.resolve(&mut dom);
+            text.sync_font_faces(&mut style);
             layout_document(&mut dom, &mut text, width, height);
             js.mark_layout_generation(dom.generation);
         }
@@ -524,6 +548,7 @@ impl KeelEngine {
         self.dom.mark_all_dirty();
         let t_style = Instant::now();
         self.style.resolve(&mut self.dom);
+        self.text.sync_font_faces(&mut self.style);
         self.last_restyle_ms = t_style.elapsed().as_secs_f64() * 1000.0;
         let t_layout = Instant::now();
         layout_document(&mut self.dom, &mut self.text, self.width, self.height);
@@ -606,6 +631,7 @@ impl KeelEngine {
             }
             let t_style = Instant::now();
             self.style.resolve(&mut self.dom);
+            self.text.sync_font_faces(&mut self.style);
             self.last_restyle_ms = t_style.elapsed().as_secs_f64() * 1000.0;
             let t_layout = Instant::now();
             layout_document(&mut self.dom, &mut self.text, self.width, self.height);
@@ -759,6 +785,7 @@ impl KeelEngine {
         if style_changed {
             let t_style = Instant::now();
             self.style.resolve(&mut self.dom);
+            self.text.sync_font_faces(&mut self.style);
             self.last_restyle_ms = t_style.elapsed().as_secs_f64() * 1000.0;
             let t_layout = Instant::now();
             layout_document(&mut self.dom, &mut self.text, self.width, self.height);
@@ -1321,6 +1348,7 @@ impl ShellCore {
                 Some(&bundle),
                 &js_file,
                 css_to_use,
+                self.args.bundle_dir.as_deref(),
                 width,
                 height,
                 dpr,
@@ -1424,6 +1452,7 @@ impl ShellCore {
                             Some(&bundle),
                             &js_file,
                             css_to_use,
+                            self.args.bundle_dir.as_deref(),
                             width,
                             height,
                             dpr,

@@ -27,7 +27,7 @@ use style::values::generics::image::{
 };
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 use swash::FontRef;
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
 use swash::zeno::Format;
 use wgpu::util::DeviceExt;
 
@@ -37,6 +37,17 @@ const ATLAS_WIDTH: u32 = 1024;
 const ATLAS_INITIAL_HEIGHT: u32 = 256;
 /// Maximum glyph atlas height in texels (4 MiB max — identical capacity to 2048x2048).
 const ATLAS_MAX_HEIGHT: u32 = 4096;
+
+/// Fixed RGBA8 color glyph atlas width in texels (`1024 * 4 = 4096` bytes/row, 256-byte aligned).
+const COLOR_ATLAS_WIDTH: u32 = 1024;
+/// Initial RGBA8 color glyph atlas height in texels (`1024 * 64 * 4 = 256 KiB`), lazily allocated
+/// ONLY when the first color glyph (`sbix`/`COLR`/`CBDT`) is rasterized (0 bytes until needed).
+const COLOR_ATLAS_INITIAL_HEIGHT: u32 = 64;
+/// Maximum RGBA8 color glyph atlas height in texels (`1024 * 2048 * 4 = 8 MiB`).
+const COLOR_ATLAS_MAX_HEIGHT: u32 = 2048;
+/// High bit in `GlyphInstance::layer_id` signaling that the glyph samples `color_atlas_tex` (RGBA8)
+/// rather than the monochrome `atlas_tex` (R8Unorm).
+pub const GLYPH_FLAG_COLOR: u32 = 1u32 << 31;
 
 /// Maximum number of color stops supported per GPU linear gradient.
 pub const MAX_GRADIENT_STOPS: usize = 8;
@@ -73,6 +84,8 @@ pub fn pack_rgba8(c: [f32; 4]) -> u32 {
 struct Uniforms {
     viewport: [f32; 2],
     atlas_size: [f32; 2],
+    color_atlas_size: [f32; 2],
+    _pad: [f32; 2],
 }
 
 /// 192-byte GPU linear/radial-gradient descriptor matching `struct GpuGradient` in `quad.wgsl`.
@@ -222,11 +235,12 @@ struct CachedGlyph {
     top: f32,
     width: f32,
     height: f32,
+    is_color: bool,
 }
 
-/// Dirty row band of the `R8Unorm` glyph atlas ready for GPU upload on the compositor thread.
+/// Dirty row band of the lazy `Rgba8Unorm` color glyph atlas (for `sbix`/`COLR`/`CBDT` emojis).
 #[derive(Clone)]
-pub struct AtlasUpdate {
+pub struct ColorAtlasUpdate {
     pub atlas_width: u32,
     pub atlas_height: u32,
     pub y_offset: u32,
@@ -235,12 +249,144 @@ pub struct AtlasUpdate {
     pub pixels: Vec<u8>,
 }
 
+/// Dirty row band of the `R8Unorm` glyph atlas (and optional lazy `Rgba8Unorm` color glyph atlas)
+/// ready for GPU upload on the compositor thread.
+#[derive(Clone)]
+pub struct AtlasUpdate {
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+    pub y_offset: u32,
+    pub height: u32,
+    pub reset: bool,
+    pub pixels: Vec<u8>,
+    pub color: Option<ColorAtlasUpdate>,
+}
+
+/// Lazily-allocated `Rgba8Unorm` atlas for color bitmap (`sbix`/`CBDT`) and layered color (`COLR`)
+/// glyphs. Allocates zero bytes until the first color glyph is rasterized.
+struct ColorGlyphAtlas {
+    height: u32,
+    pixels: Vec<u8>,
+    cursor_x: u32,
+    cursor_y: u32,
+    row_height: u32,
+    dirty: bool,
+    dirty_y_min: u32,
+    dirty_y_max: u32,
+    reset_pending: bool,
+}
+
+impl ColorGlyphAtlas {
+    fn new() -> Self {
+        Self {
+            height: 0,
+            pixels: Vec::new(),
+            cursor_x: 1,
+            cursor_y: 1,
+            row_height: 0,
+            dirty: false,
+            dirty_y_min: 0,
+            dirty_y_max: 0,
+            reset_pending: false,
+        }
+    }
+
+    /// Packs a straight-RGBA8 color glyph bitmap into the color atlas.
+    /// Returns `(uv_texels, atlas_was_reset)`.
+    fn pack_rgba(&mut self, w: u32, h: u32, rgba: &[u8]) -> ([f32; 4], bool) {
+        let mut did_reset = false;
+        if self.height == 0 {
+            let init_h = COLOR_ATLAS_INITIAL_HEIGHT
+                .max((h + 2).next_power_of_two())
+                .min(COLOR_ATLAS_MAX_HEIGHT);
+            self.height = init_h;
+            self.pixels = vec![0u8; (COLOR_ATLAS_WIDTH * init_h * 4) as usize];
+            self.dirty_y_min = init_h;
+            self.dirty_y_max = 0;
+        }
+
+        if self.cursor_x + w + 1 >= COLOR_ATLAS_WIDTH {
+            self.cursor_x = 1;
+            self.cursor_y += self.row_height + 1;
+            self.row_height = 0;
+        }
+        if self.cursor_y + h + 1 >= self.height {
+            if self.height < COLOR_ATLAS_MAX_HEIGHT
+                && self.cursor_y + h + 2 <= COLOR_ATLAS_MAX_HEIGHT
+            {
+                let needed = (self.cursor_y + h + 2).next_power_of_two();
+                let new_height = (self.height * 2).max(needed).min(COLOR_ATLAS_MAX_HEIGHT);
+                self.pixels
+                    .resize((COLOR_ATLAS_WIDTH * new_height * 4) as usize, 0);
+                self.height = new_height;
+            } else {
+                self.pixels.fill(0);
+                self.cursor_x = 1;
+                self.cursor_y = 1;
+                self.row_height = 0;
+                self.dirty = true;
+                self.reset_pending = true;
+                self.dirty_y_min = 0;
+                self.dirty_y_max = self.height;
+                did_reset = true;
+            }
+        }
+
+        let x0 = self.cursor_x;
+        let y0 = self.cursor_y;
+        let row_bytes = (w * 4) as usize;
+        for row in 0..h {
+            let dst = (((y0 + row) * COLOR_ATLAS_WIDTH + x0) * 4) as usize;
+            let src = (row as usize) * row_bytes;
+            if rgba.len() >= src + row_bytes && self.pixels.len() >= dst + row_bytes {
+                self.pixels[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+            }
+        }
+        self.cursor_x += w + 1;
+        self.row_height = self.row_height.max(h);
+        self.dirty = true;
+        self.dirty_y_min = self.dirty_y_min.min(y0);
+        self.dirty_y_max = self.dirty_y_max.max((y0 + h).min(self.height));
+
+        ([x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32], did_reset)
+    }
+
+    fn take_update(&mut self) -> Option<ColorAtlasUpdate> {
+        if !self.dirty || self.height == 0 || self.dirty_y_max <= self.dirty_y_min {
+            self.dirty = false;
+            self.reset_pending = false;
+            return None;
+        }
+        let y_offset = self.dirty_y_min;
+        let y_end = self.dirty_y_max.min(self.height);
+        let height = y_end - y_offset;
+        let row_stride = (COLOR_ATLAS_WIDTH * 4) as usize;
+        let start = (y_offset as usize) * row_stride;
+        let end = (y_end as usize) * row_stride;
+        let pixels = self.pixels[start..end].to_vec();
+        let reset = self.reset_pending;
+        self.dirty = false;
+        self.reset_pending = false;
+        self.dirty_y_min = self.height;
+        self.dirty_y_max = 0;
+        Some(ColorAtlasUpdate {
+            atlas_width: COLOR_ATLAS_WIDTH,
+            atlas_height: self.height,
+            y_offset,
+            height,
+            reset,
+            pixels,
+        })
+    }
+}
+
 struct GlyphAtlas {
     height: u32,
     pixels: Vec<u8>,
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
+    color_atlas: ColorGlyphAtlas,
     cache: HashMap<GlyphKey, CachedGlyph>,
     scale_cx: ScaleContext,
     dirty: bool,
@@ -257,6 +403,7 @@ impl GlyphAtlas {
             cursor_x: 1,
             cursor_y: 1,
             row_height: 0,
+            color_atlas: ColorGlyphAtlas::new(),
             cache: HashMap::new(),
             scale_cx: ScaleContext::new(),
             dirty: false,
@@ -267,10 +414,20 @@ impl GlyphAtlas {
     }
 
     fn take_update(&mut self) -> Option<AtlasUpdate> {
-        if !self.dirty || self.dirty_y_max <= self.dirty_y_min {
+        let color = self.color_atlas.take_update();
+        let alpha_dirty = self.dirty && self.dirty_y_max > self.dirty_y_min;
+        if !alpha_dirty {
             self.dirty = false;
             self.reset_pending = false;
-            return None;
+            return color.map(|c| AtlasUpdate {
+                atlas_width: ATLAS_WIDTH,
+                atlas_height: self.height,
+                y_offset: 0,
+                height: 0,
+                reset: false,
+                pixels: Vec::new(),
+                color: Some(c),
+            });
         }
         let y_offset = self.dirty_y_min;
         let y_end = self.dirty_y_max.min(self.height);
@@ -290,6 +447,7 @@ impl GlyphAtlas {
             height,
             reset,
             pixels,
+            color,
         })
     }
 
@@ -330,73 +488,108 @@ impl GlyphAtlas {
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
+            Source::Bitmap(StrikeWith::BestFit),
         ])
         .format(Format::Alpha)
         .render(&mut scaler, glyph_id)?;
 
         let w = img.placement.width;
         let h = img.placement.height;
-        if w == 0 || h == 0 || w + 2 > ATLAS_WIDTH || h + 2 > ATLAS_MAX_HEIGHT {
+        let is_color = matches!(img.content, Content::Color);
+        let (max_w, max_h) = if is_color {
+            (COLOR_ATLAS_WIDTH, COLOR_ATLAS_MAX_HEIGHT)
+        } else {
+            (ATLAS_WIDTH, ATLAS_MAX_HEIGHT)
+        };
+        if w == 0 || h == 0 || w + 2 > max_w || h + 2 > max_h {
             let empty = CachedGlyph {
                 uv: [0.0; 4],
                 left: 0.0,
                 top: 0.0,
                 width: 0.0,
                 height: 0.0,
+                is_color,
             };
             self.cache.insert(key, empty);
             return Some(empty);
         }
 
-        if self.cursor_x + w + 1 >= ATLAS_WIDTH {
-            self.cursor_x = 1;
-            self.cursor_y += self.row_height + 1;
-            self.row_height = 0;
-        }
-        if self.cursor_y + h + 1 >= self.height {
-            if self.height < ATLAS_MAX_HEIGHT && self.cursor_y + h + 2 <= ATLAS_MAX_HEIGHT {
-                // Grow atlas vertically in-place; existing glyphs keep identical texel coordinates.
-                let needed = (self.cursor_y + h + 2).next_power_of_two();
-                let new_height = (self.height * 2).max(needed).min(ATLAS_MAX_HEIGHT);
-                self.pixels.resize((ATLAS_WIDTH * new_height) as usize, 0);
-                self.height = new_height;
-            } else {
-                // Atlas full at max height: reset.
-                self.pixels.fill(0);
-                self.cache.clear();
+        let uv = if is_color {
+            let (uv, did_reset) = self.color_atlas.pack_rgba(w, h, &img.data);
+            if did_reset {
+                self.cache.retain(|_, g| !g.is_color);
+            }
+            uv
+        } else {
+            if self.cursor_x + w + 1 >= ATLAS_WIDTH {
                 self.cursor_x = 1;
-                self.cursor_y = 1;
+                self.cursor_y += self.row_height + 1;
                 self.row_height = 0;
-                self.dirty = true;
-                self.reset_pending = true;
-                self.dirty_y_min = 0;
-                self.dirty_y_max = self.height;
             }
-        }
+            if self.cursor_y + h + 1 >= self.height {
+                if self.height < ATLAS_MAX_HEIGHT && self.cursor_y + h + 2 <= ATLAS_MAX_HEIGHT {
+                    // Grow atlas vertically in-place; existing glyphs keep identical texel coordinates.
+                    let needed = (self.cursor_y + h + 2).next_power_of_two();
+                    let new_height = (self.height * 2).max(needed).min(ATLAS_MAX_HEIGHT);
+                    self.pixels.resize((ATLAS_WIDTH * new_height) as usize, 0);
+                    self.height = new_height;
+                } else {
+                    // Atlas full at max height: reset monochrome entries only.
+                    self.pixels.fill(0);
+                    self.cache.retain(|_, g| g.is_color);
+                    self.cursor_x = 1;
+                    self.cursor_y = 1;
+                    self.row_height = 0;
+                    self.dirty = true;
+                    self.reset_pending = true;
+                    self.dirty_y_min = 0;
+                    self.dirty_y_max = self.height;
+                }
+            }
 
-        let x0 = self.cursor_x;
-        let y0 = self.cursor_y;
-        for row in 0..h {
-            let dst = ((y0 + row) * ATLAS_WIDTH + x0) as usize;
-            let src = (row * w) as usize;
-            if img.data.len() >= src + w as usize {
-                self.pixels[dst..dst + w as usize]
-                    .copy_from_slice(&img.data[src..src + w as usize]);
+            let x0 = self.cursor_x;
+            let y0 = self.cursor_y;
+            if matches!(img.content, Content::SubpixelMask) {
+                for row in 0..h {
+                    let dst = ((y0 + row) * ATLAS_WIDTH + x0) as usize;
+                    for col in 0..w {
+                        let src = ((row * w + col) * 4) as usize;
+                        if img.data.len() >= src + 3 {
+                            let avg = ((img.data[src] as u16
+                                + img.data[src + 1] as u16
+                                + img.data[src + 2] as u16)
+                                / 3) as u8;
+                            self.pixels[dst + col as usize] = avg;
+                        }
+                    }
+                }
+            } else {
+                for row in 0..h {
+                    let dst = ((y0 + row) * ATLAS_WIDTH + x0) as usize;
+                    let src = (row * w) as usize;
+                    if img.data.len() >= src + w as usize {
+                        self.pixels[dst..dst + w as usize]
+                            .copy_from_slice(&img.data[src..src + w as usize]);
+                    }
+                }
             }
-        }
-        self.cursor_x += w + 1;
-        self.row_height = self.row_height.max(h);
-        self.dirty = true;
-        self.dirty_y_min = self.dirty_y_min.min(y0);
-        self.dirty_y_max = self.dirty_y_max.max((y0 + h).min(self.height));
+            self.cursor_x += w + 1;
+            self.row_height = self.row_height.max(h);
+            self.dirty = true;
+            self.dirty_y_min = self.dirty_y_min.min(y0);
+            self.dirty_y_max = self.dirty_y_max.max((y0 + h).min(self.height));
+
+            [x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32]
+        };
 
         // Store texel coordinates so vertical atlas growth never invalidates cached glyphs.
         let cached = CachedGlyph {
-            uv: [x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32],
+            uv,
             left: img.placement.left as f32 / dpr,
             top: img.placement.top as f32 / dpr,
             width: w as f32 / dpr,
             height: h as f32 / dpr,
+            is_color,
         };
         self.cache.insert(key, cached);
         Some(cached)
@@ -2410,11 +2603,16 @@ impl SceneBuilder {
                                 let inv_dpr = 1.0 / dpr;
                                 let snap_x = ((gx + cached.left) * dpr).round() * inv_dpr;
                                 let snap_y = ((gy - cached.top) * dpr).round() * inv_dpr;
+                                let (glyph_color, glyph_layer_id) = if cached.is_color {
+                                    ([1.0, 1.0, 1.0, opacity], layer_id | GLYPH_FLAG_COLOR)
+                                } else {
+                                    (color, layer_id)
+                                };
                                 glyphs.push(GlyphInstance {
                                     bounds: [snap_x, snap_y, cached.width, cached.height],
                                     uv: cached.uv,
-                                    color,
-                                    layer_id,
+                                    color: glyph_color,
+                                    layer_id: glyph_layer_id,
                                 });
                             }
                         }
@@ -2510,6 +2708,9 @@ pub struct GpuRenderer {
     atlas_tex: wgpu::Texture,
     atlas_width: u32,
     atlas_height: u32,
+    color_atlas_tex: wgpu::Texture,
+    color_atlas_width: u32,
+    color_atlas_height: u32,
     scene_builder: Option<SceneBuilder>,
 }
 
@@ -2541,12 +2742,54 @@ impl GpuRenderer {
         })
     }
 
+    fn create_glyph_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        atlas_tex: &wgpu::Texture,
+        atlas_sampler: &wgpu::Sampler,
+        layer_buf: &wgpu::Buffer,
+        color_atlas_tex: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let color_atlas_view =
+            color_atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("keel-glyph-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: layer_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&color_atlas_view),
+                },
+            ],
+        })
+    }
+
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("keel-uniforms"),
             contents: bytemuck::bytes_of(&Uniforms {
                 viewport: [1280.0, 800.0],
                 atlas_size: [ATLAS_WIDTH as f32, ATLAS_INITIAL_HEIGHT as f32],
+                color_atlas_size: [1.0, 1.0],
+                _pad: [0.0, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -2674,7 +2917,24 @@ impl GpuRenderer {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        // Color glyph atlas starts as a 1x1 dummy Rgba8Unorm texture (4 bytes) and grows lazily
+        // on the first color emoji (`sbix`/`COLR`/`CBDT`) upload per D-017 memory discipline.
+        let color_atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("keel-color-glyph-atlas"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -2720,31 +2980,28 @@ impl GpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let glyph_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("keel-glyph-bg"),
-            layout: &glyph_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: layer_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let glyph_bind_group = Self::create_glyph_bind_group(
+            device,
+            &glyph_bgl,
+            &uniform_buf,
+            &atlas_tex,
+            &atlas_sampler,
+            &layer_buf,
+            &color_atlas_tex,
+        );
 
         let glyph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("keel-glyph-wgsl"),
@@ -2816,6 +3073,9 @@ impl GpuRenderer {
             atlas_tex,
             atlas_width: ATLAS_WIDTH,
             atlas_height: ATLAS_INITIAL_HEIGHT,
+            color_atlas_tex,
+            color_atlas_width: 1,
+            color_atlas_height: 1,
             scene_builder: None,
         }
     }
@@ -3124,111 +3384,186 @@ impl GpuRenderer {
         self.layers_overridden.set(true);
     }
 
-    /// Uploads an incremental glyph atlas band produced by an Engine-thread `SceneBuilder`,
-    /// transparently growing the GPU `R8Unorm` atlas texture when `update.atlas_height` expands.
+    /// Uploads an incremental glyph atlas band (monochrome `R8Unorm` and/or lazy color `Rgba8Unorm`)
+    /// produced by an Engine-thread `SceneBuilder`, transparently growing GPU textures vertically
+    /// when `atlas_height` expands.
     pub fn apply_atlas_update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         update: &AtlasUpdate,
     ) {
-        if update.height == 0 || update.pixels.is_empty() {
-            return;
-        }
-        let target_w = update.atlas_width.max(1);
-        let target_h = update.atlas_height.max(1);
-        if target_w != self.atlas_width || target_h != self.atlas_height {
-            let new_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("keel-glyph-atlas"),
-                size: wgpu::Extent3d {
-                    width: target_w,
-                    height: target_h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            if !update.reset && target_w == self.atlas_width && target_h > self.atlas_height {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("keel-atlas-grow-copy"),
-                });
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.atlas_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &new_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: self.atlas_width,
-                        height: self.atlas_height,
+        let mut rebind_glyph_bg = false;
+
+        if update.height > 0 && !update.pixels.is_empty() {
+            let target_w = update.atlas_width.max(1);
+            let target_h = update.atlas_height.max(1);
+            if target_w != self.atlas_width || target_h != self.atlas_height {
+                let new_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("keel-glyph-atlas"),
+                    size: wgpu::Extent3d {
+                        width: target_w,
+                        height: target_h,
                         depth_or_array_layers: 1,
                     },
-                );
-                queue.submit(Some(encoder.finish()));
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                if !update.reset && target_w == self.atlas_width && target_h > self.atlas_height {
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("keel-atlas-grow-copy"),
+                        });
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.atlas_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &new_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: self.atlas_width,
+                            height: self.atlas_height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit(Some(encoder.finish()));
+                }
+                self.atlas_tex = new_tex;
+                self.atlas_width = target_w;
+                self.atlas_height = target_h;
+                rebind_glyph_bg = true;
             }
-            let new_view = new_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.glyph_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("keel-glyph-bg"),
-                layout: &self.glyph_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: update.y_offset,
+                        z: 0,
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&new_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.layer_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            self.atlas_tex = new_tex;
-            self.atlas_width = target_w;
-            self.atlas_height = target_h;
-        }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: update.y_offset,
-                    z: 0,
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &update.pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(target_w),
-                rows_per_image: Some(update.height),
-            },
-            wgpu::Extent3d {
-                width: target_w,
-                height: update.height,
-                depth_or_array_layers: 1,
-            },
-        );
+                &update.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(target_w),
+                    rows_per_image: Some(update.height),
+                },
+                wgpu::Extent3d {
+                    width: target_w,
+                    height: update.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        if let Some(ref color_upd) = update.color
+            && color_upd.height > 0
+            && !color_upd.pixels.is_empty()
+        {
+            let target_w = color_upd.atlas_width.max(1);
+            let target_h = color_upd.atlas_height.max(1);
+            if target_w != self.color_atlas_width || target_h != self.color_atlas_height {
+                let new_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("keel-color-glyph-atlas"),
+                    size: wgpu::Extent3d {
+                        width: target_w,
+                        height: target_h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                if !color_upd.reset
+                    && target_w == self.color_atlas_width
+                    && target_h > self.color_atlas_height
+                {
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("keel-color-atlas-grow-copy"),
+                        });
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.color_atlas_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &new_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: self.color_atlas_width,
+                            height: self.color_atlas_height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    queue.submit(Some(encoder.finish()));
+                }
+                self.color_atlas_tex = new_tex;
+                self.color_atlas_width = target_w;
+                self.color_atlas_height = target_h;
+                rebind_glyph_bg = true;
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.color_atlas_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: color_upd.y_offset,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &color_upd.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(target_w * 4),
+                    rows_per_image: Some(color_upd.height),
+                },
+                wgpu::Extent3d {
+                    width: target_w,
+                    height: color_upd.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        if rebind_glyph_bg {
+            self.glyph_bind_group = Self::create_glyph_bind_group(
+                device,
+                &self.glyph_bgl,
+                &self.uniform_buf,
+                &self.atlas_tex,
+                &self.atlas_sampler,
+                &self.layer_buf,
+                &self.color_atlas_tex,
+            );
+        }
     }
 
     pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> DisplayList {
@@ -3260,6 +3595,11 @@ impl GpuRenderer {
             bytemuck::bytes_of(&Uniforms {
                 viewport: [width, height],
                 atlas_size: [self.atlas_width as f32, self.atlas_height as f32],
+                color_atlas_size: [
+                    self.color_atlas_width as f32,
+                    self.color_atlas_height as f32,
+                ],
+                _pad: [0.0, 0.0],
             }),
         );
 
@@ -4988,6 +5328,8 @@ mod tests {
             assert!(renderer.texture_pipeline.is_none(), "GpuRenderer must lazily compile texture_pipeline");
             assert_eq!(renderer.atlas_width, ATLAS_WIDTH);
             assert_eq!(renderer.atlas_height, ATLAS_INITIAL_HEIGHT);
+            assert_eq!(renderer.color_atlas_width, 1);
+            assert_eq!(renderer.color_atlas_height, 1);
         }
     }
 
@@ -5489,6 +5831,155 @@ mod tests {
         assert!(
             orig_px[0] > 245 && orig_px[1] > 245 && orig_px[2] > 245,
             "unshifted rect position (20,80) must remain white, got {orig_px:?}"
+        );
+    }
+
+    #[test]
+    fn color_emoji_rasterizes_into_lazy_rgba_atlas_and_renders_full_color_on_gpu() {
+        // 1. Verify D-017 laziness: monochrome text allocates zero bytes in color_atlas.
+        let mut sb = SceneBuilder::new();
+        let (mono_dom, mono_text) = style_and_layout(
+            "body { margin: 0; background: #ffffff; color: #000000; font-size: 20px; }",
+            |dom| {
+                let p = dom.create_element("div");
+                let t = dom.create_text("Hello \u{2715} \u{2304}");
+                dom.append_child(p, t);
+                dom.append_child(dom.body_id, p);
+            },
+        );
+        let mono_scene = sb.build_scene(&mono_dom, &mono_text, 2.0);
+        assert!(
+            sb.atlas.color_atlas.pixels.is_empty(),
+            "monochrome text + symbols must not allocate color_atlas pixels"
+        );
+        assert!(
+            mono_scene
+                .glyphs
+                .iter()
+                .all(|g| (g.layer_id & GLYPH_FLAG_COLOR) == 0),
+            "monochrome text + symbols must not set GLYPH_FLAG_COLOR"
+        );
+        let mono_upd = sb.take_atlas_update().expect("alpha atlas update");
+        assert!(mono_upd.color.is_none(), "no color atlas update for monochrome scene");
+
+        // 2. Rasterize color emojis (`⚙️`, `🚀`, `🔥`) and verify RGBA color atlas + non-corrupted pixels.
+        let (emoji_dom, emoji_text) = style_and_layout(
+            "body { margin: 0; padding: 8px; background: #ffffff; color: #000000; font-size: 32px; }",
+            |dom| {
+                let p = dom.create_element("div");
+                let t = dom.create_text("\u{2699}\u{FE0F} \u{1F680} \u{1F525}");
+                dom.append_child(p, t);
+                dom.append_child(dom.body_id, p);
+            },
+        );
+        let emoji_scene = sb.build_scene(&emoji_dom, &emoji_text, 2.0);
+        let color_glyphs: Vec<&GlyphInstance> = emoji_scene
+            .glyphs
+            .iter()
+            .filter(|g| (g.layer_id & GLYPH_FLAG_COLOR) != 0)
+            .collect();
+        assert!(
+            color_glyphs.len() >= 3,
+            "expected >= 3 color emoji GlyphInstances (⚙️, 🚀, 🔥), got {}",
+            color_glyphs.len()
+        );
+        assert!(
+            !sb.atlas.color_atlas.pixels.is_empty(),
+            "color_atlas must allocate RGBA8 pixels for color emojis"
+        );
+        let color_upd = sb
+            .take_atlas_update()
+            .and_then(|u| u.color)
+            .expect("color atlas update must be emitted after rasterizing emojis");
+        assert_eq!(color_upd.atlas_width, COLOR_ATLAS_WIDTH);
+        assert_eq!(
+            color_upd.pixels.len(),
+            (COLOR_ATLAS_WIDTH * color_upd.height * 4) as usize
+        );
+
+        // Verify color atlas contains real chromatic RGBA pixels (not R8 grayscale garbage).
+        let chromatic_atlas_px = color_upd
+            .pixels
+            .chunks_exact(4)
+            .filter(|px| {
+                let max_c = px[0].max(px[1]).max(px[2]);
+                let min_c = px[0].min(px[1]).min(px[2]);
+                px[3] > 200 && (max_c - min_c) > 40
+            })
+            .count();
+        assert!(
+            chromatic_atlas_px > 100,
+            "expected >100 chromatic opaque RGBA pixels in color emoji atlas, got {chromatic_atlas_px}"
+        );
+
+        // 3. Full GPU render verification (Metal/wgpu): black CSS `color: #000000` must STILL produce
+        // vivid chromatic pixels for 🚀/🔥 (proving color_atlas_tex RGBA sampling, not R8 tinting!).
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let scene = renderer.build_scene(&emoji_dom, &emoji_text, 2.0);
+        let (w, h, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 200, 64, 2.0)
+            .expect("GPU render color emojis");
+        assert_eq!(w, 400);
+        assert_eq!(h, 128);
+        let chromatic_gpu_px = rgba
+            .chunks_exact(4)
+            .filter(|px| {
+                let max_c = px[0].max(px[1]).max(px[2]);
+                let min_c = px[0].min(px[1]).min(px[2]);
+                (max_c - min_c) > 40
+            })
+            .count();
+        assert!(
+            chromatic_gpu_px > 200,
+            "expected >200 full-color chromatic pixels from GPU emoji render over white, got {chromatic_gpu_px}"
+        );
+        // Verify single draw batch is preserved even with mixed monochrome + color emojis!
+        assert_eq!(
+            scene.batches.len(),
+            1,
+            "color emojis must render inside the same DrawBatch with zero extra draw calls"
+        );
+    }
+
+    #[test]
+    fn symbol_fallback_glyphs_render_crisp_monochrome_color_on_gpu() {
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let (dom, text) = style_and_layout(
+            "body { margin: 0; padding: 8px; background: #ffffff; color: #dc2626; font-size: 28px; }",
+            |dom| {
+                let p = dom.create_element("div");
+                let t = dom.create_text("\u{2715} \u{2304}");
+                dom.append_child(p, t);
+                dom.append_child(dom.body_id, p);
+            },
+        );
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let scene = renderer.build_scene(&dom, &text, 2.0);
+        assert!(
+            scene.glyphs.len() >= 2,
+            "expected at least 2 symbol glyphs (✕ and ⌄), got {}",
+            scene.glyphs.len()
+        );
+        assert!(
+            scene.glyphs.iter().all(|g| (g.layer_id & GLYPH_FLAG_COLOR) == 0),
+            "✕ and ⌄ must render via monochrome outline atlas (tinted by CSS color)"
+        );
+
+        let (_w, _h, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 120, 56, 2.0)
+            .expect("GPU render symbol fallbacks");
+        let red_px = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 180 && px[1] < 100 && px[2] < 100)
+            .count();
+        assert!(
+            red_px > 30,
+            "expected crisp red-tinted pixels for ✕ and ⌄, got {red_px}"
         );
     }
 }

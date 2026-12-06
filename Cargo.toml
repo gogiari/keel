@@ -36,6 +36,7 @@ stylo_taffy = { version = "0.3.0-beta.6", features = ["floats"] }
 taffy = { version = "0.16.0", default-features = false, features = ["std", "flexbox", "flexbox_balance", "grid", "block_layout", "float_layout", "content_size", "calc", "detailed_layout_info"] }
 parley = "0.13.0"
 swash = "0.2"
+wuff = "0.2.10"
 
 # JS Engine (behind JsRuntime trait)
 v8 = "152.2.0"

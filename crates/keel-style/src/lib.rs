@@ -7,8 +7,13 @@ use euclid::{Scale, Size2D};
 use keel_dom::stylo_impl::{DomElement, DomNode};
 use keel_dom::{Dom, NodeId, NodeKind};
 use servo_arc::Arc as ServoArc;
+use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use style::animation::{AnimationState, DocumentAnimationSet, KeyframesIterationState};
+use style::font_face::{
+    FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source as StyloFontFaceSource,
+};
+use style_traits::ToCss;
 use style::context::{
     QuirksMode, RegisteredSpeculativePainters, SharedStyleContext, StyleContext,
     StyleSystemOptions,
@@ -234,6 +239,68 @@ impl RegisteredSpeculativePainters for DummyPainters {
     }
 }
 
+/// Parsed CSS `@font-face` `font-style` descriptor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FontFaceStyle {
+    Normal,
+    Italic,
+    Oblique(f32),
+}
+
+/// A single entry in a CSS `@font-face` `src` descriptor list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FontFaceSource {
+    Url {
+        /// Original CSS `url(...)` string as authored in the stylesheet.
+        raw_url: String,
+        /// URL resolved against the stylesheet's base URL (if valid).
+        resolved_url: Option<String>,
+        /// Normalized lowercase `format(...)` hint, e.g. `"woff2"`, `"woff"`, `"truetype"`, `"opentype"`.
+        format_hint: Option<String>,
+    },
+    Local(String),
+}
+
+/// Extracted CSS `@font-face` rule ready for font decoding and registration in `FontContext`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontFaceDescriptor {
+    pub family: String,
+    pub sources: Vec<FontFaceSource>,
+    /// Inclusive CSS `font-weight` range `(min, max)` in `1.0..=1000.0`, if specified.
+    pub weight_range: Option<(f32, f32)>,
+    /// CSS `font-style`, if specified.
+    pub style: Option<FontFaceStyle>,
+    /// Inclusive CSS `font-stretch`/`font-width` percentage range `(min, max)`, if specified.
+    pub width_range: Option<(f32, f32)>,
+}
+
+fn parse_raw_css_url(css_url: &style::values::specified::url::SpecifiedUrl) -> String {
+    let serialized = css_url.to_css_string();
+    let mut parser = cssparser::Parser::new(&serialized);
+    if let Ok(raw) = parser.expect_url() {
+        return raw.as_ref().to_string();
+    }
+    css_url.as_str().to_string()
+}
+
+fn normalize_format_hint(hint: &FontFaceSourceFormat) -> String {
+    match hint {
+        FontFaceSourceFormat::Keyword(kw) => match kw {
+            FontFaceSourceFormatKeyword::Woff2 => "woff2".to_string(),
+            FontFaceSourceFormatKeyword::Woff => "woff".to_string(),
+            FontFaceSourceFormatKeyword::Truetype => "truetype".to_string(),
+            FontFaceSourceFormatKeyword::Opentype => "opentype".to_string(),
+            FontFaceSourceFormatKeyword::Collection => "collection".to_string(),
+            FontFaceSourceFormatKeyword::EmbeddedOpentype => "embedded-opentype".to_string(),
+            FontFaceSourceFormatKeyword::Svg => "svg".to_string(),
+            FontFaceSourceFormatKeyword::None | FontFaceSourceFormatKeyword::Unknown => {
+                String::new()
+            }
+        },
+        FontFaceSourceFormat::String(s) => s.trim().to_ascii_lowercase(),
+    }
+}
+
 pub struct StyleEngine {
     pub stylist: Stylist,
     pub shared_lock: SharedRwLock,
@@ -307,6 +374,121 @@ impl StyleEngine {
 
     pub fn add_author_stylesheet(&mut self, css: &str) {
         self.add_stylesheet(css, Origin::Author);
+    }
+
+    /// Sets the base URL used by Stylo to resolve relative `url(...)` references in subsequent
+    /// stylesheets (e.g. `file:///path/to/assets/index.css`).
+    pub fn set_base_url(&mut self, url: Url) {
+        self.url_extra = UrlExtraData::from(url);
+    }
+
+    /// Sets the base URL from a local stylesheet file path or directory path.
+    pub fn set_base_path(&mut self, path: &Path) {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let url = if abs.is_dir() {
+            Url::from_directory_path(&abs).ok()
+        } else {
+            Url::from_file_path(&abs).ok()
+        };
+        if let Some(url) = url {
+            self.url_extra = UrlExtraData::from(url);
+        }
+    }
+
+    /// Monotonic stylesheet generation counter incremented whenever stylesheets are added or swapped.
+    pub fn stylesheet_generation(&self) -> u64 {
+        self.stylesheet_generation
+    }
+
+    /// Extracts all effective CSS `@font-face` rules parsed by Stylo across active stylesheets
+    /// (respecting `@media`, `@supports`, and `@layer` ordering).
+    pub fn extract_font_faces(&mut self) -> Vec<FontFaceDescriptor> {
+        let guard = self.shared_lock.read();
+        let guards = StylesheetGuards::same(&guard);
+        let _ = self.stylist.flush(&guards);
+
+        let mut out = Vec::new();
+        for (extra_data, _origin) in self.stylist.iter_extra_data_origins() {
+            for (rule_lock, _layer_id) in extra_data.font_faces.iter() {
+                let rule = rule_lock.read_with(&guard);
+                let desc = &rule.descriptors;
+                let Some(ref fam) = desc.font_family else {
+                    continue;
+                };
+                let Some(ref src_list) = desc.src else {
+                    continue;
+                };
+                let raw_family: &str = fam.name.as_ref();
+                let family = raw_family.trim().to_string();
+                if family.is_empty() {
+                    continue;
+                }
+                let mut sources = Vec::with_capacity(src_list.0.len());
+                for src in &src_list.0 {
+                    match src {
+                        StyloFontFaceSource::Url(url_src) => {
+                            let raw_url = parse_raw_css_url(&url_src.url);
+                            let resolved_url = url_src.url.url().map(|u| u.as_str().to_string());
+                            let format_hint = url_src
+                                .format_hint
+                                .as_ref()
+                                .map(normalize_format_hint)
+                                .filter(|s| !s.is_empty());
+                            if !raw_url.is_empty() || resolved_url.is_some() {
+                                sources.push(FontFaceSource::Url {
+                                    raw_url,
+                                    resolved_url,
+                                    format_hint,
+                                });
+                            }
+                        }
+                        StyloFontFaceSource::Local(local_fam) => {
+                            let raw_name: &str = local_fam.name.as_ref();
+                            let name = raw_name.trim().to_string();
+                            if !name.is_empty() {
+                                sources.push(FontFaceSource::Local(name));
+                            }
+                        }
+                    }
+                }
+                if sources.is_empty() {
+                    continue;
+                }
+                let weight_range = desc
+                    .font_weight
+                    .as_ref()
+                    .and_then(|w| w.compute())
+                    .map(|r| (r.0.value(), r.1.value()));
+                let style = desc.font_style.as_ref().and_then(|s| s.compute()).map(|r| {
+                    if r.0 == style::values::computed::font::FontStyle::ITALIC {
+                        FontFaceStyle::Italic
+                    } else if r.0 == style::values::computed::font::FontStyle::NORMAL {
+                        FontFaceStyle::Normal
+                    } else {
+                        FontFaceStyle::Oblique(r.0.oblique_degrees())
+                    }
+                });
+                let width_range = desc
+                    .font_width
+                    .as_ref()
+                    .and_then(|w| w.compute())
+                    .map(|r| (r.0.0.to_float(), r.1.0.to_float()));
+                out.push(FontFaceDescriptor {
+                    family,
+                    sources,
+                    weight_range,
+                    style,
+                    width_range,
+                });
+            }
+        }
+        out
     }
 
     /// Replaces the tracked author bundle stylesheet in-place without touching JS or DOM state.
@@ -971,5 +1153,75 @@ mod tests {
             .pseudo_computed_values(&style::selector_parser::PseudoElement::Before)
             .expect("::before pseudo style must resolve");
         assert_eq!(before_cv.get_font().font_size.computed_size().px(), 22.0);
+    }
+
+    #[test]
+    fn extracts_font_face_rules_from_stylo_with_data_uris_and_relative_paths() {
+        let dom = Dom::new();
+        let mut engine = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        engine.set_base_url(Url::parse("file:///tmp/app/assets/index.css").unwrap());
+        engine.add_author_stylesheet(
+            r#"
+            @font-face {
+                font-family: Material Design Icons;
+                src: url(/assets/mdi.eot?v=7);
+                src: url(/assets/mdi.eot?#iefix) format("embedded-opentype"),
+                     url(./mdi.woff2?v=7) format("woff2"),
+                     url(./mdi.ttf) format("truetype");
+                font-weight: 400;
+                font-style: normal;
+            }
+            @font-face {
+                font-family: "CustomIcons";
+                src: url("data:font/ttf;base64,AAAA") format("truetype");
+                font-weight: 700;
+                font-style: italic;
+            }
+            "#,
+        );
+
+        let faces = engine.extract_font_faces();
+        assert_eq!(faces.len(), 2, "expected 2 @font-face rules, got {faces:?}");
+
+        let mdi = faces
+            .iter()
+            .find(|f| f.family == "Material Design Icons")
+            .expect("Material Design Icons @font-face must be extracted");
+        assert_eq!(mdi.weight_range, Some((400.0, 400.0)));
+        assert_eq!(mdi.style, Some(FontFaceStyle::Normal));
+        assert_eq!(mdi.sources.len(), 3);
+        match &mdi.sources[1] {
+            FontFaceSource::Url {
+                raw_url,
+                resolved_url,
+                format_hint,
+            } => {
+                assert_eq!(raw_url, "./mdi.woff2?v=7");
+                assert_eq!(
+                    resolved_url.as_deref(),
+                    Some("file:///tmp/app/assets/mdi.woff2?v=7")
+                );
+                assert_eq!(format_hint.as_deref(), Some("woff2"));
+            }
+            other => panic!("expected Url source, got {other:?}"),
+        }
+
+        let custom = faces
+            .iter()
+            .find(|f| f.family == "CustomIcons")
+            .expect("CustomIcons @font-face must be extracted");
+        assert_eq!(custom.weight_range, Some((700.0, 700.0)));
+        assert_eq!(custom.style, Some(FontFaceStyle::Italic));
+        match &custom.sources[0] {
+            FontFaceSource::Url {
+                raw_url,
+                format_hint,
+                ..
+            } => {
+                assert_eq!(raw_url, "data:font/ttf;base64,AAAA");
+                assert_eq!(format_hint.as_deref(), Some("truetype"));
+            }
+            other => panic!("expected Url source, got {other:?}"),
+        }
     }
 }

@@ -1,6 +1,8 @@
 struct Uniforms {
     viewport: vec2<f32>,
     atlas_size: vec2<f32>,
+    color_atlas_size: vec2<f32>,
+    _pad: vec2<f32>,
 }
 
 struct GpuLayer {
@@ -18,12 +20,17 @@ var atlas_tex: texture_2d<f32>;
 var atlas_sampler: sampler;
 @group(0) @binding(3)
 var<storage, read> layers: array<GpuLayer>;
+@group(0) @binding(4)
+var color_atlas_tex: texture_2d<f32>;
+
+const GLYPH_FLAG_COLOR: u32 = 0x80000000u;
+const GLYPH_LAYER_MASK: u32 = 0x7FFFFFFFu;
 
 struct GlyphInstance {
     @location(0) bounds: vec4<f32>, // x, y, w, h (CSS px)
-    @location(1) uv: vec4<f32>,     // u0, v0, u1, v1
-    @location(2) color: vec4<f32>,  // rgba 0..1
-    @location(3) layer_id: u32,
+    @location(1) uv: vec4<f32>,     // u0, v0, u1, v1 (texel coords)
+    @location(2) color: vec4<f32>,  // rgba 0..1 (or [1,1,1,opacity] for color glyphs)
+    @location(3) layer_id: u32,     // low 31 bits = layer index, bit 31 = color glyph flag
 }
 
 struct VsOut {
@@ -34,6 +41,7 @@ struct VsOut {
     @location(3) @interpolate(flat) clip_rect: vec4<f32>,
     @location(4) @interpolate(flat) clip_radii: vec4<f32>,
     @location(5) @interpolate(flat) clip_enabled: f32,
+    @location(6) @interpolate(flat) is_color: u32,
 }
 
 @vertex
@@ -47,8 +55,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: GlyphInstance) -> VsOut {
         vec2<f32>(0.0, 1.0),
     );
     let c = corners[vid];
+    let is_color = select(0u, 1u, (inst.layer_id & GLYPH_FLAG_COLOR) != 0u);
+    let raw_layer_id = inst.layer_id & GLYPH_LAYER_MASK;
     let max_idx = arrayLength(&layers) - 1u;
-    let layer = layers[min(inst.layer_id, max_idx)];
+    let layer = layers[min(raw_layer_id, max_idx)];
     let raw_pos = inst.bounds.xy + c * inst.bounds.zw;
     let pos = vec2<f32>(
         layer.affine.x * raw_pos.x + layer.affine.y * raw_pos.y + layer.transform_opacity.x,
@@ -59,14 +69,17 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: GlyphInstance) -> VsOut {
         1.0 - (pos.y / u.viewport.y) * 2.0,
     );
 
+    let active_atlas_size = select(u.atlas_size, u.color_atlas_size, is_color != 0u);
+
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.uv = mix(inst.uv.xy, inst.uv.zw, c) / u.atlas_size;
+    out.uv = mix(inst.uv.xy, inst.uv.zw, c) / active_atlas_size;
     out.color = vec4<f32>(inst.color.rgb, inst.color.a * layer.transform_opacity.z);
     out.world_pos = pos;
     out.clip_rect = layer.clip_rect;
     out.clip_radii = layer.clip_radii;
     out.clip_enabled = layer.transform_opacity.w;
+    out.is_color = is_color;
     return out;
 }
 
@@ -83,8 +96,7 @@ fn sdf_rounded_rect(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Sample atlas & screen-space derivative in uniform control flow before non-uniform clip discard.
-    let cov = textureSample(atlas_tex, atlas_sampler, in.uv).r;
+    // Compute screen-space derivative in uniform control flow before non-uniform clip discard.
     let aa = max(max(fwidth(in.world_pos.x), fwidth(in.world_pos.y)), 0.5);
 
     var clip_alpha = 1.0;
@@ -108,6 +120,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    if in.is_color != 0u {
+        let tex = textureSampleLevel(color_atlas_tex, atlas_sampler, in.uv, 0.0);
+        let alpha = tex.a * in.color.a * clip_alpha;
+        if alpha <= 0.002 {
+            discard;
+        }
+        return vec4<f32>(tex.rgb, alpha);
+    }
+
+    let cov = textureSampleLevel(atlas_tex, atlas_sampler, in.uv, 0.0).r;
     let alpha = cov * in.color.a * clip_alpha;
     if alpha <= 0.002 {
         discard;

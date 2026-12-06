@@ -17,5 +17,6 @@ taffy.workspace = true
 app_units.workspace = true
 euclid.workspace = true
 url.workspace = true
+cssparser.workspace = true
 parking_lot.workspace = true
 stylo_static_prefs = "0.24.0"
