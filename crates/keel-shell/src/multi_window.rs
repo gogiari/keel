@@ -39,7 +39,14 @@ impl SharedGpuContext {
         GpuRenderer,
     ) {
         let phys = window.inner_size();
-        let instance = wgpu::Instance::default();
+        #[cfg(target_os = "macos")]
+        let backends = wgpu::Backends::METAL;
+        #[cfg(not(target_os = "macos"))]
+        let backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let surface = instance
             .create_surface(window)
             .expect("create primary wgpu surface");
@@ -58,6 +65,7 @@ impl SharedGpuContext {
             label: Some("keel-shared-gpu"),
             required_features,
             required_limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .expect("request wgpu device");

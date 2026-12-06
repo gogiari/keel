@@ -1,6 +1,6 @@
 struct Uniforms {
     viewport: vec2<f32>,
-    _pad: vec2<f32>,
+    atlas_size: vec2<f32>,
 }
 
 struct GpuLayer {
@@ -61,7 +61,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: GlyphInstance) -> VsOut {
 
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.uv = mix(inst.uv.xy, inst.uv.zw, c);
+    out.uv = mix(inst.uv.xy, inst.uv.zw, c) / u.atlas_size;
     out.color = vec4<f32>(inst.color.rgb, inst.color.a * layer.transform_opacity.z);
     out.world_pos = pos;
     out.clip_rect = layer.clip_rect;

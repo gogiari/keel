@@ -399,10 +399,23 @@ impl TextContext {
         }
         let mut missing_names: Vec<String> = Vec::new();
         for family in families {
-            if let FontFamilyName::Named(name) = family
-                && self.font_cx.collection.family_id(name.as_ref()).is_none()
-            {
-                missing_names.push(name.as_ref().to_string());
+            match family {
+                FontFamilyName::Named(name) => {
+                    if self.font_cx.collection.family_id(name.as_ref()).is_none() {
+                        missing_names.push(name.as_ref().to_string());
+                    } else {
+                        // A higher-priority named family resolved in the curated set;
+                        // lower-priority fallback names are only needed if a glyph misses
+                        // (which `note_missing_glyph` handles on demand).
+                        break;
+                    }
+                }
+                FontFamilyName::Generic(_) => {
+                    // Curated generic families (`system-ui`, `sans-serif`, `serif`, `monospace`)
+                    // are pre-bound on boot; do not trigger a full OS font scan for trailing
+                    // fallback names after a resolved generic (e.g. `-apple-system, Arial`).
+                    break;
+                }
             }
         }
         for name in missing_names {
@@ -3222,6 +3235,32 @@ mod tests {
         layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
         let r2 = dom.get_bounding_client_rect(el);
         assert!(r2.width > 50.0 && r2.height > 15.0);
+    }
+
+    #[test]
+    fn trailing_fallback_names_after_resolved_system_stack_do_not_trigger_scan() {
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            body { font-family: -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif; font-size: 16px; }
+            "#,
+        );
+        let el = dom.create_element("div");
+        let txt = dom.create_text("System UI font stack");
+        dom.append_child(el, txt);
+        dom.append_child(dom.body_id, el);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        if text_ctx.has_system_fonts() {
+            return;
+        }
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        assert!(
+            !text_ctx.is_background_font_scan_running() && !text_ctx.has_system_fonts(),
+            "trailing fallback names like Arial after -apple-system must not trigger a full OS font scan"
+        );
     }
 
     #[test]

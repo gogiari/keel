@@ -34,7 +34,7 @@ use keel_layout::{
     ImeVisualMetrics, TextContext, hit_test, hit_test_nearest_scroll_container,
     hit_test_scroll_container, layout_document,
 };
-use keel_render::{AtlasUpdate, CompositorLayer, DisplayList, GpuRenderer, SceneBuilder, write_png};
+use keel_render::{AtlasUpdate, CompositorLayer, DisplayList, GpuRenderer, SceneBuilder};
 use keel_style::StyleEngine;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -1042,7 +1042,7 @@ struct ShellCore {
     dark_mode: bool,
     bootstrap_js: Option<String>,
     inline_js: Option<String>,
-    scene_builder: SceneBuilder,
+    scene_builder: Option<SceneBuilder>,
     last_synced_scroll: HashMap<NodeId, [f32; 2]>,
     pending_scroll_overrides: Vec<(NodeId, [f32; 2])>,
     build_id: Option<String>,
@@ -1070,7 +1070,7 @@ impl ShellCore {
             dark_mode: false,
             bootstrap_js: None,
             inline_js: None,
-            scene_builder: SceneBuilder::new(),
+            scene_builder: None,
             last_synced_scroll: HashMap::new(),
             pending_scroll_overrides: Vec::new(),
             build_id: None,
@@ -1103,10 +1103,9 @@ impl ShellCore {
         let title = self.window_title();
         let engine = self.engine.as_mut()?;
         engine.sync_if_dirty();
-        let display_list = self
-            .scene_builder
-            .build_scene(&engine.dom, &engine.text, engine.dpr);
-        let atlas_update = self.scene_builder.take_atlas_update();
+        let sb = self.scene_builder.get_or_insert_with(SceneBuilder::new);
+        let display_list = sb.build_scene(&engine.dom, &engine.text, engine.dpr);
+        let atlas_update = sb.take_atlas_update();
 
         let mut scroll_overrides = std::mem::take(&mut self.pending_scroll_overrides);
         for layer in &display_list.layers {
@@ -1686,11 +1685,15 @@ impl ShellCore {
                 let scene = renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
                 let w = engine.width.round().max(1.0) as u32;
                 let h = engine.height.round().max(1.0) as u32;
-                match renderer
-                    .capture_rgba(device, queue, &scene, w, h, engine.dpr)
-                    .and_then(|(pw, ph, rgba)| {
-                        write_png(Path::new(&path), pw, ph, &rgba).map(|()| (pw, ph))
-                    }) {
+                match renderer.render_offscreen_png_with_dims(
+                    device,
+                    queue,
+                    &scene,
+                    w,
+                    h,
+                    engine.dpr,
+                    Path::new(&path),
+                ) {
                     Ok((pw, ph)) => (
                         json!({
                             "ok": true,
@@ -2165,7 +2168,14 @@ fn find_first_scrollable(dom: &Dom, id: NodeId) -> Option<NodeId> {
 }
 
 fn create_headless_gpu_full_opt() -> Option<(wgpu::Device, wgpu::Queue, String, WebGpuBackend)> {
-    let instance = wgpu::Instance::default();
+    #[cfg(target_os = "macos")]
+    let backends = wgpu::Backends::METAL;
+    #[cfg(not(target_os = "macos"))]
+    let backends = wgpu::Backends::PRIMARY;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: None,
@@ -2181,6 +2191,7 @@ fn create_headless_gpu_full_opt() -> Option<(wgpu::Device, wgpu::Queue, String, 
         label: Some("keel-headless-gpu"),
         required_features,
         required_limits,
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     }))
     .ok()?;
@@ -2468,19 +2479,28 @@ fn run_offscreen_server(
             let scene = g.renderer.build_scene(&engine.dom, &engine.text, engine.dpr);
             let w = engine.width.round().max(1.0) as u32;
             let h = engine.height.round().max(1.0) as u32;
-            if let Ok((pw, ph, rgba)) =
-                g.renderer
-                    .capture_rgba(&g.device, &g.queue, &scene, w, h, engine.dpr)
+            if !*saved
+                && let Some(ref path) = core.args.offscreen
             {
-                if !*saved
-                    && let Some(ref path) = core.args.offscreen
-                {
-                    if let Err(e) = write_png(path, pw, ph, &rgba) {
-                        eprintln!("[keel] offscreen png {}: {e}", path.display());
-                    } else {
-                        *saved = true;
-                    }
+                if let Err(e) = g.renderer.render_offscreen_png(
+                    &g.device,
+                    &g.queue,
+                    &scene,
+                    w,
+                    h,
+                    engine.dpr,
+                    path,
+                ) {
+                    eprintln!("[keel] offscreen png {}: {e}", path.display());
+                } else {
+                    *saved = true;
                 }
+                core.stamp_offscreen_rendered();
+            } else if g
+                .renderer
+                .capture_rgba(&g.device, &g.queue, &scene, w, h, engine.dpr)
+                .is_ok()
+            {
                 core.stamp_offscreen_rendered();
             }
         } else {
@@ -3366,7 +3386,8 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
                 };
                 if let Some(slot) = self.slots.get_mut(&winit_id) {
                     if let (Some(gpu), Some(upd)) = (&self.gpu, &frame.atlas_update) {
-                        slot.renderer.apply_atlas_update(&gpu.queue, upd);
+                        slot.renderer
+                            .apply_atlas_update(&gpu.device, &gpu.queue, upd);
                     }
                     slot.compositor.apply_scene_frame(&frame);
                     slot.ime
@@ -3399,7 +3420,8 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
                     && let Some(slot) = self.slots.get_mut(&wid)
                 {
                     if let Some(ref upd) = atlas_update {
-                        slot.renderer.apply_atlas_update(&gpu.queue, upd);
+                        slot.renderer
+                            .apply_atlas_update(&gpu.device, &gpu.queue, upd);
                     }
                     slot.sync_external_textures(&gpu.webgpu);
                     if !slot.compositor.active_layers.is_empty()
@@ -3408,12 +3430,15 @@ impl ApplicationHandler<ShellEvent> for WindowedApp {
                         slot.renderer
                             .update_layers(&gpu.queue, &slot.compositor.active_layers);
                     }
-                    match slot
-                        .renderer
-                        .capture_rgba(&gpu.device, &gpu.queue, &display_list, width, height, dpr)
-                        .and_then(|(pw, ph, rgba)| {
-                            write_png(Path::new(&path), pw, ph, &rgba).map(|()| (pw, ph))
-                        }) {
+                    match slot.renderer.render_offscreen_png_with_dims(
+                        &gpu.device,
+                        &gpu.queue,
+                        &display_list,
+                        width,
+                        height,
+                        dpr,
+                        Path::new(&path),
+                    ) {
                         Ok((pw, ph)) => json!({
                             "ok": true,
                             "path": path,
@@ -3934,7 +3959,7 @@ impl ApplicationHandler for BenchPresentApp {
 
         let mut renderer = GpuRenderer::new(&device, format);
         if let Some(ref upd) = self.atlas_update {
-            renderer.apply_atlas_update(&queue, upd);
+            renderer.apply_atlas_update(&device, &queue, upd);
         }
 
         self.window = Some(window);
@@ -4189,7 +4214,7 @@ fn run_bench_present(args: &CliArgs, n_frames: usize) -> Result<(), String> {
         create_headless_gpu_opt().ok_or_else(|| "no headless GPU adapter available".to_string())?;
     let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
     if let Some(ref upd) = atlas_update {
-        renderer.apply_atlas_update(&queue, upd);
+        renderer.apply_atlas_update(&device, &queue, upd);
     }
     let phys_w = ((args.width as f32) * engine.dpr).round().max(1.0) as u32;
     let phys_h = ((args.height as f32) * engine.dpr).round().max(1.0) as u32;

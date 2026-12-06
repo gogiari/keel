@@ -51,14 +51,21 @@ struct CachedBitmap {
     last_used: u64,
 }
 
-/// Global lazy-initialized system font database shared by all `resvg`/`usvg` renders
-/// so `<svg><text>` (e.g. Recharts axis labels) renders crisp system fonts with zero
-/// per-frame font-scanning cost.
+/// Global lazy-initialized font database shared by all `resvg`/`usvg` renders
+/// so `<svg><text>` (e.g. Recharts axis labels) renders crisp system fonts without
+/// eagerly scanning hundreds of unused OS fonts.
 pub fn global_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
     static FONTDB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONTDB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
+        for path in keel_layout::fonts::curated_os_font_paths() {
+            if std::path::Path::new(path).exists() {
+                let _ = db.load_font_file(path);
+            }
+        }
+        if db.is_empty() {
+            db.load_system_fonts();
+        }
         // Ensure generic families resolve to real installed system faces (especially on macOS).
         for candidate in ["Helvetica Neue", "Helvetica", "Arial", "SF Pro", "DejaVu Sans"] {
             if db

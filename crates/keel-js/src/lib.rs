@@ -44,7 +44,9 @@ static V8_INIT: Once = Once::new();
 
 pub fn init_v8_once() {
     V8_INIT.call_once(|| {
-        let platform = v8::new_default_platform(0, false).make_shared();
+        // Clamp V8 background platform worker threads (default `0` spawns up to 8 OS threads
+        // even in headless/single-window apps, adding thread stacks and idle allocator arenas).
+        let platform = v8::new_default_platform(2, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });

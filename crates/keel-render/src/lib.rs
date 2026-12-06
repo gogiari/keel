@@ -31,7 +31,12 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use wgpu::util::DeviceExt;
 
-const ATLAS_SIZE: u32 = 2048;
+/// Fixed glyph atlas width in texels (multiple of wgpu's 256-byte row copy alignment).
+const ATLAS_WIDTH: u32 = 1024;
+/// Initial glyph atlas height in texels (256 KiB instead of 4 MiB; grows dynamically up to `ATLAS_MAX_HEIGHT`).
+const ATLAS_INITIAL_HEIGHT: u32 = 256;
+/// Maximum glyph atlas height in texels (4 MiB max — identical capacity to 2048x2048).
+const ATLAS_MAX_HEIGHT: u32 = 4096;
 
 /// Maximum number of color stops supported per GPU linear gradient.
 pub const MAX_GRADIENT_STOPS: usize = 8;
@@ -67,7 +72,7 @@ pub fn pack_rgba8(c: [f32; 4]) -> u32 {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     viewport: [f32; 2],
-    _pad: [f32; 2],
+    atlas_size: [f32; 2],
 }
 
 /// 192-byte GPU linear/radial-gradient descriptor matching `struct GpuGradient` in `quad.wgsl`.
@@ -222,12 +227,16 @@ struct CachedGlyph {
 /// Dirty row band of the `R8Unorm` glyph atlas ready for GPU upload on the compositor thread.
 #[derive(Clone)]
 pub struct AtlasUpdate {
+    pub atlas_width: u32,
+    pub atlas_height: u32,
     pub y_offset: u32,
     pub height: u32,
+    pub reset: bool,
     pub pixels: Vec<u8>,
 }
 
 struct GlyphAtlas {
+    height: u32,
     pixels: Vec<u8>,
     cursor_x: u32,
     cursor_y: u32,
@@ -237,40 +246,49 @@ struct GlyphAtlas {
     dirty: bool,
     dirty_y_min: u32,
     dirty_y_max: u32,
+    reset_pending: bool,
 }
 
 impl GlyphAtlas {
     fn new() -> Self {
         Self {
-            pixels: vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize],
+            height: ATLAS_INITIAL_HEIGHT,
+            pixels: vec![0u8; (ATLAS_WIDTH * ATLAS_INITIAL_HEIGHT) as usize],
             cursor_x: 1,
             cursor_y: 1,
             row_height: 0,
             cache: HashMap::new(),
             scale_cx: ScaleContext::new(),
             dirty: false,
-            dirty_y_min: ATLAS_SIZE,
+            dirty_y_min: ATLAS_INITIAL_HEIGHT,
             dirty_y_max: 0,
+            reset_pending: false,
         }
     }
 
     fn take_update(&mut self) -> Option<AtlasUpdate> {
         if !self.dirty || self.dirty_y_max <= self.dirty_y_min {
             self.dirty = false;
+            self.reset_pending = false;
             return None;
         }
         let y_offset = self.dirty_y_min;
-        let y_end = self.dirty_y_max.min(ATLAS_SIZE);
+        let y_end = self.dirty_y_max.min(self.height);
         let height = y_end - y_offset;
-        let start = (y_offset * ATLAS_SIZE) as usize;
-        let end = (y_end * ATLAS_SIZE) as usize;
+        let start = (y_offset * ATLAS_WIDTH) as usize;
+        let end = (y_end * ATLAS_WIDTH) as usize;
         let pixels = self.pixels[start..end].to_vec();
+        let reset = self.reset_pending;
         self.dirty = false;
-        self.dirty_y_min = ATLAS_SIZE;
+        self.reset_pending = false;
+        self.dirty_y_min = self.height;
         self.dirty_y_max = 0;
         Some(AtlasUpdate {
+            atlas_width: ATLAS_WIDTH,
+            atlas_height: self.height,
             y_offset,
             height,
+            reset,
             pixels,
         })
     }
@@ -318,7 +336,7 @@ impl GlyphAtlas {
 
         let w = img.placement.width;
         let h = img.placement.height;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || w + 2 > ATLAS_WIDTH || h + 2 > ATLAS_MAX_HEIGHT {
             let empty = CachedGlyph {
                 uv: [0.0; 4],
                 left: 0.0,
@@ -330,27 +348,36 @@ impl GlyphAtlas {
             return Some(empty);
         }
 
-        if self.cursor_x + w + 1 >= ATLAS_SIZE {
+        if self.cursor_x + w + 1 >= ATLAS_WIDTH {
             self.cursor_x = 1;
             self.cursor_y += self.row_height + 1;
             self.row_height = 0;
         }
-        if self.cursor_y + h + 1 >= ATLAS_SIZE {
-            // Atlas full: reset for v0
-            self.pixels.fill(0);
-            self.cache.clear();
-            self.cursor_x = 1;
-            self.cursor_y = 1;
-            self.row_height = 0;
-            self.dirty = true;
-            self.dirty_y_min = 0;
-            self.dirty_y_max = ATLAS_SIZE;
+        if self.cursor_y + h + 1 >= self.height {
+            if self.height < ATLAS_MAX_HEIGHT && self.cursor_y + h + 2 <= ATLAS_MAX_HEIGHT {
+                // Grow atlas vertically in-place; existing glyphs keep identical texel coordinates.
+                let needed = (self.cursor_y + h + 2).next_power_of_two();
+                let new_height = (self.height * 2).max(needed).min(ATLAS_MAX_HEIGHT);
+                self.pixels.resize((ATLAS_WIDTH * new_height) as usize, 0);
+                self.height = new_height;
+            } else {
+                // Atlas full at max height: reset.
+                self.pixels.fill(0);
+                self.cache.clear();
+                self.cursor_x = 1;
+                self.cursor_y = 1;
+                self.row_height = 0;
+                self.dirty = true;
+                self.reset_pending = true;
+                self.dirty_y_min = 0;
+                self.dirty_y_max = self.height;
+            }
         }
 
         let x0 = self.cursor_x;
         let y0 = self.cursor_y;
         for row in 0..h {
-            let dst = ((y0 + row) * ATLAS_SIZE + x0) as usize;
+            let dst = ((y0 + row) * ATLAS_WIDTH + x0) as usize;
             let src = (row * w) as usize;
             if img.data.len() >= src + w as usize {
                 self.pixels[dst..dst + w as usize]
@@ -361,16 +388,11 @@ impl GlyphAtlas {
         self.row_height = self.row_height.max(h);
         self.dirty = true;
         self.dirty_y_min = self.dirty_y_min.min(y0);
-        self.dirty_y_max = self.dirty_y_max.max((y0 + h).min(ATLAS_SIZE));
+        self.dirty_y_max = self.dirty_y_max.max((y0 + h).min(self.height));
 
-        let inv = 1.0 / ATLAS_SIZE as f32;
+        // Store texel coordinates so vertical atlas growth never invalidates cached glyphs.
         let cached = CachedGlyph {
-            uv: [
-                x0 as f32 * inv,
-                y0 as f32 * inv,
-                (x0 + w) as f32 * inv,
-                (y0 + h) as f32 * inv,
-            ],
+            uv: [x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32],
             left: img.placement.left as f32 / dpr,
             top: img.placement.top as f32 / dpr,
             width: w as f32 / dpr,
@@ -2359,27 +2381,79 @@ struct ExternalTextureEntry {
     bind_group: Option<wgpu::BindGroup>,
 }
 
+struct TexturePipeline {
+    pipeline: wgpu::RenderPipeline,
+    common_bg: wgpu::BindGroup,
+    sample_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+struct GrowableVertexBuffer {
+    buf: Option<wgpu::Buffer>,
+    capacity: u64,
+    label: &'static str,
+}
+
+impl GrowableVertexBuffer {
+    fn new(label: &'static str) -> Self {
+        Self {
+            buf: None,
+            capacity: 0,
+            label,
+        }
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> Option<&wgpu::Buffer> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let needed = bytes.len() as u64;
+        if self.buf.is_none() || needed > self.capacity {
+            let new_cap = needed.max(256).next_power_of_two();
+            self.buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: new_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity = new_cap;
+        }
+        let buf = self.buf.as_ref().expect("buffer allocated above");
+        queue.write_buffer(buf, 0, bytes);
+        Some(buf)
+    }
+
+    #[inline]
+    fn buffer(&self) -> Option<&wgpu::Buffer> {
+        self.buf.as_ref()
+    }
+}
+
 pub struct GpuRenderer {
     format: wgpu::TextureFormat,
     quad_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
-    texture_pipeline: wgpu::RenderPipeline,
+    texture_pipeline: Option<TexturePipeline>,
     uniform_buf: wgpu::Buffer,
     layer_buf: wgpu::Buffer,
     gradient_buf: wgpu::Buffer,
     gradient_buf_cap: usize,
+    quad_vbuf: GrowableVertexBuffer,
+    glyph_vbuf: GrowableVertexBuffer,
+    textured_vbuf: GrowableVertexBuffer,
     layers_overridden: Cell<bool>,
     quad_bgl: wgpu::BindGroupLayout,
     quad_bind_group: wgpu::BindGroup,
+    glyph_bgl: wgpu::BindGroupLayout,
     glyph_bind_group: wgpu::BindGroup,
-    texture_common_bg: wgpu::BindGroup,
-    texture_sample_bgl: wgpu::BindGroupLayout,
-    texture_sampler: wgpu::Sampler,
+    atlas_sampler: wgpu::Sampler,
     gpu_textures: HashMap<u64, GpuCachedTexture>,
     gpu_texture_tick: u64,
     external_textures: HashMap<u64, ExternalTextureEntry>,
     atlas_tex: wgpu::Texture,
-    scene_builder: SceneBuilder,
+    atlas_width: u32,
+    atlas_height: u32,
+    scene_builder: Option<SceneBuilder>,
 }
 
 impl GpuRenderer {
@@ -2415,7 +2489,7 @@ impl GpuRenderer {
             label: Some("keel-uniforms"),
             contents: bytemuck::bytes_of(&Uniforms {
                 viewport: [1280.0, 800.0],
-                _pad: [0.0; 2],
+                atlas_size: [ATLAS_WIDTH as f32, ATLAS_INITIAL_HEIGHT as f32],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -2526,19 +2600,21 @@ impl GpuRenderer {
             cache: None,
         });
 
-        // Glyph atlas texture + pipeline
+        // Glyph atlas texture (starts at 1024x256 = 256 KiB and grows vertically on demand).
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("keel-glyph-atlas"),
             size: wgpu::Extent3d {
-                width: ATLAS_SIZE,
-                height: ATLAS_SIZE,
+                width: ATLAS_WIDTH,
+                height: ATLAS_INITIAL_HEIGHT,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2659,7 +2735,40 @@ impl GpuRenderer {
             cache: None,
         });
 
-        // Textured quad pipeline (`<img>`, `<svg>`, `<canvas>`, CSS `background-image: url(...)`)
+        Self {
+            format,
+            quad_pipeline,
+            glyph_pipeline,
+            texture_pipeline: None,
+            uniform_buf,
+            layer_buf,
+            gradient_buf,
+            gradient_buf_cap: INITIAL_GRADIENT_CAPACITY,
+            quad_vbuf: GrowableVertexBuffer::new("keel-quad-instances"),
+            glyph_vbuf: GrowableVertexBuffer::new("keel-glyph-instances"),
+            textured_vbuf: GrowableVertexBuffer::new("keel-textured-instances"),
+            layers_overridden: Cell::new(false),
+            quad_bgl,
+            quad_bind_group,
+            glyph_bgl,
+            glyph_bind_group,
+            atlas_sampler,
+            gpu_textures: HashMap::new(),
+            gpu_texture_tick: 0,
+            external_textures: HashMap::new(),
+            atlas_tex,
+            atlas_width: ATLAS_WIDTH,
+            atlas_height: ATLAS_INITIAL_HEIGHT,
+            scene_builder: None,
+        }
+    }
+
+    fn create_texture_pipeline(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        uniform_buf: &wgpu::Buffer,
+        layer_buf: &wgpu::Buffer,
+    ) -> TexturePipeline {
         let texture_common_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keel-texture-common-bgl"),
             entries: &[
@@ -2686,7 +2795,7 @@ impl GpuRenderer {
             ],
         });
 
-        let texture_common_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let common_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("keel-texture-common-bg"),
             layout: &texture_common_bgl,
             entries: &[
@@ -2701,7 +2810,7 @@ impl GpuRenderer {
             ],
         });
 
-        let texture_sample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let sample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keel-texture-sample-bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -2723,7 +2832,7 @@ impl GpuRenderer {
             ],
         });
 
-        let texture_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("keel-texture-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -2741,11 +2850,11 @@ impl GpuRenderer {
 
         let texture_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("keel-texture-pl"),
-            bind_group_layouts: &[Some(&texture_common_bgl), Some(&texture_sample_bgl)],
+            bind_group_layouts: &[Some(&texture_common_bgl), Some(&sample_bgl)],
             immediate_size: 0,
         });
 
-        let texture_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("keel-texture-pipeline"),
             layout: Some(&texture_layout),
             vertex: wgpu::VertexState {
@@ -2782,28 +2891,24 @@ impl GpuRenderer {
             cache: None,
         });
 
-        Self {
-            format,
-            quad_pipeline,
-            glyph_pipeline,
-            texture_pipeline,
-            uniform_buf,
-            layer_buf,
-            gradient_buf,
-            gradient_buf_cap: INITIAL_GRADIENT_CAPACITY,
-            layers_overridden: Cell::new(false),
-            quad_bgl,
-            quad_bind_group,
-            glyph_bind_group,
-            texture_common_bg,
-            texture_sample_bgl,
-            texture_sampler,
-            gpu_textures: HashMap::new(),
-            gpu_texture_tick: 0,
-            external_textures: HashMap::new(),
-            atlas_tex,
-            scene_builder: SceneBuilder::new(),
+        TexturePipeline {
+            pipeline,
+            common_bg,
+            sample_bgl,
+            sampler,
         }
+    }
+
+    fn ensure_texture_pipeline(&mut self, device: &wgpu::Device) -> &TexturePipeline {
+        if self.texture_pipeline.is_none() {
+            self.texture_pipeline = Some(Self::create_texture_pipeline(
+                device,
+                self.format,
+                &self.uniform_buf,
+                &self.layer_buf,
+            ));
+        }
+        self.texture_pipeline.as_ref().expect("texture pipeline initialized")
     }
 
     /// Registers an external GPU `wgpu::TextureView` under `id` for zero-copy GPU-to-GPU
@@ -2893,20 +2998,23 @@ impl GpuRenderer {
             },
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("keel-surface-bg"),
-            layout: &self.texture_sample_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.texture_sampler),
-                },
-            ],
-        });
+        let bind_group = {
+            let tp = self.ensure_texture_pipeline(device);
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("keel-surface-bg"),
+                layout: &tp.sample_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&tp.sampler),
+                    },
+                ],
+            })
+        };
         self.gpu_textures.insert(
             key,
             GpuCachedTexture {
@@ -2920,12 +3028,19 @@ impl GpuRenderer {
     }
 
     fn ensure_external_texture_bind_group(&mut self, device: &wgpu::Device, id: u64) {
-        if let Some(entry) = self.external_textures.get_mut(&id)
-            && entry.bind_group.is_none()
-        {
+        let needs_bg = self
+            .external_textures
+            .get(&id)
+            .is_some_and(|e| e.bind_group.is_none());
+        if !needs_bg {
+            return;
+        }
+        let _ = self.ensure_texture_pipeline(device);
+        let tp = self.texture_pipeline.as_ref().expect("texture pipeline initialized");
+        if let Some(entry) = self.external_textures.get_mut(&id) {
             entry.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("keel-external-tex-bg"),
-                layout: &self.texture_sample_bgl,
+                layout: &tp.sample_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -2933,7 +3048,7 @@ impl GpuRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.texture_sampler),
+                        resource: wgpu::BindingResource::Sampler(&tp.sampler),
                     },
                 ],
             }));
@@ -2952,10 +3067,87 @@ impl GpuRenderer {
         self.layers_overridden.set(true);
     }
 
-    /// Uploads an incremental glyph atlas band produced by an Engine-thread `SceneBuilder`.
-    pub fn apply_atlas_update(&mut self, queue: &wgpu::Queue, update: &AtlasUpdate) {
+    /// Uploads an incremental glyph atlas band produced by an Engine-thread `SceneBuilder`,
+    /// transparently growing the GPU `R8Unorm` atlas texture when `update.atlas_height` expands.
+    pub fn apply_atlas_update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        update: &AtlasUpdate,
+    ) {
         if update.height == 0 || update.pixels.is_empty() {
             return;
+        }
+        let target_w = update.atlas_width.max(1);
+        let target_h = update.atlas_height.max(1);
+        if target_w != self.atlas_width || target_h != self.atlas_height {
+            let new_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("keel-glyph-atlas"),
+                size: wgpu::Extent3d {
+                    width: target_w,
+                    height: target_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            if !update.reset && target_w == self.atlas_width && target_h > self.atlas_height {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("keel-atlas-grow-copy"),
+                });
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.atlas_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &new_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: self.atlas_width,
+                        height: self.atlas_height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(Some(encoder.finish()));
+            }
+            let new_view = new_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.glyph_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("keel-glyph-bg"),
+                layout: &self.glyph_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&new_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.layer_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.atlas_tex = new_tex;
+            self.atlas_width = target_w;
+            self.atlas_height = target_h;
         }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -2971,11 +3163,11 @@ impl GpuRenderer {
             &update.pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(ATLAS_SIZE),
+                bytes_per_row: Some(target_w),
                 rows_per_image: Some(update.height),
             },
             wgpu::Extent3d {
-                width: ATLAS_SIZE,
+                width: target_w,
                 height: update.height,
                 depth_or_array_layers: 1,
             },
@@ -2983,7 +3175,9 @@ impl GpuRenderer {
     }
 
     pub fn build_scene(&mut self, dom: &Dom, text: &TextContext, dpr: f32) -> DisplayList {
-        self.scene_builder.build_scene(dom, text, dpr)
+        self.scene_builder
+            .get_or_insert_with(SceneBuilder::new)
+            .build_scene(dom, text, dpr)
     }
 
     pub fn render_to_view(
@@ -2995,12 +3189,20 @@ impl GpuRenderer {
         width: f32,
         height: f32,
     ) {
+        if let Some(update) = self
+            .scene_builder
+            .as_mut()
+            .and_then(SceneBuilder::take_atlas_update)
+        {
+            self.apply_atlas_update(device, queue, &update);
+        }
+
         queue.write_buffer(
             &self.uniform_buf,
             0,
             bytemuck::bytes_of(&Uniforms {
                 viewport: [width, height],
-                _pad: [0.0; 2],
+                atlas_size: [self.atlas_width as f32, self.atlas_height as f32],
             }),
         );
 
@@ -3036,31 +3238,21 @@ impl GpuRenderer {
             }
         }
 
-        if let Some(update) = self.scene_builder.take_atlas_update() {
-            self.apply_atlas_update(queue, &update);
+        let has_quads = !scene.quads.is_empty();
+        if has_quads {
+            self.quad_vbuf
+                .upload(device, queue, bytemuck::cast_slice(&scene.quads));
         }
 
-        let quad_buf = if !scene.quads.is_empty() {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("keel-quad-instances"),
-                contents: bytemuck::cast_slice(&scene.quads),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
+        let has_glyphs = !scene.glyphs.is_empty();
+        if has_glyphs {
+            self.glyph_vbuf
+                .upload(device, queue, bytemuck::cast_slice(&scene.glyphs));
+        }
 
-        let glyph_buf = if !scene.glyphs.is_empty() {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("keel-glyph-instances"),
-                contents: bytemuck::cast_slice(&scene.glyphs),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
-
-        let textured_buf = if !scene.textured_quads.is_empty() {
+        let has_textured = !scene.textured_quads.is_empty();
+        if has_textured {
+            let _ = self.ensure_texture_pipeline(device);
             let mut instances = Vec::with_capacity(scene.textured_quads.len());
             for tq in &scene.textured_quads {
                 instances.push(tq.instance);
@@ -3078,14 +3270,13 @@ impl GpuRenderer {
                     }
                 }
             }
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("keel-textured-instances"),
-                contents: bytemuck::cast_slice(&instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
-        } else {
-            None
-        };
+            self.textured_vbuf
+                .upload(device, queue, bytemuck::cast_slice(&instances));
+        }
+
+        let quad_buf = if has_quads { self.quad_vbuf.buffer() } else { None };
+        let glyph_buf = if has_glyphs { self.glyph_vbuf.buffer() } else { None };
+        let textured_buf = if has_textured { self.textured_vbuf.buffer() } else { None };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("keel-frame-encoder"),
@@ -3121,7 +3312,7 @@ impl GpuRenderer {
 
             for batch in &scene.batches {
                 if batch.quad_end > batch.quad_start {
-                    if let Some(ref qb) = quad_buf {
+                    if let Some(qb) = quad_buf {
                         pass.set_pipeline(&self.quad_pipeline);
                         pass.set_bind_group(0, &self.quad_bind_group, &[]);
                         pass.set_vertex_buffer(0, qb.slice(..));
@@ -3129,9 +3320,9 @@ impl GpuRenderer {
                     }
                 }
                 if batch.textured_end > batch.textured_start {
-                    if let Some(ref tb) = textured_buf {
-                        pass.set_pipeline(&self.texture_pipeline);
-                        pass.set_bind_group(0, &self.texture_common_bg, &[]);
+                    if let (Some(tb), Some(tp)) = (textured_buf, self.texture_pipeline.as_ref()) {
+                        pass.set_pipeline(&tp.pipeline);
+                        pass.set_bind_group(0, &tp.common_bg, &[]);
                         pass.set_vertex_buffer(0, tb.slice(..));
                         let mut i = batch.textured_start;
                         while i < batch.textured_end {
@@ -3168,7 +3359,7 @@ impl GpuRenderer {
                     }
                 }
                 if batch.glyph_end > batch.glyph_start {
-                    if let Some(ref gb) = glyph_buf {
+                    if let Some(gb) = glyph_buf {
                         pass.set_pipeline(&self.glyph_pipeline);
                         pass.set_bind_group(0, &self.glyph_bind_group, &[]);
                         pass.set_vertex_buffer(0, gb.slice(..));
@@ -3180,7 +3371,7 @@ impl GpuRenderer {
         queue.submit(Some(encoder.finish()));
     }
 
-    pub fn capture_rgba(
+    fn render_offscreen_readback(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -3188,7 +3379,7 @@ impl GpuRenderer {
         width: u32,
         height: u32,
         dpr: f32,
-    ) -> Result<(u32, u32, Vec<u8>), String> {
+    ) -> Result<(u32, u32, u32, wgpu::Buffer), String> {
         let phys_w = ((width as f32) * dpr).round().max(1.0) as u32;
         let phys_h = ((height as f32) * dpr).round().max(1.0) as u32;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -3253,6 +3444,21 @@ impl GpuRenderer {
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("{e:?}"))?;
 
+        Ok((phys_w, phys_h, bytes_per_row, buf))
+    }
+
+    pub fn capture_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneList,
+        width: u32,
+        height: u32,
+        dpr: f32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let (phys_w, phys_h, bytes_per_row, buf) =
+            self.render_offscreen_readback(device, queue, scene, width, height, dpr)?;
+        let slice = buf.slice(..);
         let data = slice.get_mapped_range().map_err(|e| format!("{e:?}"))?;
         let is_bgra = matches!(
             self.format,
@@ -3272,6 +3478,63 @@ impl GpuRenderer {
         Ok((phys_w, phys_h, rgba))
     }
 
+    /// Renders `scene` offscreen and streams rows directly from the mapped GPU readback buffer
+    /// into a PNG file without allocating a duplicate full-frame RGBA `Vec<u8>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_offscreen_png_with_dims(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneList,
+        width: u32,
+        height: u32,
+        dpr: f32,
+        path: &Path,
+    ) -> Result<(u32, u32), String> {
+        use std::io::Write as _;
+        let (phys_w, phys_h, bytes_per_row, buf) =
+            self.render_offscreen_readback(device, queue, scene, width, height, dpr)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), phys_w, phys_h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+
+        let slice = buf.slice(..);
+        let data = slice.get_mapped_range().map_err(|e| format!("{e:?}"))?;
+        let is_bgra = matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let row_bytes = (phys_w * 4) as usize;
+        if is_bgra {
+            let mut row_scratch = vec![0u8; row_bytes];
+            for y in 0..phys_h {
+                let row_start = (y * bytes_per_row) as usize;
+                row_scratch.copy_from_slice(&data[row_start..row_start + row_bytes]);
+                swizzle_bgra_to_rgba(&mut row_scratch);
+                stream.write_all(&row_scratch).map_err(|e| e.to_string())?;
+            }
+        } else {
+            for y in 0..phys_h {
+                let row_start = (y * bytes_per_row) as usize;
+                stream
+                    .write_all(&data[row_start..row_start + row_bytes])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        stream.finish().map_err(|e| e.to_string())?;
+        drop(data);
+        buf.unmap();
+        Ok((phys_w, phys_h))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_offscreen_png(
         &mut self,
@@ -3283,8 +3546,8 @@ impl GpuRenderer {
         dpr: f32,
         path: &Path,
     ) -> Result<(), String> {
-        let (phys_w, phys_h, rgba) = self.capture_rgba(device, queue, scene, width, height, dpr)?;
-        write_png(path, phys_w, phys_h, &rgba)
+        let _ = self.render_offscreen_png_with_dims(device, queue, scene, width, height, dpr, path)?;
+        Ok(())
     }
 }
 
@@ -4600,5 +4863,74 @@ mod tests {
         let scene = sb.build_scene(&dom, &text, 1.0);
         assert!(scene.textured_quads.is_empty());
         assert_eq!(scene.batches.len(), 1, "standard quad+glyph scene must stay at 1 DrawBatch (2 draw calls)");
+    }
+
+    #[test]
+    fn glyph_atlas_starts_compact_and_grows_vertically_preserving_uvs() {
+        let mut atlas = GlyphAtlas::new();
+        assert_eq!(atlas.height, ATLAS_INITIAL_HEIGHT);
+        assert_eq!(atlas.pixels.len(), (ATLAS_WIDTH * ATLAS_INITIAL_HEIGHT) as usize);
+
+        let mut text = TextContext::new();
+        let layout = text.shape_text("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 48.0, 700.0, 56.0, [0, 0, 0, 255], None);
+        let mut first_uv = None;
+        for line in layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(gr) = item {
+                    let run = gr.run();
+                    let font = run.font();
+                    let coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+                    // Rasterize across multiple sizes to force vertical growth beyond 256px.
+                    for &sz in &[48.0f32, 64.0, 80.0, 96.0] {
+                        for glyph in gr.glyphs() {
+                            if let Some(cached) = atlas.get_or_rasterize(
+                                font.data.as_ref(),
+                                font.data.id(),
+                                font.index,
+                                glyph.id as u16,
+                                sz,
+                                2.0,
+                                &coords,
+                            ) {
+                                if first_uv.is_none() && cached.width > 0.0 {
+                                    first_uv = Some((font.data.id(), font.index, glyph.id as u16, sz, hash_normalized_coords(&coords), cached.uv));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            atlas.height > ATLAS_INITIAL_HEIGHT,
+            "expected atlas height to grow vertically beyond {ATLAS_INITIAL_HEIGHT}, got {}",
+            atlas.height
+        );
+        let upd = atlas.take_update().expect("atlas update after rasterization");
+        assert_eq!(upd.atlas_width, ATLAS_WIDTH);
+        assert_eq!(upd.atlas_height, atlas.height);
+        assert!(!upd.reset, "vertical growth must not reset existing glyphs");
+
+        // Verify the very first glyph's cached texel UV remained identical after vertical growth.
+        if let Some((blob_id, font_idx, gid, sz, coords_hash, orig_uv)) = first_uv {
+            let key = GlyphKey {
+                font_blob_id: blob_id,
+                font_index: font_idx,
+                glyph_id: gid,
+                size_q4: (sz * 2.0 * 16.0).round() as u32,
+                coords_hash,
+            };
+            let now = atlas.cache.get(&key).expect("original glyph must remain cached after vertical growth");
+            assert_eq!(now.uv, orig_uv);
+        }
+
+        // Also verify GpuRenderer lazily defers SceneBuilder and TexturePipeline on init.
+        if let Some((device, _queue)) = try_create_headless_gpu() {
+            let renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            assert!(renderer.scene_builder.is_none(), "GpuRenderer must not eagerly allocate 4MB SceneBuilder");
+            assert!(renderer.texture_pipeline.is_none(), "GpuRenderer must lazily compile texture_pipeline");
+            assert_eq!(renderer.atlas_width, ATLAS_WIDTH);
+            assert_eq!(renderer.atlas_height, ATLAS_INITIAL_HEIGHT);
+        }
     }
 }
