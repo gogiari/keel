@@ -6,13 +6,28 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
-use style::color::ColorSpace;
-use style::properties::ComputedValues;
+use style::color::{AbsoluteColor, ColorSpace};
+use style::context::QuirksMode;
+use style::properties::{
+    ComputedValues, LonghandId, LonghandIdSet, PropertyDeclaration, PropertyDeclarationId,
+    parse_style_attribute,
+};
+use style::rule_tree::CascadeOrigin;
+use style::shared_lock::StylesheetGuards;
+use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::url::ComputedUrl;
 use style::values::computed::image::Image as ComputedImage;
 use style::values::computed::{Length, Position};
 use style::values::generics::background::GenericBackgroundSize;
 use style::values::generics::length::GenericLengthPercentageOrAuto;
+use style::values::generics::svg::{
+    GenericSVGLength, GenericSVGOpacity, GenericSVGPaintFallback, GenericSVGPaintKind,
+    GenericSVGStrokeDashArray,
+};
+use style::values::generics::transform::{
+    GenericRotate, GenericScale, GenericTransformOperation, GenericTranslate,
+};
+use style::values::specified::box_::Overflow;
 use style::values::specified::position::ObjectFit;
 
 const MAX_RASTER_CACHE_ENTRIES: usize = 128;
@@ -46,8 +61,31 @@ pub struct DecodedImage {
     pub premultiplied: bool,
 }
 
+/// Rasterized inline `<svg>` paired with its destination quad offset/size relative to
+/// the element's content-box origin `(content_rect.x, content_rect.y)` in CSS pixels.
+#[derive(Clone, Debug)]
+pub struct RasterizedSvg {
+    pub image: DecodedImage,
+    /// Offset X from `content_rect.x` in CSS pixels (0.0 for normal non-overflowing SVGs).
+    pub offset_x: f32,
+    /// Offset Y from `content_rect.y` in CSS pixels (0.0 for normal non-overflowing SVGs).
+    pub offset_y: f32,
+    /// Destination quad width in CSS pixels.
+    pub width: f32,
+    /// Destination quad height in CSS pixels.
+    pub height: f32,
+    /// `true` when rasterized from content bounding box (`0x0` or overflowing `overflow: visible` SVG),
+    /// indicating the textured quad should clip to its expanded destination box instead of `content_rect`.
+    pub overflowed: bool,
+}
+
 struct CachedBitmap {
     image: DecodedImage,
+    last_used: u64,
+}
+
+struct CachedOverflowSvg {
+    result: RasterizedSvg,
     last_used: u64,
 }
 
@@ -102,6 +140,7 @@ pub fn global_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
 pub struct SurfaceCache {
     raster_cache: HashMap<u64, CachedBitmap>,
     svg_cache: HashMap<(u64, u32, u32), CachedBitmap>,
+    overflow_svg_cache: HashMap<(u64, u32, u32, u32, bool), CachedOverflowSvg>,
     tick: u64,
 }
 
@@ -116,6 +155,7 @@ impl SurfaceCache {
         Self {
             raster_cache: HashMap::new(),
             svg_cache: HashMap::new(),
+            overflow_svg_cache: HashMap::new(),
             tick: 0,
         }
     }
@@ -141,6 +181,19 @@ impl SurfaceCache {
         }
         if let Some((&oldest_key, _)) = self.svg_cache.iter().min_by_key(|(_, v)| v.last_used) {
             self.svg_cache.remove(&oldest_key);
+        }
+    }
+
+    fn evict_overflow_svg_if_full(&mut self) {
+        if self.overflow_svg_cache.len() < MAX_SVG_CACHE_ENTRIES {
+            return;
+        }
+        if let Some((&oldest_key, _)) = self
+            .overflow_svg_cache
+            .iter()
+            .min_by_key(|(_, v)| v.last_used)
+        {
+            self.overflow_svg_cache.remove(&oldest_key);
         }
     }
 
@@ -278,6 +331,232 @@ impl SurfaceCache {
             .unwrap_or(16.0);
         let xml = serialize_svg_subtree(dom, id, content_w, content_h)?;
         self.rasterize_svg_xml(&xml, px_w, px_h, font_size)
+    }
+
+    /// Rasterizes an inline `<svg>` DOM subtree while supporting `0x0` and overflowing
+    /// `overflow: visible` SVGs (e.g. `@xyflow/react` connecting edges).
+    ///
+    /// - For normal positive-sized SVGs without authored `overflow: visible`, preserves the
+    ///   exact fast path (`offset = (0, 0)`, `size = (content_w, content_h)`, `overflowed = false`).
+    /// - For zero-sized (`width <= 0 || height <= 0`) SVGs with `overflow: visible`, or
+    ///   positive-sized SVGs with explicitly authored `overflow: visible` whose geometry extends
+    ///   outside `[0, 0, content_w, content_h]`, inspects the parsed `usvg::Tree`'s actual content
+    ///   bounding box, computes a padded & memory-bounded raster target, translates the
+    ///   `tiny_skia::Transform`, and returns the relative CSS destination bounds.
+    pub fn rasterize_svg_element_with_bounds(
+        &mut self,
+        dom: &Dom,
+        id: NodeId,
+        content_w: f32,
+        content_h: f32,
+        dpr: f32,
+        overflow_visible: bool,
+    ) -> Option<RasterizedSvg> {
+        let zero_sized = content_w <= 0.0 || content_h <= 0.0;
+        if zero_sized && !overflow_visible {
+            return None;
+        }
+        let dpr = dpr.max(0.5);
+        let font_size = dom
+            .nodes
+            .get(id)
+            .and_then(|n| n.computed_values())
+            .map(|cv| cv.get_font().font_size.computed_size().px())
+            .unwrap_or(16.0);
+
+        let allow_overflow_expand =
+            overflow_visible && (zero_sized || has_explicit_overflow_visible(dom, id));
+
+        if !allow_overflow_expand {
+            let image = self.rasterize_svg_element(dom, id, content_w, content_h, dpr)?;
+            return Some(RasterizedSvg {
+                image,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                width: content_w,
+                height: content_h,
+                overflowed: false,
+            });
+        }
+
+        // For zero-sized SVGs (`width: 0; height: 0; overflow: visible`), serialize with a
+        // positive synthetic viewport size (100x100) so `usvg` parses user-space coordinates
+        // 1:1 with CSS pixels instead of failing with `InvalidSize`.
+        let (parse_w, parse_h) = if zero_sized {
+            (100.0f32, 100.0f32)
+        } else {
+            (content_w, content_h)
+        };
+        let xml = serialize_svg_subtree_inner(dom, id, Some((parse_w, parse_h)), zero_sized)?;
+        let xml_hash = hash_str(&xml);
+        let cw_q = (content_w.max(0.0) * 4.0).round() as u32;
+        let ch_q = (content_h.max(0.0) * 4.0).round() as u32;
+        let dpr_q = (dpr * 16.0).round() as u32;
+        let cache_key = (xml_hash, cw_q, ch_q, dpr_q, zero_sized);
+        let tick = self.next_tick();
+        if let Some(entry) = self.overflow_svg_cache.get_mut(&cache_key) {
+            entry.last_used = tick;
+            return Some(entry.result.clone());
+        }
+
+        let mut opts = usvg::Options::default();
+        opts.fontdb = Arc::clone(global_svg_fontdb());
+        opts.font_family = "sans-serif".to_string();
+        opts.font_size = font_size.max(1.0);
+        if let Some(sz) = usvg::Size::from_wh(parse_w.max(1.0), parse_h.max(1.0)) {
+            opts.default_size = sz;
+        }
+
+        let tree = usvg::Tree::from_str(&xml, &opts).ok()?;
+        let tree_size = tree.size();
+
+        if !tree.root().has_children() {
+            if zero_sized {
+                return None;
+            }
+            // Non-zero empty SVG: nothing visible to draw.
+            return None;
+        }
+
+        // `abs_layer_bounding_box()` covers all children's fills, strokes, and filters in
+        // tree canvas coordinates. Combine with `abs_stroke_bounding_box()` to guarantee
+        // stroked paths (including 0-height horizontal/vertical lines) are fully enclosed.
+        let layer_bb = tree.root().abs_layer_bounding_box();
+        let stroke_bb = tree.root().abs_stroke_bounding_box();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            layer_bb.left(),
+            layer_bb.top(),
+            layer_bb.right(),
+            layer_bb.bottom(),
+        );
+        if stroke_bb.left().is_finite()
+            && stroke_bb.top().is_finite()
+            && stroke_bb.right().is_finite()
+            && stroke_bb.bottom().is_finite()
+        {
+            min_x = min_x.min(stroke_bb.left());
+            min_y = min_y.min(stroke_bb.top());
+            max_x = max_x.max(stroke_bb.right());
+            max_y = max_y.max(stroke_bb.bottom());
+        }
+
+        let (tree_to_css_x, tree_to_css_y) = if zero_sized {
+            (1.0f32, 1.0f32)
+        } else {
+            (
+                content_w / tree_size.width().max(1e-4),
+                content_h / tree_size.height().max(1e-4),
+            )
+        };
+
+        let css_left = min_x * tree_to_css_x;
+        let css_top = min_y * tree_to_css_y;
+        let css_right = max_x * tree_to_css_x;
+        let css_bottom = max_y * tree_to_css_y;
+
+        let needs_overflow_box = zero_sized
+            || css_left < -0.5
+            || css_top < -0.5
+            || css_right > content_w + 0.5
+            || css_bottom > content_h + 0.5;
+
+        let result = if needs_overflow_box {
+            // Pad by 1 CSS px on every side for stroke anti-aliasing.
+            let pad_css = 1.0f32;
+            let dest_left = css_left - pad_css;
+            let dest_top = css_top - pad_css;
+            let dest_w = (css_right - css_left) + 2.0 * pad_css;
+            let dest_h = (css_bottom - css_top) + 2.0 * pad_css;
+            if !dest_left.is_finite()
+                || !dest_top.is_finite()
+                || !dest_w.is_finite()
+                || !dest_h.is_finite()
+                || dest_w <= 0.0
+                || dest_h <= 0.0
+            {
+                return None;
+            }
+
+            // Clamp raster dimensions to MAX_SVG_RASTER_DIM while preserving aspect ratio
+            // so oversized off-canvas coordinates never blow up memory.
+            let max_dim = MAX_SVG_RASTER_DIM as f32;
+            let max_css = dest_w.max(dest_h).max(1.0);
+            let eff_dpr = dpr.min(max_dim / max_css);
+            let out_w = (dest_w * eff_dpr).ceil().clamp(1.0, max_dim) as u32;
+            let out_h = (dest_h * eff_dpr).ceil().clamp(1.0, max_dim) as u32;
+
+            let tree_left = dest_left / tree_to_css_x.max(1e-4);
+            let tree_top = dest_top / tree_to_css_y.max(1e-4);
+            let tree_w = dest_w / tree_to_css_x.max(1e-4);
+            let tree_h = dest_h / tree_to_css_y.max(1e-4);
+
+            let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)?;
+            let sx = out_w as f32 / tree_w.max(1e-4);
+            let sy = out_h as f32 / tree_h.max(1e-4);
+            let transform = tiny_skia::Transform::from_scale(sx, sy)
+                .pre_translate(-tree_left, -tree_top);
+            resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+            let gpu_key = hash_tuple(
+                xml_hash ^ (dest_left.to_bits() as u64) ^ ((dest_top.to_bits() as u64) << 16),
+                out_w,
+                out_h,
+            );
+            RasterizedSvg {
+                image: DecodedImage {
+                    key: gpu_key,
+                    width: out_w,
+                    height: out_h,
+                    rgba: Arc::from(pixmap.take().into_boxed_slice()),
+                    premultiplied: true,
+                },
+                offset_x: dest_left,
+                offset_y: dest_top,
+                width: dest_w,
+                height: dest_h,
+                overflowed: true,
+            }
+        } else {
+            let out_w = (content_w * dpr)
+                .round()
+                .clamp(1.0, MAX_SVG_RASTER_DIM as f32) as u32;
+            let out_h = (content_h * dpr)
+                .round()
+                .clamp(1.0, MAX_SVG_RASTER_DIM as f32) as u32;
+            let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)?;
+            let sx = out_w as f32 / tree_size.width().max(1e-4);
+            let sy = out_h as f32 / tree_size.height().max(1e-4);
+            resvg::render(
+                &tree,
+                tiny_skia::Transform::from_scale(sx, sy),
+                &mut pixmap.as_mut(),
+            );
+            let gpu_key = hash_tuple(xml_hash, out_w, out_h);
+            RasterizedSvg {
+                image: DecodedImage {
+                    key: gpu_key,
+                    width: out_w,
+                    height: out_h,
+                    rgba: Arc::from(pixmap.take().into_boxed_slice()),
+                    premultiplied: true,
+                },
+                offset_x: 0.0,
+                offset_y: 0.0,
+                width: content_w,
+                height: content_h,
+                overflowed: false,
+            }
+        };
+
+        self.evict_overflow_svg_if_full();
+        self.overflow_svg_cache.insert(
+            cache_key,
+            CachedOverflowSvg {
+                result: result.clone(),
+                last_used: tick,
+            },
+        );
+        Some(result)
     }
 
     /// Rasterizes raw SVG XML into a cached premultiplied RGBA8 `DecodedImage`.
@@ -602,14 +881,31 @@ fn extract_svg_xml_from_src(trimmed: &str) -> Option<String> {
 /// - Restores canonical XML camelCase for SVG elements and attributes that were lowercased
 ///   by HTML/DOM attribute normalization (`viewBox`, `preserveAspectRatio`, `linearGradient`,
 ///   `clipPath`, `stroke-width`, `fill-rule`, `stroke-linecap`, `stroke-linejoin`, etc.).
-/// - Injects computed CSS `color` onto `<svg>` so `stroke="currentColor"` and
-///   `fill="currentColor"` match Tailwind `text-*` classes.
+/// - Applies Stylo's computed CSS stylesheet rules and inline styles (including `fill`,
+///   `stroke`, `stroke-width`, `stroke-dasharray`, `stroke-dashoffset`, `stroke-linecap`,
+///   `stroke-linejoin`, `stroke-miterlimit`, `stroke-opacity`, `fill-opacity`, `fill-rule`,
+///   `opacity`, `color`, `visibility`, `display`, `font-*`, `letter-spacing`, `word-spacing`,
+///   `mix-blend-mode`, `transform`, etc.) onto `<svg>` and its descendants without clobbering
+///   SVG presentation attributes when no CSS rule overrides them.
+/// - Recursively resolves CSS custom properties `var(--name)` / `var(--name, fallback)` in
+///   SVG presentation attributes and inline `style` attributes against Stylo's computed custom
+///   properties, normalizes CSS Color 4 values (`oklch(...)`, space-separated `rgb(...)`, etc.)
+///   to CSS3 `rgb()`/`rgba()`, and resolves `currentColor` to the element's computed `color`.
 /// - Sets root `width`/`height` to the element's laid-out CSS dimensions.
 pub fn serialize_svg_subtree(
     dom: &Dom,
     root_id: NodeId,
     content_w: f32,
     content_h: f32,
+) -> Option<String> {
+    serialize_svg_subtree_inner(dom, root_id, Some((content_w, content_h)), false)
+}
+
+fn serialize_svg_subtree_inner(
+    dom: &Dom,
+    root_id: NodeId,
+    root_size: Option<(f32, f32)>,
+    _zero_sized: bool,
 ) -> Option<String> {
     let root = dom.nodes.get(root_id)?;
     let NodeKind::Element(el) = &root.kind else {
@@ -620,23 +916,1106 @@ pub fn serialize_svg_subtree(
     }
 
     let mut xml = String::with_capacity(512);
-    let root_color_css = root.computed_values().map(|cv| {
-        let abs = cv.slow_clone_color().to_color_space(ColorSpace::Srgb);
-        let r = (abs.components.0.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let g = (abs.components.1.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let b = (abs.components.2.clamp(0.0, 1.0) * 255.0).round() as u8;
-        format!("rgb({r},{g},{b})")
-    });
-
-    write_svg_node(
-        dom,
-        root_id,
-        true,
-        Some((content_w, content_h)),
-        root_color_css.as_deref(),
-        &mut xml,
-    );
+    write_svg_node(dom, root_id, true, root_size, &mut xml);
     Some(xml)
+}
+
+/// Returns `true` if `overflow: visible` was explicitly authored via CSS rules / inline style
+/// or via the SVG `overflow="visible"` attribute (as opposed to merely inheriting the initial
+/// `visible` value when UA CSS does not set `svg { overflow: hidden }`).
+fn has_explicit_overflow_visible(dom: &Dom, id: NodeId) -> bool {
+    let Some(node) = dom.nodes.get(id) else {
+        return false;
+    };
+    let Some(el) = node.as_element() else {
+        return false;
+    };
+    if el
+        .get_attr("overflow")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("visible"))
+    {
+        return true;
+    }
+    let Some(cv) = node.computed_values() else {
+        return false;
+    };
+    let box_style = cv.get_box();
+    if box_style.overflow_x != Overflow::Visible || box_style.overflow_y != Overflow::Visible {
+        return false;
+    }
+    let guard = dom.shared_lock.read();
+    let guards = StylesheetGuards::same(&guard);
+    for rule_node in cv.rules().self_and_ancestors() {
+        if rule_node.cascade_level().origin() == CascadeOrigin::UA {
+            continue;
+        }
+        let Some(source) = rule_node.style_source() else {
+            continue;
+        };
+        let level_important = rule_node.cascade_level().is_important();
+        for (decl, importance) in source
+            .read(rule_node.cascade_level().guard(&guards))
+            .declaration_importance_iter()
+        {
+            if importance.important() != level_important {
+                continue;
+            }
+            if let PropertyDeclarationId::Longhand(lh) = decl.id()
+                && matches!(lh, LonghandId::OverflowX | LonghandId::OverflowY)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Author/inline CSS declarations matched by Stylo on a single SVG element.
+struct AuthorRuleInfo {
+    declared: LonghandIdSet,
+    /// Winning raw `WithVariables` text for SVG length/dasharray properties in case
+    /// unitless `calc(var(--progress) * 1)` was rejected by strict CSS length parsing.
+    raw_dasharray: Option<String>,
+    raw_dashoffset: Option<String>,
+    raw_stroke_width: Option<String>,
+}
+
+fn collect_author_rule_info(dom: &Dom, cv: &ComputedValues) -> AuthorRuleInfo {
+    let mut info = AuthorRuleInfo {
+        declared: LonghandIdSet::new(),
+        raw_dasharray: None,
+        raw_dashoffset: None,
+        raw_stroke_width: None,
+    };
+    let guard = dom.shared_lock.read();
+    let guards = StylesheetGuards::same(&guard);
+    // `self_and_ancestors()` walks highest-precedence rules first.
+    for rule_node in cv.rules().self_and_ancestors() {
+        if rule_node.cascade_level().origin() == CascadeOrigin::UA {
+            continue;
+        }
+        let Some(source) = rule_node.style_source() else {
+            continue;
+        };
+        let level_important = rule_node.cascade_level().is_important();
+        for (decl, importance) in source
+            .read(rule_node.cascade_level().guard(&guards))
+            .declaration_importance_iter()
+        {
+            if importance.important() != level_important {
+                continue;
+            }
+            if let PropertyDeclarationId::Longhand(lh) = decl.id() {
+                let first_seen = !info.declared.contains(lh);
+                info.declared.insert(lh);
+                if first_seen
+                    && matches!(*decl, PropertyDeclaration::WithVariables(_))
+                    && matches!(
+                        lh,
+                        LonghandId::StrokeDasharray
+                            | LonghandId::StrokeDashoffset
+                            | LonghandId::StrokeWidth
+                    )
+                {
+                    let mut raw_buf = String::new();
+                    if decl.to_css(&mut raw_buf).is_ok() {
+                        let raw_css = raw_buf.trim();
+                        if !raw_css.is_empty() {
+                            match lh {
+                                LonghandId::StrokeDasharray if info.raw_dasharray.is_none() => {
+                                    info.raw_dasharray = Some(raw_css.to_string());
+                                }
+                                LonghandId::StrokeDashoffset if info.raw_dashoffset.is_none() => {
+                                    info.raw_dashoffset = Some(raw_css.to_string());
+                                }
+                                LonghandId::StrokeWidth if info.raw_stroke_width.is_none() => {
+                                    info.raw_stroke_width = Some(raw_css.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    info
+}
+
+#[inline]
+fn format_srgb_css(abs: &AbsoluteColor) -> String {
+    let srgb = abs.to_color_space(ColorSpace::Srgb);
+    let r = (srgb.components.0.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (srgb.components.1.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (srgb.components.2.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = srgb.alpha.clamp(0.0, 1.0);
+    if a >= 0.999 {
+        format!("rgb({r},{g},{b})")
+    } else {
+        format!("rgba({r},{g},{b},{a:.4})")
+    }
+}
+
+#[inline]
+fn normalize_svg_fragment_url(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find('#') {
+        if trimmed.starts_with('#') || trimmed.starts_with("keel://localhost/") {
+            return &trimmed[idx..];
+        }
+    }
+    trimmed
+}
+
+fn format_svg_paint(
+    paint: &style::values::computed::SVGPaint,
+    cur_color: &AbsoluteColor,
+) -> String {
+    let base = match &paint.kind {
+        GenericSVGPaintKind::None => "none".to_string(),
+        GenericSVGPaintKind::Color(c) => {
+            if c.is_currentcolor() {
+                "currentColor".to_string()
+            } else {
+                format_srgb_css(&c.resolve_to_absolute(cur_color))
+            }
+        }
+        GenericSVGPaintKind::PaintServer(url) => {
+            let raw = match url {
+                ComputedUrl::Valid(u) => u.as_str(),
+                ComputedUrl::Invalid(s) => s.as_str(),
+            };
+            format!("url({})", normalize_svg_fragment_url(raw))
+        }
+        GenericSVGPaintKind::ContextFill => "context-fill".to_string(),
+        GenericSVGPaintKind::ContextStroke => "context-stroke".to_string(),
+    };
+    match &paint.fallback {
+        GenericSVGPaintFallback::Unset => base,
+        GenericSVGPaintFallback::None => format!("{base} none"),
+        GenericSVGPaintFallback::Color(c) => {
+            format!("{base} {}", format_srgb_css(&c.resolve_to_absolute(cur_color)))
+        }
+    }
+}
+
+/// Looks up a CSS custom property (`--name`) on Stylo's `ComputedValues`.
+fn lookup_custom_property(cv: &ComputedValues, raw_name: &str) -> Option<String> {
+    let stripped = raw_name.strip_prefix("--")?;
+    if stripped.is_empty() {
+        return None;
+    }
+    let atom = style::Atom::from(stripped);
+    cv.custom_properties().get_for_cssom(&atom)?;
+    let val = cv.computed_value_to_string(PropertyDeclarationId::Custom(&atom));
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Finds the byte index of the closing `)` matching the opening `(` at `open_paren`,
+/// respecting nested parentheses and single/double quoted strings.
+fn find_matching_paren(s: &str, open_paren: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_paren;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits `inner` (contents inside `var(...)`) at the first top-level comma into
+/// `(property_name, optional_fallback)`.
+fn split_var_args(inner: &str) -> (&str, Option<&str>) {
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    return (inner[..i].trim(), Some(inner[i + 1..].trim()));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (inner.trim(), None)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+/// Recursively resolves all CSS `var(--name)` and `var(--name, fallback)` references
+/// against `cv`'s Stylo custom properties map (with cycle and depth guards).
+fn resolve_css_vars(input: &str, cv: &ComputedValues) -> String {
+    if !contains_ascii_ci(input, "var(") {
+        return input.to_string();
+    }
+    let mut stack = Vec::new();
+    resolve_css_vars_inner(input, cv, 0, &mut stack)
+}
+
+fn resolve_css_vars_inner(
+    input: &str,
+    cv: &ComputedValues,
+    depth: usize,
+    stack: &mut Vec<String>,
+) -> String {
+    if depth >= 16 || !contains_ascii_ci(input, "var(") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 4 <= bytes.len()
+            && bytes[i].eq_ignore_ascii_case(&b'v')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'a')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 3] == b'('
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_'))
+            && let Some(close) = find_matching_paren(input, i + 3)
+        {
+            let inner = &input[i + 4..close];
+            let (raw_name, fallback) = split_var_args(inner);
+            let resolved = if !raw_name.is_empty()
+                && !stack.iter().any(|s| s == raw_name)
+                && let Some(val) = lookup_custom_property(cv, raw_name)
+            {
+                stack.push(raw_name.to_string());
+                let sub = resolve_css_vars_inner(&val, cv, depth + 1, stack);
+                stack.pop();
+                Some(sub)
+            } else {
+                fallback.map(|fb| resolve_css_vars_inner(fb, cv, depth + 1, stack))
+            };
+            if let Some(r) = resolved {
+                out.push_str(&r);
+            }
+            i = close + 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Evaluates simple arithmetic `calc(...)` expressions (including unitless SVG `<number>`
+/// expressions like `calc(39 * 1)` used in `stroke-dasharray`) after `var()` substitution.
+fn resolve_calc_expressions(input: &str) -> String {
+    if !contains_ascii_ci(input, "calc(") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 5 <= bytes.len()
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"calc(")
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_'))
+            && let Some(close) = find_matching_paren(input, i + 4)
+        {
+            let inner = &input[i + 5..close];
+            if let Some((val, unit)) = eval_simple_calc(inner) {
+                if (val - val.round()).abs() < 1e-4 {
+                    out.push_str(&format!("{}", val.round() as i64));
+                } else {
+                    out.push_str(&format!("{val:.4}"));
+                }
+                if let Some(u) = unit {
+                    out.push_str(u);
+                }
+            } else {
+                out.push_str(&input[i..=close]);
+            }
+            i = close + 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+struct CalcParser<'a> {
+    s: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CalcParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.s.len() && self.s[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<(f32, Option<&'a str>)> {
+        let (mut lhs, mut unit) = self.parse_term()?;
+        loop {
+            self.skip_ws();
+            let op = match self.s.get(self.pos).copied() {
+                Some(b'+') => b'+',
+                Some(b'-') => b'-',
+                _ => break,
+            };
+            self.pos += 1;
+            let (rhs, rhs_unit) = self.parse_term()?;
+            if unit.is_none() {
+                unit = rhs_unit;
+            } else if rhs_unit.is_some() && rhs_unit != unit {
+                return None;
+            }
+            lhs = if op == b'+' { lhs + rhs } else { lhs - rhs };
+        }
+        Some((lhs, unit))
+    }
+
+    fn parse_term(&mut self) -> Option<(f32, Option<&'a str>)> {
+        let (mut lhs, mut unit) = self.parse_factor()?;
+        loop {
+            self.skip_ws();
+            let op = match self.s.get(self.pos).copied() {
+                Some(b'*') => b'*',
+                Some(b'/') => b'/',
+                _ => break,
+            };
+            self.pos += 1;
+            let (rhs, rhs_unit) = self.parse_factor()?;
+            if op == b'*' {
+                if unit.is_some() && rhs_unit.is_some() {
+                    return None;
+                }
+                unit = unit.or(rhs_unit);
+                lhs *= rhs;
+            } else {
+                if rhs.abs() < 1e-12 || rhs_unit.is_some() {
+                    return None;
+                }
+                lhs /= rhs;
+            }
+        }
+        Some((lhs, unit))
+    }
+
+    fn parse_factor(&mut self) -> Option<(f32, Option<&'a str>)> {
+        self.skip_ws();
+        if self.pos >= self.s.len() {
+            return None;
+        }
+        if self.s[self.pos] == b'(' {
+            self.pos += 1;
+            let val = self.parse_expr()?;
+            self.skip_ws();
+            if self.s.get(self.pos) != Some(&b')') {
+                return None;
+            }
+            self.pos += 1;
+            return Some(val);
+        }
+        let start = self.pos;
+        if matches!(self.s[self.pos], b'+' | b'-') {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while self.pos < self.s.len() && self.s[self.pos].is_ascii_digit() {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.pos < self.s.len() && self.s[self.pos] == b'.' {
+            self.pos += 1;
+            while self.pos < self.s.len() && self.s[self.pos].is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            return None;
+        }
+        let num_str = std::str::from_utf8(&self.s[start..self.pos]).ok()?;
+        let num = num_str.parse::<f32>().ok()?;
+        let unit_start = self.pos;
+        if self.pos < self.s.len() && self.s[self.pos] == b'%' {
+            self.pos += 1;
+        } else {
+            while self.pos < self.s.len() && self.s[self.pos].is_ascii_alphabetic() {
+                self.pos += 1;
+            }
+        }
+        let unit = if self.pos > unit_start {
+            Some(std::str::from_utf8(&self.s[unit_start..self.pos]).ok()?)
+        } else {
+            None
+        };
+        Some((num, unit))
+    }
+}
+
+fn eval_simple_calc(inner: &str) -> Option<(f32, Option<&str>)> {
+    let mut p = CalcParser {
+        s: inner.as_bytes(),
+        pos: 0,
+    };
+    let res = p.parse_expr()?;
+    p.skip_ws();
+    if p.pos == p.s.len() && res.0.is_finite() {
+        Some(res)
+    } else {
+        None
+    }
+}
+
+/// Normalizes an SVG color/paint value string for `usvg` (`svgtypes` only supports CSS3 colors):
+/// - Resolves `currentColor` against Stylo's computed `color`.
+/// - Converts CSS Color 4 syntax (`oklch(...)`, `lab(...)`, `color-mix(...)`, space-separated
+///   `rgb(r g b / a)`, etc.) via Stylo's own CSS color parser into CSS3 `rgb()`/`rgba()`.
+fn normalize_svg_color_value(raw: &str, cv: &ComputedValues, url_data: &UrlExtraData) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("context-fill")
+        || trimmed.eq_ignore_ascii_case("context-stroke")
+    {
+        return trimmed.to_string();
+    }
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url(") {
+        if let Some(close) = find_matching_paren(trimmed, 3) {
+            let inside = trimmed[4..close].trim().trim_matches(|c| c == '"' || c == '\'');
+            let norm = normalize_svg_fragment_url(inside);
+            let rest = trimmed[close + 1..].trim();
+            if rest.is_empty() {
+                return format!("url({norm})");
+            }
+            let norm_rest = normalize_svg_color_value(rest, cv, url_data);
+            return format!("url({norm}) {norm_rest}");
+        }
+        return trimmed.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("currentcolor") {
+        return "currentColor".to_string();
+    }
+    // Check if the value uses modern CSS Color 4 syntax unsupported by `svgtypes`.
+    let needs_stylo_color_norm = contains_ascii_ci(trimmed, "oklch(")
+        || contains_ascii_ci(trimmed, "oklab(")
+        || contains_ascii_ci(trimmed, "lab(")
+        || contains_ascii_ci(trimmed, "lch(")
+        || contains_ascii_ci(trimmed, "color-mix(")
+        || contains_ascii_ci(trimmed, "color(")
+        || contains_ascii_ci(trimmed, "hwb(")
+        || contains_ascii_ci(trimmed, "light-dark(")
+        || ((trimmed.contains('/') || !trimmed.contains(','))
+            && (contains_ascii_ci(trimmed, "rgb(")
+                || contains_ascii_ci(trimmed, "rgba(")
+                || contains_ascii_ci(trimmed, "hsl(")
+                || contains_ascii_ci(trimmed, "hsla(")));
+    if !needs_stylo_color_norm {
+        return trimmed.to_string();
+    }
+    let decl_str = format!("color: {trimmed}");
+    let block = parse_style_attribute(
+        &decl_str,
+        url_data,
+        None,
+        QuirksMode::NoQuirks,
+        CssRuleType::Style,
+    );
+    for decl in block.declarations() {
+        if let PropertyDeclaration::Color(ref specified) = *decl
+            && let Ok(computed) = specified.0.to_computed_color(None)
+        {
+            let cur_color = cv.slow_clone_color();
+            let abs = computed.resolve_to_absolute(&cur_color);
+            return format_srgb_css(&abs);
+        }
+    }
+    trimmed.to_string()
+}
+
+#[inline]
+fn is_svg_color_attr(xml_name: &str) -> bool {
+    matches!(
+        xml_name,
+        "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color"
+    )
+}
+
+#[inline]
+fn is_root_compositor_owned_prop(prop_lower: &str) -> bool {
+    matches!(
+        prop_lower,
+        "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "opacity"
+            | "transform"
+            | "transform-origin"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "display"
+            | "visibility"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "position"
+            | "left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "z-index"
+            | "pointer-events"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+    )
+}
+
+/// Splits a CSS inline `style="..."` string into `(property, value)` pairs, respecting
+/// parentheses and quoted strings.
+fn split_inline_style_decls(style_str: &str) -> Vec<(&str, &str)> {
+    let bytes = style_str.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        let is_sep = if at_end {
+            true
+        } else {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                false
+            } else {
+                match b {
+                    b'\'' | b'"' => {
+                        quote = Some(b);
+                        false
+                    }
+                    b'(' => {
+                        depth += 1;
+                        false
+                    }
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        false
+                    }
+                    b';' if depth == 0 => true,
+                    _ => false,
+                }
+            }
+        };
+        if is_sep {
+            let chunk = style_str[start..i].trim();
+            if let Some((k, v)) = chunk.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if !k.is_empty() && !v.is_empty() {
+                    out.push((k, v));
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Computes a 2D affine matrix `[m00, m01, m10, m11, tx, ty]` for an SVG descendant element's
+/// CSS `translate`/`rotate`/`scale`/`transform` properties (in CSS Transforms Level 2 order).
+fn extract_svg_child_css_transform(cv: &ComputedValues) -> Option<[f32; 6]> {
+    let box_style = cv.get_box();
+    let mul = |a: [f32; 6], b: [f32; 6]| -> [f32; 6] {
+        [
+            a[0] * b[0] + a[2] * b[1],
+            a[1] * b[0] + a[3] * b[1],
+            a[0] * b[2] + a[2] * b[3],
+            a[1] * b[2] + a[3] * b[3],
+            a[0] * b[4] + a[2] * b[5] + a[4],
+            a[1] * b[4] + a[3] * b[5] + a[5],
+        ]
+    };
+    let mut m = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut has_any = false;
+
+    if let GenericTranslate::Translate(ref tx, ref ty, _) = box_style.translate {
+        let dx = tx.resolve(Length::new(0.0)).px();
+        let dy = ty.resolve(Length::new(0.0)).px();
+        if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+            m = mul(m, [1.0, 0.0, 0.0, 1.0, dx, dy]);
+            has_any = true;
+        }
+    }
+    match box_style.rotate {
+        GenericRotate::Rotate(angle) => {
+            let rad = angle.radians();
+            if rad.abs() > 1e-6 {
+                let (s, c) = rad.sin_cos();
+                m = mul(m, [c, s, -s, c, 0.0, 0.0]);
+                has_any = true;
+            }
+        }
+        GenericRotate::Rotate3D(_, _, z, angle) if z.abs() > 1e-4 => {
+            let rad = angle.radians() * z.signum();
+            if rad.abs() > 1e-6 {
+                let (s, c) = rad.sin_cos();
+                m = mul(m, [c, s, -s, c, 0.0, 0.0]);
+                has_any = true;
+            }
+        }
+        _ => {}
+    }
+    if let GenericScale::Scale(sx, sy, _) = box_style.scale {
+        if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 {
+            m = mul(m, [sx, 0.0, 0.0, sy, 0.0, 0.0]);
+            has_any = true;
+        }
+    }
+    for op in box_style.transform.0.iter() {
+        let step = match op {
+            GenericTransformOperation::Matrix(mat) => {
+                [mat.a, mat.b, mat.c, mat.d, mat.e, mat.f]
+            }
+            GenericTransformOperation::Matrix3D(mat) => {
+                [mat.m11, mat.m12, mat.m21, mat.m22, mat.m41, mat.m42]
+            }
+            GenericTransformOperation::Translate(tx, ty) => [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                tx.resolve(Length::new(0.0)).px(),
+                ty.resolve(Length::new(0.0)).px(),
+            ],
+            GenericTransformOperation::TranslateX(tx) => {
+                [1.0, 0.0, 0.0, 1.0, tx.resolve(Length::new(0.0)).px(), 0.0]
+            }
+            GenericTransformOperation::TranslateY(ty) => {
+                [1.0, 0.0, 0.0, 1.0, 0.0, ty.resolve(Length::new(0.0)).px()]
+            }
+            GenericTransformOperation::Translate3D(tx, ty, _) => [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                tx.resolve(Length::new(0.0)).px(),
+                ty.resolve(Length::new(0.0)).px(),
+            ],
+            GenericTransformOperation::Scale(sx, sy) => [*sx, 0.0, 0.0, *sy, 0.0, 0.0],
+            GenericTransformOperation::ScaleX(sx) => [*sx, 0.0, 0.0, 1.0, 0.0, 0.0],
+            GenericTransformOperation::ScaleY(sy) => [1.0, 0.0, 0.0, *sy, 0.0, 0.0],
+            GenericTransformOperation::Scale3D(sx, sy, _) => [*sx, 0.0, 0.0, *sy, 0.0, 0.0],
+            GenericTransformOperation::Rotate(angle)
+            | GenericTransformOperation::RotateZ(angle) => {
+                let (s, c) = angle.radians().sin_cos();
+                [c, s, -s, c, 0.0, 0.0]
+            }
+            GenericTransformOperation::Rotate3D(_, _, z, angle) if z.abs() > 1e-4 => {
+                let (s, c) = (angle.radians() * z.signum()).sin_cos();
+                [c, s, -s, c, 0.0, 0.0]
+            }
+            GenericTransformOperation::Skew(ax, ay) => {
+                [1.0, ay.radians().tan(), ax.radians().tan(), 1.0, 0.0, 0.0]
+            }
+            GenericTransformOperation::SkewX(ax) => {
+                [1.0, 0.0, ax.radians().tan(), 1.0, 0.0, 0.0]
+            }
+            GenericTransformOperation::SkewY(ay) => {
+                [1.0, ay.radians().tan(), 0.0, 1.0, 0.0, 0.0]
+            }
+            _ => continue,
+        };
+        m = mul(m, step);
+        has_any = true;
+    }
+
+    if !has_any {
+        return None;
+    }
+    let is_identity = (m[0] - 1.0).abs() < 1e-5
+        && m[1].abs() < 1e-5
+        && m[2].abs() < 1e-5
+        && (m[3] - 1.0).abs() < 1e-5
+        && m[4].abs() < 1e-4
+        && m[5].abs() < 1e-4;
+    if is_identity { None } else { Some(m) }
+}
+
+/// Appends Stylo's computed SVG/CSS properties onto `style_buf` for an element in an `<svg>` subtree.
+///
+/// - For any property explicitly declared by author/inline CSS rules (`info.declared`), emits
+///   Stylo's cascaded & computed value (winning over presentation attributes per CSS/SVG rules).
+/// - On the `<svg>` root (`is_root == true`), also forwards inherited SVG paint/stroke/color
+///   properties coming from ancestor HTML elements outside `<svg>` when they differ from Stylo's
+///   initial defaults and aren't set via presentation attributes, while omitting layout/compositor
+///   properties (`transform`, `opacity`, `width`, `height`, `visibility`, `display`) already
+///   handled by `keel-layout` + `CompositorLayer`.
+fn append_stylo_svg_styles(
+    dom: &Dom,
+    el: &keel_dom::ElementNode,
+    cv: &ComputedValues,
+    is_root: bool,
+    style_buf: &mut String,
+) {
+    let info = collect_author_rule_info(dom, cv);
+    let d = &info.declared;
+    let cur_color = cv.slow_clone_color();
+    let svg_inh = cv.get_inherited_svg();
+
+    let push_decl = |buf: &mut String, name: &str, val: &str| {
+        if val.is_empty() {
+            return;
+        }
+        if !buf.is_empty() && !buf.ends_with(';') {
+            buf.push(';');
+        }
+        buf.push_str(name);
+        buf.push(':');
+        buf.push_str(val);
+    };
+
+    // `color`: always emit on `<svg>` root (unless author set explicit `color` attr without CSS
+    // `color` rule), and on any descendant that declared `color` in CSS so `currentColor` matches.
+    let has_color_attr = el.attrs.iter().any(|a| a.raw_name == "color");
+    if d.contains(LonghandId::Color) || (is_root && !has_color_attr) {
+        let c = format_srgb_css(&cur_color);
+        push_decl(style_buf, "color", &c);
+    }
+
+    // `fill`
+    let has_fill_attr = el.attrs.iter().any(|a| a.raw_name == "fill");
+    let root_inherited_fill =
+        is_root && !has_fill_attr && svg_inh.fill != style::values::computed::SVGPaint::BLACK;
+    if d.contains(LonghandId::Fill) || root_inherited_fill {
+        let v = format_svg_paint(&svg_inh.fill, &cur_color);
+        push_decl(style_buf, "fill", &v);
+    }
+
+    // `fill-opacity`
+    let has_fill_op_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "fill-opacity" | "fillopacity"));
+    let root_inherited_fill_op = is_root
+        && !has_fill_op_attr
+        && svg_inh.fill_opacity != GenericSVGOpacity::Opacity(1.0);
+    if d.contains(LonghandId::FillOpacity) || root_inherited_fill_op {
+        if let GenericSVGOpacity::Opacity(op) = svg_inh.fill_opacity {
+            push_decl(style_buf, "fill-opacity", &format!("{}", op.clamp(0.0, 1.0)));
+        }
+    }
+
+    // `fill-rule`
+    let has_fill_rule_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "fill-rule" | "fillrule"));
+    if d.contains(LonghandId::FillRule)
+        || (is_root
+            && !has_fill_rule_attr
+            && cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::FillRule))
+                != "nonzero")
+    {
+        let v = cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::FillRule));
+        push_decl(style_buf, "fill-rule", &v);
+    }
+
+    // `stroke`
+    let has_stroke_attr = el.attrs.iter().any(|a| a.raw_name == "stroke");
+    let root_inherited_stroke = is_root
+        && !has_stroke_attr
+        && svg_inh.stroke != style::values::computed::SVGPaint::default();
+    if d.contains(LonghandId::Stroke) || root_inherited_stroke {
+        let v = format_svg_paint(&svg_inh.stroke, &cur_color);
+        push_decl(style_buf, "stroke", &v);
+    }
+
+    // `stroke-opacity`
+    let has_stroke_op_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "stroke-opacity" | "strokeopacity"));
+    let root_inherited_stroke_op = is_root
+        && !has_stroke_op_attr
+        && svg_inh.stroke_opacity != GenericSVGOpacity::Opacity(1.0);
+    if d.contains(LonghandId::StrokeOpacity) || root_inherited_stroke_op {
+        if let GenericSVGOpacity::Opacity(op) = svg_inh.stroke_opacity {
+            push_decl(
+                style_buf,
+                "stroke-opacity",
+                &format!("{}", op.clamp(0.0, 1.0)),
+            );
+        }
+    }
+
+    // `stroke-width`
+    let has_sw_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "stroke-width" | "strokewidth"));
+    let root_inherited_sw = is_root
+        && !has_sw_attr
+        && svg_inh.stroke_width != style::values::computed::SVGWidth::one();
+    if d.contains(LonghandId::StrokeWidth) || root_inherited_sw {
+        let mut val =
+            cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::StrokeWidth));
+        if svg_inh.stroke_width == style::values::computed::SVGWidth::one()
+            && let Some(ref raw) = info.raw_stroke_width
+        {
+            let resolved = resolve_calc_expressions(&resolve_css_vars(raw, cv));
+            if !resolved.trim().is_empty() {
+                val = resolved;
+            }
+        }
+        push_decl(style_buf, "stroke-width", &val);
+    }
+
+    // `stroke-dasharray`
+    let has_sd_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "stroke-dasharray" | "strokedasharray"));
+    let dasharray_is_empty = matches!(
+        svg_inh.stroke_dasharray,
+        GenericSVGStrokeDashArray::Values(ref slice) if slice.is_empty()
+    );
+    if d.contains(LonghandId::StrokeDasharray) || (is_root && !has_sd_attr && !dasharray_is_empty) {
+        let mut val = cv.computed_value_to_string(PropertyDeclarationId::Longhand(
+            LonghandId::StrokeDasharray,
+        ));
+        // If Stylo dropped a unitless `calc(var(--progress) * 1) 100` expression back to `none`,
+        // resolve `var()` and evaluate the numeric `calc()` directly from the winning declaration.
+        if dasharray_is_empty
+            && let Some(ref raw) = info.raw_dasharray
+            && !raw.eq_ignore_ascii_case("none")
+        {
+            let resolved = resolve_calc_expressions(&resolve_css_vars(raw, cv));
+            if !resolved.trim().is_empty() {
+                val = resolved;
+            }
+        }
+        push_decl(style_buf, "stroke-dasharray", &val);
+    }
+
+    // `stroke-dashoffset`
+    let has_sdo_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "stroke-dashoffset" | "strokedashoffset"));
+    let root_inherited_sdo = is_root
+        && !has_sdo_attr
+        && svg_inh.stroke_dashoffset != style::values::computed::SVGLength::zero();
+    if d.contains(LonghandId::StrokeDashoffset) || root_inherited_sdo {
+        let mut val = cv.computed_value_to_string(PropertyDeclarationId::Longhand(
+            LonghandId::StrokeDashoffset,
+        ));
+        if matches!(
+            svg_inh.stroke_dashoffset,
+            GenericSVGLength::LengthPercentage(ref lp) if lp.resolve(Length::new(0.0)).px().abs() < 1e-6
+        ) && let Some(ref raw) = info.raw_dashoffset
+        {
+            let resolved = resolve_calc_expressions(&resolve_css_vars(raw, cv));
+            if !resolved.trim().is_empty() {
+                val = resolved;
+            }
+        }
+        push_decl(style_buf, "stroke-dashoffset", &val);
+    }
+
+    // `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`
+    let has_lc_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "stroke-linecap" | "strokelinecap"));
+    if d.contains(LonghandId::StrokeLinecap)
+        || (is_root
+            && !has_lc_attr
+            && svg_inh.stroke_linecap != style::values::computed::StrokeLinecap::Butt)
+    {
+        let v =
+            cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::StrokeLinecap));
+        push_decl(style_buf, "stroke-linecap", &v);
+    }
+    let has_lj_attr = el
+        .attrs
+        .iter()
+        .any(|a| matches!(a.raw_name.as_str(), "stroke-linejoin" | "strokelinejoin"));
+    if d.contains(LonghandId::StrokeLinejoin)
+        || (is_root
+            && !has_lj_attr
+            && svg_inh.stroke_linejoin != style::values::computed::StrokeLinejoin::Miter)
+    {
+        let v = cv
+            .computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::StrokeLinejoin));
+        push_decl(style_buf, "stroke-linejoin", &v);
+    }
+    if d.contains(LonghandId::StrokeMiterlimit) {
+        let v = cv.computed_value_to_string(PropertyDeclarationId::Longhand(
+            LonghandId::StrokeMiterlimit,
+        ));
+        push_decl(style_buf, "stroke-miterlimit", &v);
+    }
+
+    // Typography properties (`font-size`, `font-family`, `font-weight`, `font-style`, spacing)
+    if d.contains(LonghandId::FontSize) {
+        let px = cv.get_font().font_size.computed_size().px();
+        push_decl(style_buf, "font-size", &format!("{px}px"));
+    }
+    if d.contains(LonghandId::FontFamily) {
+        let v =
+            cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::FontFamily));
+        push_decl(style_buf, "font-family", &v);
+    }
+    if d.contains(LonghandId::FontWeight) {
+        let v =
+            cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::FontWeight));
+        push_decl(style_buf, "font-weight", &v);
+    }
+    if d.contains(LonghandId::FontStyle) {
+        let v =
+            cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::FontStyle));
+        push_decl(style_buf, "font-style", &v);
+    }
+    if d.contains(LonghandId::LetterSpacing) {
+        let v = cv
+            .computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::LetterSpacing));
+        push_decl(style_buf, "letter-spacing", &v);
+    }
+    if d.contains(LonghandId::WordSpacing) {
+        let v =
+            cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::WordSpacing));
+        push_decl(style_buf, "word-spacing", &v);
+    }
+
+    // Descendant-only visual & geometry CSS properties (`opacity`, `visibility`, `mix-blend-mode`,
+    // `transform`, `clip-path`, `cx`/`cy`/`r`/`rx`/`ry`/`x`/`y`/`d`). On `<svg>` root,
+    // `opacity`, `visibility`, and `transform` are already handled by `SceneBuilder` / `CompositorLayer`.
+    if !is_root {
+        if d.contains(LonghandId::Opacity) {
+            let op = cv.get_effects().opacity.clamp(0.0, 1.0);
+            push_decl(style_buf, "opacity", &format!("{op}"));
+        }
+        if d.contains(LonghandId::Visibility) {
+            let v = cv
+                .computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::Visibility));
+            push_decl(style_buf, "visibility", &v);
+        }
+        if d.contains(LonghandId::MixBlendMode) {
+            let v = cv.computed_value_to_string(PropertyDeclarationId::Longhand(
+                LonghandId::MixBlendMode,
+            ));
+            push_decl(style_buf, "mix-blend-mode", &v);
+        }
+        if d.contains(LonghandId::Transform)
+            || d.contains(LonghandId::Translate)
+            || d.contains(LonghandId::Rotate)
+            || d.contains(LonghandId::Scale)
+        {
+            if let Some(m) = extract_svg_child_css_transform(cv) {
+                push_decl(
+                    style_buf,
+                    "transform",
+                    &format!(
+                        "matrix({},{},{},{},{},{})",
+                        m[0], m[1], m[2], m[3], m[4], m[5]
+                    ),
+                );
+            }
+        }
+        if d.contains(LonghandId::TransformOrigin) {
+            let v = cv.computed_value_to_string(PropertyDeclarationId::Longhand(
+                LonghandId::TransformOrigin,
+            ));
+            push_decl(style_buf, "transform-origin", &v);
+        }
+        if d.contains(LonghandId::ClipPath) {
+            let v =
+                cv.computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::ClipPath));
+            let norm = if v.starts_with("url(") && v.ends_with(')') {
+                let inner = v[4..v.len() - 1].trim().trim_matches(|c| c == '"' || c == '\'');
+                format!("url({})", normalize_svg_fragment_url(inner))
+            } else {
+                v
+            };
+            push_decl(style_buf, "clip-path", &norm);
+        }
+    }
 }
 
 fn write_svg_node(
@@ -644,7 +2023,6 @@ fn write_svg_node(
     id: NodeId,
     is_root: bool,
     root_size: Option<(f32, f32)>,
-    root_color: Option<&str>,
     out: &mut String,
 ) {
     let Some(node) = dom.nodes.get(id) else {
@@ -655,7 +2033,13 @@ fn write_svg_node(
             escape_xml_text(s, out);
         }
         NodeKind::Element(el) => {
-            if !is_root && node.taffy_style.display == taffy::Display::None {
+            let cv = node.computed_values();
+            if !is_root
+                && (node.taffy_style.display == taffy::Display::None
+                    || cv
+                        .as_deref()
+                        .is_some_and(|c| c.get_box().display.is_none()))
+            {
                 return;
             }
             let tag = canonical_svg_tag(&el.raw_tag);
@@ -674,26 +2058,105 @@ fn write_svg_node(
                 if let Some((w, h)) = root_size {
                     out.push_str(&format!(" width=\"{w}\" height=\"{h}\""));
                 }
-                if let Some(col) = root_color {
-                    let has_explicit_color = el.attrs.iter().any(|a| a.raw_name == "color");
-                    if !has_explicit_color {
-                        out.push_str(" color=\"");
-                        out.push_str(col);
-                        out.push('"');
-                    }
-                }
             }
 
+            let mut merged_style = String::new();
             for attr in &el.attrs {
                 let raw = attr.raw_name.as_str();
                 if is_root && matches!(raw, "width" | "height") && root_size.is_some() {
                     continue;
                 }
+                if raw == "style" {
+                    // Process inline `style` declarations: resolve `var(--...)` / `calc(...)`
+                    // and CSS Color 4 values, keeping SVG properties Stylo doesn't parse in Servo
+                    // mode (like `text-anchor`, `stop-color`, `dominant-baseline`), while stripping
+                    // root layout/compositor properties already handled by `CompositorLayer`.
+                    for (prop, val) in split_inline_style_decls(&attr.value) {
+                        let prop_lower = prop.to_ascii_lowercase();
+                        if prop_lower.starts_with("--") {
+                            continue;
+                        }
+                        if is_root && is_root_compositor_owned_prop(&prop_lower) {
+                            continue;
+                        }
+                        let mut resolved = if let Some(ref c) = cv {
+                            resolve_css_vars(val, c)
+                        } else {
+                            val.to_string()
+                        };
+                        if matches!(
+                            prop_lower.as_str(),
+                            "stroke-dasharray" | "stroke-dashoffset" | "stroke-width"
+                        ) {
+                            resolved = resolve_calc_expressions(&resolved);
+                        }
+                        if let Some(ref c) = cv
+                            && is_svg_color_attr(&prop_lower)
+                        {
+                            resolved = normalize_svg_color_value(&resolved, c, &dom.url_extra_data);
+                        }
+                        let trimmed = resolved.trim();
+                        if !trimmed.is_empty() {
+                            if !merged_style.is_empty() {
+                                merged_style.push(';');
+                            }
+                            merged_style.push_str(prop);
+                            merged_style.push(':');
+                            merged_style.push_str(trimmed);
+                        }
+                    }
+                    continue;
+                }
+
                 let xml_name = canonical_svg_attr(raw);
+                let val_cow: std::borrow::Cow<'_, str> = if let Some(ref c) = cv {
+                    let needs_var = contains_ascii_ci(&attr.value, "var(");
+                    let is_color = is_svg_color_attr(xml_name);
+                    let needs_calc = matches!(
+                        xml_name,
+                        "stroke-dasharray" | "stroke-dashoffset" | "stroke-width"
+                    ) && contains_ascii_ci(&attr.value, "calc(");
+                    if needs_var || is_color || needs_calc {
+                        let mut v = if needs_var {
+                            resolve_css_vars(&attr.value, c)
+                        } else {
+                            attr.value.clone()
+                        };
+                        if matches!(
+                            xml_name,
+                            "stroke-dasharray" | "stroke-dashoffset" | "stroke-width"
+                        ) && contains_ascii_ci(&v, "calc(")
+                        {
+                            v = resolve_calc_expressions(&v);
+                        }
+                        if is_color {
+                            v = normalize_svg_color_value(&v, c, &dom.url_extra_data);
+                        }
+                        std::borrow::Cow::Owned(v)
+                    } else {
+                        std::borrow::Cow::Borrowed(&attr.value)
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(&attr.value)
+                };
+
                 out.push(' ');
                 out.push_str(xml_name);
                 out.push_str("=\"");
-                escape_xml_attr(&attr.value, out);
+                escape_xml_attr(&val_cow, out);
+                out.push('"');
+            }
+
+            // Append Stylo's computed CSS stylesheet + inline declarations last so Stylo's full
+            // cascade (selectors, @layer, specificity, !important, custom properties, calc) wins
+            // over presentation attributes and uncomputed raw inline declarations.
+            if let Some(ref c) = cv {
+                append_stylo_svg_styles(dom, el, c, is_root, &mut merged_style);
+            }
+
+            if !merged_style.is_empty() {
+                out.push_str(" style=\"");
+                escape_xml_attr(&merged_style, out);
                 out.push('"');
             }
 
@@ -702,7 +2165,7 @@ fn write_svg_node(
             } else {
                 out.push('>');
                 for &child in &node.children {
-                    write_svg_node(dom, child, false, None, None, out);
+                    write_svg_node(dom, child, false, None, out);
                 }
                 out.push_str("</");
                 out.push_str(tag);

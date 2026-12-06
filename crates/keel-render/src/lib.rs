@@ -6,9 +6,9 @@ use bytemuck::{Pod, Zeroable};
 pub use compositor::{CompositorLayer, GpuLayer, MAX_COMPOSITOR_LAYERS, pack_gpu_layers};
 pub use ime_overlay::{ImeOverlayStyle, append_ime_overlay, build_ime_overlay_quads};
 pub use surfaces::{
-    DecodedImage, PositionedImage, SurfaceCache, TextureSource, compute_background_image_geometry,
-    compute_object_fit_geometry, extract_background_image_urls, global_svg_fontdb,
-    serialize_svg_subtree,
+    DecodedImage, PositionedImage, RasterizedSvg, SurfaceCache, TextureSource,
+    compute_background_image_geometry, compute_object_fit_geometry, extract_background_image_urls,
+    global_svg_fontdb, serialize_svg_subtree,
 };
 use keel_dom::{Dom, NodeId, NodeKind, Rect};
 use keel_layout::{TextContext, rgba_from_background};
@@ -1488,7 +1488,13 @@ impl SceneBuilder {
             width: (r.width - bdr.left - bdr.right - pad.left - pad.right).max(0.0),
             height: (r.height - bdr.top - bdr.bottom - pad.top - pad.bottom).max(0.0),
         };
-        if content_rect.width <= 0.0 || content_rect.height <= 0.0 {
+        let svg_overflow_visible = el.raw_tag == "svg"
+            && cv.is_none_or(|c| {
+                let b = c.get_box();
+                b.overflow_x == style::values::specified::box_::Overflow::Visible
+                    && b.overflow_y == style::values::specified::box_::Overflow::Visible
+            });
+        if (content_rect.width <= 0.0 || content_rect.height <= 0.0) && !svg_overflow_visible {
             return;
         }
         let content_radii = cv
@@ -1504,12 +1510,14 @@ impl SceneBuilder {
             })
             .unwrap_or([0.0; 4]);
 
-        let push_textured = |dest: Rect,
-                             uv: [f32; 4],
-                             flags: u32,
-                             source: TextureSource,
-                             textured_quads: &mut Vec<TexturedQuad>,
-                             batches: &mut Vec<DrawBatch>| {
+        let push_textured_clipped = |dest: Rect,
+                                     uv: [f32; 4],
+                                     clip_box: [f32; 4],
+                                     radii: [f32; 4],
+                                     flags: u32,
+                                     source: TextureSource,
+                                     textured_quads: &mut Vec<TexturedQuad>,
+                                     batches: &mut Vec<DrawBatch>| {
             if let Some(last) = batches.last()
                 && glyphs.len() as u32 > last.glyph_start
             {
@@ -1519,18 +1527,35 @@ impl SceneBuilder {
                 instance: TexturedQuadInstance {
                     bounds: [dest.x, dest.y, dest.width, dest.height],
                     uv,
-                    clip_box: [
-                        content_rect.x,
-                        content_rect.y,
-                        content_rect.width,
-                        content_rect.height,
-                    ],
-                    radii: content_radii,
+                    clip_box,
+                    radii,
                     params: [opacity, 0.0, 0.0, 0.0],
                     meta: [layer_id, flags, 0, 0],
                 },
                 source,
             });
+        };
+        let push_textured = |dest: Rect,
+                             uv: [f32; 4],
+                             flags: u32,
+                             source: TextureSource,
+                             textured_quads: &mut Vec<TexturedQuad>,
+                             batches: &mut Vec<DrawBatch>| {
+            push_textured_clipped(
+                dest,
+                uv,
+                [
+                    content_rect.x,
+                    content_rect.y,
+                    content_rect.width,
+                    content_rect.height,
+                ],
+                content_radii,
+                flags,
+                source,
+                textured_quads,
+                batches,
+            );
         };
 
         match el.raw_tag.as_str() {
@@ -1591,18 +1616,41 @@ impl SceneBuilder {
                 );
             }
             "svg" => {
-                let Some(decoded) = self.surfaces.rasterize_svg_element(
+                let Some(rasterized) = self.surfaces.rasterize_svg_element_with_bounds(
                     dom,
                     id,
                     content_rect.width,
                     content_rect.height,
                     dpr,
+                    svg_overflow_visible,
                 ) else {
                     return;
                 };
-                push_textured(
-                    content_rect,
+                let dest = Rect {
+                    x: content_rect.x + rasterized.offset_x,
+                    y: content_rect.y + rasterized.offset_y,
+                    width: rasterized.width,
+                    height: rasterized.height,
+                };
+                let (clip_box, radii) = if rasterized.overflowed {
+                    ([dest.x, dest.y, dest.width, dest.height], [0.0; 4])
+                } else {
+                    (
+                        [
+                            content_rect.x,
+                            content_rect.y,
+                            content_rect.width,
+                            content_rect.height,
+                        ],
+                        content_radii,
+                    )
+                };
+                let decoded = rasterized.image;
+                push_textured_clipped(
+                    dest,
                     [0.0, 0.0, 1.0, 1.0],
+                    clip_box,
+                    radii,
                     TEXTURE_FLAG_PREMULTIPLIED,
                     TextureSource::Bitmap {
                         key: decoded.key,
@@ -1985,7 +2033,16 @@ impl SceneBuilder {
                 }
 
                 let is_replaced = matches!(el.raw_tag.as_str(), "img" | "svg" | "canvas");
-                if is_replaced && self_visible && r.width > 0.0 && r.height > 0.0 {
+                let is_overflow_visible_svg = el.raw_tag == "svg"
+                    && cv.as_deref().is_none_or(|c| {
+                        let b = c.get_box();
+                        b.overflow_x == style::values::specified::box_::Overflow::Visible
+                            && b.overflow_y == style::values::specified::box_::Overflow::Visible
+                    });
+                if is_replaced
+                    && self_visible
+                    && ((r.width > 0.0 && r.height > 0.0) || is_overflow_visible_svg)
+                {
                     self.emit_replaced_element_surface(
                         dom,
                         id,
@@ -4932,5 +4989,506 @@ mod tests {
             assert_eq!(renderer.atlas_width, ATLAS_WIDTH);
             assert_eq!(renderer.atlas_height, ATLAS_INITIAL_HEIGHT);
         }
+    }
+
+    #[test]
+    fn inline_svg_stylesheet_ring_var_and_calc_renders_transparent_center() {
+        // Covers `gagyeboo-platform` BudgetRing: external CSS `fill: none; stroke: var(--accent);
+        // stroke-width: 8; stroke-dasharray: calc(var(--progress) * 1) 100` must produce a colored
+        // ring with a transparent center (never falling back to solid black fill).
+        let css = r#"
+            :root { --accent: #2563eb; --track: #e2e8f0; }
+            body { margin: 0; background: #ffffff; }
+            .ring-svg {
+                position: absolute;
+                left: 10px;
+                top: 10px;
+                width: 120px;
+                height: 120px;
+                transform: rotate(-90deg);
+            }
+            .ring-track, .ring-value {
+                fill: none;
+                stroke-width: 8;
+            }
+            .ring-track {
+                stroke: var(--track);
+            }
+            .ring-value {
+                stroke: var(--accent);
+                stroke-linecap: round;
+                stroke-dasharray: calc(var(--progress) * 1) 100;
+            }
+        "#;
+
+        let (dom, text) = style_and_layout(css, |dom| {
+            let wrap = dom.create_element("div");
+            dom.set_attribute(wrap, "style", "--progress: 60;");
+
+            let svg = dom.create_element_ns("svg", true);
+            dom.set_attribute(svg, "class", "ring-svg");
+            dom.set_attribute(svg, "viewBox", "0 0 120 120");
+
+            let track = dom.create_element_ns("circle", true);
+            dom.set_attribute(track, "class", "ring-track");
+            dom.set_attribute(track, "cx", "60");
+            dom.set_attribute(track, "cy", "60");
+            dom.set_attribute(track, "r", "48");
+            dom.append_child(svg, track);
+
+            let val = dom.create_element_ns("circle", true);
+            dom.set_attribute(val, "class", "ring-value");
+            dom.set_attribute(val, "cx", "60");
+            dom.set_attribute(val, "cy", "60");
+            dom.set_attribute(val, "r", "48");
+            dom.append_child(svg, val);
+
+            dom.append_child(wrap, svg);
+            dom.append_child(dom.body_id, wrap);
+        });
+
+        let svg_id = dom
+            .nodes
+            .iter()
+            .find_map(|(id, n)| n.as_element().filter(|e| e.raw_tag == "svg").map(|_| id))
+            .expect("svg node");
+
+        let xml = serialize_svg_subtree(&dom, svg_id, 120.0, 120.0).expect("serialize ring svg");
+        assert!(
+            xml.contains("fill:none"),
+            "serialized SVG must carry Stylo `fill:none` from CSS stylesheet: {xml}"
+        );
+        assert!(
+            xml.contains("stroke:rgb(37,99,235)"),
+            "serialized SVG must resolve `stroke: var(--accent)` to #2563eb: {xml}"
+        );
+        assert!(
+            xml.contains("stroke-dasharray:60 100") || xml.contains("stroke-dasharray:60px, 100px"),
+            "serialized SVG must resolve `stroke-dasharray: calc(var(--progress) * 1) 100`: {xml}"
+        );
+        // Root `<svg>` must NOT emit CSS `transform` inside XML since CompositorLayer already rotates it.
+        let root_open = &xml[..xml.find('>').unwrap()];
+        assert!(
+            !root_open.contains("transform:"),
+            "root <svg> must not duplicate compositor transform in XML: {root_open}"
+        );
+
+        // Verify rasterized bitmap directly on CPU (works even without GPU).
+        let mut cache = SurfaceCache::new();
+        let img = cache
+            .rasterize_svg_element(&dom, svg_id, 120.0, 120.0, 1.0)
+            .expect("rasterize ring svg");
+        assert_eq!((img.width, img.height), (120, 120));
+
+        // Center (60, 60) MUST be transparent (alpha == 0), NOT solid black!
+        let center = pixel_at(&img.rgba, img.width, 60, 60);
+        assert_eq!(
+            center[3], 0,
+            "ring center at (60,60) must be transparent, got {center:?}"
+        );
+
+        // Stroke on the ring at (108, 60) (angle 0 in unrotated SVG) must be #2563eb blue!
+        let stroke_px = pixel_at(&img.rgba, img.width, 108, 60);
+        assert!(
+            stroke_px[3] > 230 && stroke_px[2] > 200 && stroke_px[0] < 60,
+            "expected #2563eb stroke on ring at (108,60), got {stroke_px:?}"
+        );
+
+        // Full GPU verification when headless GPU is available:
+        if let Some((device, queue)) = try_create_headless_gpu() {
+            let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let scene = renderer.build_scene(&dom, &text, 1.0);
+            let (w, _, rgba) = renderer
+                .capture_rgba(&device, &queue, &scene, 150, 150, 1.0)
+                .expect("render ring svg on gpu");
+
+            // Center (10+60, 10+60) = (70, 70) must show white background through transparent center!
+            let gpu_center = pixel_at(&rgba, w, 70, 70);
+            assert!(
+                gpu_center[0] > 245 && gpu_center[1] > 245 && gpu_center[2] > 245,
+                "expected white background visible through ring center (70,70), got {gpu_center:?}"
+            );
+            // Because `.ring-svg` has `transform: rotate(-90deg)`, SVG (108, 60) rotates to top (70, 22)!
+            let gpu_top = pixel_at(&rgba, w, 70, 22);
+            assert!(
+                gpu_top[2] > 200 && gpu_top[0] < 60,
+                "expected #2563eb rotated ring stroke at top (70,22), got {gpu_top:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_svg_attr_and_inline_style_css_var_resolution_nested_fallback_and_color4() {
+        // Covers Recharts 3 `<path fill="var(--chart-bar)">` / `<text fill="var(--text-soft)">`,
+        // nested custom properties, fallback `var(--missing, #00ff00)`, and CSS Color 4 (`rgb(r g b / a)`).
+        let css = r#"
+            :root {
+                --bar-base: #10b981;
+                --bar: var(--bar-base);
+                --modern: rgb(220 38 38 / 1);
+                --cycle-a: var(--cycle-b);
+                --cycle-b: var(--cycle-a);
+            }
+            body { margin: 0; background: #ffffff; }
+            .chart {
+                position: absolute;
+                left: 0px;
+                top: 0px;
+            }
+        "#;
+
+        let (dom, text) = style_and_layout(css, |dom| {
+            let svg = dom.create_element_ns("svg", true);
+            dom.set_attribute(svg, "class", "chart");
+            dom.set_attribute(svg, "width", "160");
+            dom.set_attribute(svg, "height", "60");
+            dom.set_attribute(svg, "viewBox", "0 0 160 60");
+
+            // 1. Defined nested `:root` var: `--bar` -> `--bar-base` -> `#10b981` (16, 185, 129)
+            let r1 = dom.create_element_ns("rect", true);
+            dom.set_attribute(r1, "x", "0");
+            dom.set_attribute(r1, "y", "0");
+            dom.set_attribute(r1, "width", "40");
+            dom.set_attribute(r1, "height", "60");
+            dom.set_attribute(r1, "fill", "var(--bar, #00ff00)");
+            dom.append_child(svg, r1);
+
+            // 2. Undefined var with fallback `#00ff00` (0, 255, 0)
+            let r2 = dom.create_element_ns("rect", true);
+            dom.set_attribute(r2, "x", "40");
+            dom.set_attribute(r2, "y", "0");
+            dom.set_attribute(r2, "width", "40");
+            dom.set_attribute(r2, "height", "60");
+            dom.set_attribute(r2, "fill", "var(--not-defined, #00ff00)");
+            dom.append_child(svg, r2);
+
+            // 3. CSS Color 4 space-separated syntax inside var() -> normalized to rgb(220,38,38)
+            let r3 = dom.create_element_ns("rect", true);
+            dom.set_attribute(r3, "x", "80");
+            dom.set_attribute(r3, "y", "0");
+            dom.set_attribute(r3, "width", "40");
+            dom.set_attribute(r3, "height", "60");
+            dom.set_attribute(r3, "fill", "var(--modern)");
+            dom.append_child(svg, r3);
+
+            // 4. Inline `style` with var() + cyclic var fallback protection
+            let r4 = dom.create_element_ns("rect", true);
+            dom.set_attribute(r4, "x", "120");
+            dom.set_attribute(r4, "y", "0");
+            dom.set_attribute(r4, "width", "40");
+            dom.set_attribute(r4, "height", "60");
+            dom.set_attribute(r4, "style", "fill: var(--cycle-a, #2563eb);");
+            dom.append_child(svg, r4);
+
+            dom.append_child(dom.body_id, svg);
+        });
+
+        let svg_id = dom
+            .nodes
+            .iter()
+            .find_map(|(id, n)| n.as_element().filter(|e| e.raw_tag == "svg").map(|_| id))
+            .expect("svg node");
+
+        let mut cache = SurfaceCache::new();
+        let img = cache
+            .rasterize_svg_element(&dom, svg_id, 160.0, 60.0, 1.0)
+            .expect("rasterize var svg");
+
+        // Rect 1: exact #10b981 = (16, 185, 129, 255)
+        let p1 = pixel_at(&img.rgba, img.width, 20, 30);
+        assert!(
+            (p1[0] as i16 - 0x10).abs() <= 2
+                && (p1[1] as i16 - 0xb9).abs() <= 2
+                && (p1[2] as i16 - 0x81).abs() <= 2
+                && p1[3] == 255,
+            "expected #10b981 from var(--bar), got {p1:?}"
+        );
+
+        // Rect 2: fallback #00ff00 = (0, 255, 0, 255)
+        let p2 = pixel_at(&img.rgba, img.width, 60, 30);
+        assert!(
+            p2[0] <= 2 && p2[1] >= 253 && p2[2] <= 2 && p2[3] == 255,
+            "expected #00ff00 fallback from var(--not-defined, #00ff00), got {p2:?}"
+        );
+
+        // Rect 3: CSS Color 4 `rgb(220 38 38 / 1)` -> (220, 38, 38, 255)
+        let p3 = pixel_at(&img.rgba, img.width, 100, 30);
+        assert!(
+            (p3[0] as i16 - 220).abs() <= 2
+                && (p3[1] as i16 - 38).abs() <= 2
+                && (p3[2] as i16 - 38).abs() <= 2
+                && p3[3] == 255,
+            "expected rgb(220,38,38) from CSS Color 4 var(--modern), got {p3:?}"
+        );
+
+        // Rect 4: cyclic var(--cycle-a, #2563eb) falls back cleanly to #2563eb (37, 99, 235)
+        let p4 = pixel_at(&img.rgba, img.width, 140, 30);
+        assert!(
+            (p4[0] as i16 - 0x25).abs() <= 2
+                && (p4[1] as i16 - 0x63).abs() <= 2
+                && (p4[2] as i16 - 0xeb).abs() <= 2
+                && p4[3] == 255,
+            "expected #2563eb fallback from cyclic var(--cycle-a, #2563eb), got {p4:?}"
+        );
+
+        // Also verify full GPU render pipeline produces exact colors
+        if let Some((device, queue)) = try_create_headless_gpu() {
+            let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let scene = renderer.build_scene(&dom, &text, 1.0);
+            assert_eq!(scene.textured_quads.len(), 1);
+            let (w, _, rgba) = renderer
+                .capture_rgba(&device, &queue, &scene, 160, 60, 1.0)
+                .expect("render var svg on gpu");
+            let gp1 = pixel_at(&rgba, w, 20, 30);
+            assert!(
+                (gp1[0] as i16 - 0x10).abs() <= 3
+                    && (gp1[1] as i16 - 0xb9).abs() <= 3
+                    && (gp1[2] as i16 - 0x81).abs() <= 3,
+                "GPU expected #10b981 at (20,30), got {gp1:?}"
+            );
+            let gp2 = pixel_at(&rgba, w, 60, 30);
+            assert!(
+                gp2[0] <= 3 && gp2[1] >= 252 && gp2[2] <= 3,
+                "GPU expected #00ff00 fallback at (60,30), got {gp2:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_svg_zero_sized_and_overflow_visible_edges_render_at_expected_coords() {
+        // Covers `@xyflow/react`:
+        // 1) `<svg style="width:0;height:0;overflow:visible">` with a red stroke path at M10,10 L90,10
+        //    must NOT be skipped and must render visible red pixels at (layout_x + 50, layout_y + 10).
+        // 2) `<svg style="width:0;height:0;overflow:hidden">` MUST still be skipped.
+        // 3) Positive-sized `<svg style="overflow:visible">` (e.g. default 300x150 or 40x40) with
+        //    an edge path extending beyond its CSS box must expand and render unclipped.
+        let css = r#"
+            :root { --edge-color: #2563eb; }
+            body { margin: 0; background: #ffffff; }
+            .edges-zero {
+                position: absolute;
+                left: 20px;
+                top: 30px;
+                width: 0;
+                height: 0;
+                overflow: visible;
+            }
+            .edges-hidden {
+                position: absolute;
+                left: 20px;
+                top: 80px;
+                width: 0;
+                height: 0;
+                overflow: hidden;
+            }
+            .edges-expand {
+                position: absolute;
+                left: 10px;
+                top: 10px;
+                width: 40px;
+                height: 40px;
+                overflow: visible;
+            }
+            .edge-path {
+                fill: none;
+                stroke: var(--edge-color);
+                stroke-width: 4;
+            }
+        "#;
+
+        let (dom, text) = style_and_layout(css, |dom| {
+            // 1. 0x0 overflow: visible -> red horizontal path from (10,10) to (90,10)
+            //    Screen coords: (20+10..20+90, 30+10) = (30..110, 40)
+            let svg_zero = dom.create_element_ns("svg", true);
+            dom.set_attribute(svg_zero, "class", "edges-zero");
+            let p1 = dom.create_element_ns("path", true);
+            dom.set_attribute(p1, "d", "M10,10 L90,10");
+            dom.set_attribute(p1, "stroke", "#ff0000");
+            dom.set_attribute(p1, "stroke-width", "4");
+            dom.set_attribute(p1, "fill", "none");
+            dom.append_child(svg_zero, p1);
+            dom.append_child(dom.body_id, svg_zero);
+
+            // 2. 0x0 overflow: hidden -> must produce NO textured quad
+            let svg_hidden = dom.create_element_ns("svg", true);
+            dom.set_attribute(svg_hidden, "class", "edges-hidden");
+            let p2 = dom.create_element_ns("path", true);
+            dom.set_attribute(p2, "d", "M10,10 L90,10");
+            dom.set_attribute(p2, "stroke", "#00ff00");
+            dom.set_attribute(p2, "stroke-width", "4");
+            dom.append_child(svg_hidden, p2);
+            dom.append_child(dom.body_id, svg_hidden);
+
+            // 3. 40x40 overflow: visible -> blue path styled via CSS extending to (140, 90)
+            //    Screen coords: (10+100..10+140, 10+90) = (110..150, 100) — well outside 40x40!
+            let svg_expand = dom.create_element_ns("svg", true);
+            dom.set_attribute(svg_expand, "class", "edges-expand");
+            let p3 = dom.create_element_ns("path", true);
+            dom.set_attribute(p3, "class", "edge-path");
+            dom.set_attribute(p3, "d", "M100,90 L140,90");
+            dom.append_child(svg_expand, p3);
+            dom.append_child(dom.body_id, svg_expand);
+        });
+
+        let mut sb = SceneBuilder::new();
+        let scene = sb.build_scene(&dom, &text, 1.0);
+        // Only the 2 visible SVGs should emit textured quads; the 0x0 overflow:hidden SVG is skipped.
+        assert_eq!(
+            scene.textured_quads.len(),
+            2,
+            "expected exactly 2 textured quads (0x0 overflow:visible + expanding overflow:visible)"
+        );
+
+        // Verify the 0x0 SVG quad covers screen x=30..110, y=38..42 (with AA padding)
+        let q0 = &scene.textured_quads[0].instance;
+        assert!(
+            q0.bounds[0] <= 30.0
+                && q0.bounds[0] + q0.bounds[2] >= 110.0
+                && q0.bounds[1] <= 38.0
+                && q0.bounds[1] + q0.bounds[3] >= 42.0,
+            "0x0 overflow:visible SVG quad bounds should cover (30..110, 38..42), got {:?}",
+            q0.bounds
+        );
+        // Its clip_box must match its expanded dest bounds (NOT 0x0!).
+        assert_eq!(q0.clip_box, q0.bounds);
+
+        // Full GPU pixel verification at 1x and 2x DPR when headless GPU is available:
+        if let Some((device, queue)) = try_create_headless_gpu() {
+            let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let scene_gpu = renderer.build_scene(&dom, &text, 1.0);
+            let (w, _, rgba) = renderer
+                .capture_rgba(&device, &queue, &scene_gpu, 180, 140, 1.0)
+                .expect("render overflow-visible svgs on gpu");
+
+            // 1. Midpoint of red path at (20+50, 30+10) = (70, 40) MUST be red (#ff0000)!
+            let red_px = pixel_at(&rgba, w, 70, 40);
+            assert!(
+                red_px[0] > 230 && red_px[1] < 20 && red_px[2] < 20,
+                "expected red stroke at (70,40) from 0x0 overflow:visible SVG, got {red_px:?}"
+            );
+            // Outside path at (70, 20) must remain white.
+            let bg_px = pixel_at(&rgba, w, 70, 20);
+            assert!(
+                bg_px[0] > 245 && bg_px[1] > 245 && bg_px[2] > 245,
+                "expected white background at (70,20), got {bg_px:?}"
+            );
+
+            // 2. Hidden 0x0 SVG at (20+50, 80+10) = (70, 90) must remain white!
+            let hidden_px = pixel_at(&rgba, w, 70, 90);
+            assert!(
+                hidden_px[0] > 245 && hidden_px[1] > 245 && hidden_px[2] > 245,
+                "0x0 overflow:hidden SVG must stay invisible at (70,90), got {hidden_px:?}"
+            );
+
+            // 3. Expanding 40x40 overflow:visible SVG blue path at (10+120, 10+90) = (130, 100) MUST be #2563eb!
+            let blue_px = pixel_at(&rgba, w, 130, 100);
+            assert!(
+                blue_px[2] > 200 && blue_px[0] < 60,
+                "expected #2563eb stroke at (130,100) from overflowing SVG, got {blue_px:?}"
+            );
+
+            // Also verify 2x DPR crispness & coordinate alignment for 0x0 overflow:visible SVG!
+            let scene_2x = renderer.build_scene(&dom, &text, 2.0);
+            let (w2, _, rgba2) = renderer
+                .capture_rgba(&device, &queue, &scene_2x, 180, 140, 2.0)
+                .expect("render overflow-visible svgs at 2x dpr");
+            let red_2x = pixel_at(&rgba2, w2, 70 * 2, 40 * 2);
+            assert!(
+                red_2x[0] > 230 && red_2x[1] < 20 && red_2x[2] < 20,
+                "expected crisp red stroke at 2x DPR (140,80), got {red_2x:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_svg_negative_overflow_oklch_var_and_child_css_current_color_transform() {
+        let css = r#"
+            :root { --tw-green: oklch(0.696 0.17 162.48); }
+            body { margin: 0; background: #ffffff; }
+            .neg-edge {
+                position: absolute;
+                left: 60px;
+                top: 40px;
+                width: 0;
+                height: 0;
+                overflow: visible;
+            }
+            .box-svg {
+                position: absolute;
+                left: 10px;
+                top: 70px;
+                width: 80px;
+                height: 60px;
+            }
+            .colored-group {
+                color: #dc2626;
+            }
+            .shifted-rect {
+                transform: translate(30px, 10px);
+            }
+        "#;
+
+        let (dom, text) = style_and_layout(css, |dom| {
+            // 1. 0x0 overflow:visible SVG with negative x coords (-40..+20) -> screen x=(20..80, 40)
+            let neg = dom.create_element_ns("svg", true);
+            dom.set_attribute(neg, "class", "neg-edge");
+            let path = dom.create_element_ns("path", true);
+            dom.set_attribute(path, "d", "M-40,0 L20,0");
+            dom.set_attribute(path, "stroke", "var(--tw-green)");
+            dom.set_attribute(path, "stroke-width", "6");
+            dom.set_attribute(path, "fill", "none");
+            dom.append_child(neg, path);
+            dom.append_child(dom.body_id, neg);
+
+            // 2. Child <g class="colored-group"> sets CSS `color: #dc2626`, child <rect> uses
+            //    `fill="currentColor"` and CSS `transform: translate(30px, 10px)`
+            let box_svg = dom.create_element_ns("svg", true);
+            dom.set_attribute(box_svg, "class", "box-svg");
+            dom.set_attribute(box_svg, "viewBox", "0 0 80 60");
+            let g = dom.create_element_ns("g", true);
+            dom.set_attribute(g, "class", "colored-group");
+            let rect = dom.create_element_ns("rect", true);
+            dom.set_attribute(rect, "class", "shifted-rect");
+            dom.set_attribute(rect, "x", "0");
+            dom.set_attribute(rect, "y", "0");
+            dom.set_attribute(rect, "width", "20");
+            dom.set_attribute(rect, "height", "20");
+            dom.set_attribute(rect, "fill", "currentColor");
+            dom.append_child(g, rect);
+            dom.append_child(box_svg, g);
+            dom.append_child(dom.body_id, box_svg);
+        });
+
+        let Some((device, queue)) = try_create_headless_gpu() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let scene = renderer.build_scene(&dom, &text, 1.0);
+        assert_eq!(scene.textured_quads.len(), 2);
+
+        let (w, _, rgba) = renderer
+            .capture_rgba(&device, &queue, &scene, 140, 150, 1.0)
+            .expect("render negative overflow & child css transform svg");
+
+        // 1. Negative x coordinate stroke at (60 - 20, 40) = (40, 40) must be oklch green!
+        let neg_px = pixel_at(&rgba, w, 40, 40);
+        assert!(
+            neg_px[1] > 150 && neg_px[0] < 60,
+            "expected Tailwind oklch green stroke at negative SVG coord (40,40), got {neg_px:?}"
+        );
+
+        // 2. Shifted rect originally (0..20, 0..20) translated by (+30, +10) inside svg at (10, 70)
+        //    lands at (40..60, 80..100) with #dc2626 red from <g class="colored-group">!
+        let rect_px = pixel_at(&rgba, w, 50, 90);
+        assert!(
+            rect_px[0] > 200 && rect_px[1] < 60 && rect_px[2] < 60,
+            "expected #dc2626 shifted rect at (50,90), got {rect_px:?}"
+        );
+        // Original unshifted spot (20, 80) must remain white!
+        let orig_px = pixel_at(&rgba, w, 20, 80);
+        assert!(
+            orig_px[0] > 245 && orig_px[1] > 245 && orig_px[2] > 245,
+            "unshifted rect position (20,80) must remain white, got {orig_px:?}"
+        );
     }
 }
