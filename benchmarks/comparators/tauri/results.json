@@ -1,0 +1,338 @@
+{
+  "comparator": "tauri-v2",
+  "name": "Tauri v2 (WKWebView release)",
+  "timestamp": "2026-12-06T15:19:07.190Z",
+  "environment": {
+    "os": "macOS 27.2.1 (arm64)",
+    "cpu": "Apple M5 (10 cores)",
+    "memoryGb": 24,
+    "node": "v26.13.1",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "tauriVersion": "2.13.0",
+    "wryVersion": "0.58.2",
+    "webviewEngine": "macOS WKWebView (system WebKit.framework)",
+    "visibilityState": "hidden",
+    "coldStartPaintMethod": "wkwebview-takeSnapshot",
+    "runs": 20,
+    "warmup": 1,
+    "viewport": {
+      "width": 960,
+      "height": 680
+    },
+    "executableTested": "benchmarks/comparators/tauri/src-tauri/target/release/bundle/macos/Tauri Bench Compare.app/Contents/MacOS/tauri-bench-compare"
+  },
+  "domNodes": 51,
+  "counterRectWidth": 72,
+  "coldStart": {
+    "windowedFirstPaintWallMs": {
+      "n": 20,
+      "p50": 269.466,
+      "p95": 291.172,
+      "min": 258.611,
+      "max": 291.172,
+      "mean": 270.438
+    },
+    "rustUptimeToLayoutMs": {
+      "n": 20,
+      "p50": 243.098,
+      "p95": 264.216,
+      "min": 231.56,
+      "max": 264.216,
+      "mean": 243.573
+    },
+    "rustUptimeToFirstPaintMs": {
+      "n": 20,
+      "p50": 265.394,
+      "p95": 286.248,
+      "min": 254.285,
+      "max": 286.248,
+      "mean": 265.769
+    },
+    "webviewPerfNowToLayoutMs": {
+      "n": 20,
+      "p50": 55,
+      "p95": 62,
+      "min": 54,
+      "max": 62,
+      "mean": 55.4
+    },
+    "rawWallMs": [
+      274.618,
+      258.611,
+      266.733,
+      275.737,
+      272.174,
+      259.263,
+      281.702,
+      264.694,
+      291.172,
+      274.008,
+      275.559,
+      290.775,
+      269.466,
+      260.586,
+      263.065,
+      267.45,
+      265.744,
+      262.708,
+      272.193,
+      262.495
+    ]
+  },
+  "interaction": {
+    "visibilityState": "hidden",
+    "inPageClickToRafMs": {
+      "n": 0,
+      "p50": null,
+      "p95": null,
+      "min": null,
+      "max": null,
+      "mean": null
+    },
+    "inPageClickToDomLayoutMs": {
+      "n": 20,
+      "p50": 0,
+      "p95": 1,
+      "min": 0,
+      "max": 1,
+      "mean": 0.1
+    },
+    "ipcClickToDomLayoutMs": {
+      "n": 20,
+      "p50": 0.31,
+      "p95": 2.898,
+      "min": 0.218,
+      "max": 2.898,
+      "mean": 0.488
+    },
+    "ipcClickToPaintMs": {
+      "n": 20,
+      "p50": 1.438,
+      "p95": 2.39,
+      "min": 1.159,
+      "max": 2.39,
+      "mean": 1.488
+    },
+    "ipcPaintMethod": "ipc-click-to-wkwebview-takeSnapshot",
+    "verifiedCounterAfter": {
+      "inPageRaf": null,
+      "inPageDomLayout": "Clicks: 21",
+      "ipcDomLayout": "Clicks: 21",
+      "ipcPaint": "Clicks: 21"
+    },
+    "raw": {
+      "inPageClickToRafMs": [],
+      "inPageClickToDomLayoutMs": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "ipcClickToDomLayoutMs": [
+        0.332,
+        0.277,
+        0.228,
+        1.013,
+        0.311,
+        0.284,
+        0.218,
+        0.31,
+        0.31,
+        0.297,
+        0.29,
+        0.478,
+        2.898,
+        0.366,
+        0.283,
+        0.359,
+        0.651,
+        0.358,
+        0.244,
+        0.246
+      ],
+      "ipcClickToPaintMs": [
+        2.02,
+        1.438,
+        1.529,
+        1.944,
+        1.461,
+        2.39,
+        1.451,
+        1.718,
+        1.47,
+        1.288,
+        1.246,
+        1.41,
+        1.314,
+        1.182,
+        1.159,
+        1.299,
+        1.318,
+        1.565,
+        1.316,
+        1.25
+      ]
+    }
+  },
+  "memory": {
+    "totalWithWebKitRssMb": {
+      "n": 20,
+      "p50": 176,
+      "p95": 176.625,
+      "min": 175.031,
+      "max": 176.625,
+      "mean": 176.02
+    },
+    "mainProcessOnlyRssMb": {
+      "n": 20,
+      "p50": 102.078,
+      "p95": 102.578,
+      "min": 101.453,
+      "max": 102.578,
+      "mean": 102.016
+    },
+    "webkitHelpersRssMb": {
+      "n": 20,
+      "p50": 74.063,
+      "p95": 74.328,
+      "min": 73.469,
+      "max": 74.328,
+      "mean": 74.004
+    },
+    "webkitByRoleRssMb": {
+      "WebContent": {
+        "n": 20,
+        "p50": 40.672,
+        "p95": 40.875,
+        "min": 40.375,
+        "max": 40.875,
+        "mean": 40.648
+      },
+      "Networking": {
+        "n": 20,
+        "p50": 8.234,
+        "p95": 8.375,
+        "min": 8.078,
+        "max": 8.375,
+        "mean": 8.241
+      },
+      "GPU": {
+        "n": 20,
+        "p50": 25.172,
+        "p95": 25.313,
+        "min": 24.813,
+        "max": 25.313,
+        "mean": 25.115
+      }
+    },
+    "avgProcessCount": 4,
+    "avgWebKitHelperCount": 3,
+    "sampleHelperAttribution": [
+      {
+        "pid": 1921,
+        "role": "GPU",
+        "rssMb": 25.17,
+        "displayName": "Tauri Bench Compare Graphics and Media",
+        "matchedBy": "lsappinfo+exit"
+      },
+      {
+        "pid": 1922,
+        "role": "WebContent",
+        "rssMb": 40.7,
+        "displayName": "Tauri Bench Compare Web Content",
+        "matchedBy": "lsappinfo+exit"
+      },
+      {
+        "pid": 1923,
+        "role": "Networking",
+        "rssMb": 8.2,
+        "displayName": "Tauri Bench Compare Networking",
+        "matchedBy": "lsappinfo+exit"
+      }
+    ],
+    "rawTotalWithWebKitRssMb": [
+      176.03,
+      176.23,
+      175.83,
+      176,
+      176.5,
+      176.25,
+      175.53,
+      175.67,
+      175.03,
+      176.44,
+      175.92,
+      175.63,
+      176.38,
+      176.63,
+      175.94,
+      175.88,
+      175.86,
+      176.47,
+      175.89,
+      176.31
+    ],
+    "rawMainOnlyRssMb": [
+      101.95,
+      102.25,
+      101.61,
+      102.05,
+      102.17,
+      102.19,
+      101.45,
+      101.7,
+      101.56,
+      102.17,
+      101.78,
+      101.64,
+      102.3,
+      102.58,
+      102.25,
+      102.08,
+      102.08,
+      102.34,
+      102.02,
+      102.16
+    ],
+    "afterClicksTotalWithWebKitRssMb": 199.97,
+    "afterClicksMainProcessOnlyRssMb": 101.8,
+    "afterClicksWebKitHelpersRssMb": 98.17,
+    "afterClicksProcessCount": 4,
+    "afterClicksByRoleRssMb": {
+      "WebContent": 64.16,
+      "Networking": 8.11,
+      "GPU": 25.91
+    }
+  },
+  "size": {
+    "binaryMb": 6.84,
+    "appBundleMb": 7.07,
+    "totalRuntimeMb": 7.07,
+    "note": "Excludes shared macOS system WebKit.framework (~100+ MB preinstalled in OS)",
+    "bundleJsKb": 141.5,
+    "bundleCssKb": 2.9,
+    "bundleJsSha256": "9d0290bf5672abddf00cdf30a74276cf8340b48bf257c6a58b115b453c3c1b59",
+    "bundleCssSha256": "f30cf303516333e3e4fa57ef63bcdcded04c021944c3169d56e8e8920f571598"
+  },
+  "methodology": {
+    "rssAttribution": "Measured live via `ps -eo pid,ppid,rss,command` while window is open post-first-paint; newly spawned `com.apple.WebKit.*` XPC helpers (PPID=1) attributed via pre/post PID delta, `lsappinfo` host-name matching, and verified exit after SIGTERM.",
+    "coldStart": "Subprocess spawn wall time (`performance.now()`) until React 18 renders `#counter-value === \"Clicks: 0\"`, forced layout completes, and macOS WKWebView GPU compositor paint finishes via public `takeSnapshotWithConfiguration` (used because macOS WindowServer occlusion / locked screen sets `document.visibilityState === \"hidden\"` and suspends `rAF`).",
+    "interaction": "1 warm-up + n=20 timed clicks per series (verified Clicks: 1..21): in-page `btn.click() -> MutationObserver + getBoundingClientRect()` (note: WebKit coarsens `performance.now()` to 1.0 ms integers), Rust-timed IPC `window.eval(click) -> DOM+layout -> invoke ack` (`std::time::Instant`), and Rust-timed IPC `window.eval(click) -> paint` (ipc-click-to-wkwebview-takeSnapshot). In-page `click -> rAF` is N/A while `document.visibilityState === \"hidden\"` (locked screen suspends WKWebView rAF)."
+  }
+}
