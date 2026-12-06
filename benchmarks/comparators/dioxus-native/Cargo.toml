@@ -1,0 +1,42 @@
+[workspace]
+
+[package]
+name = "dioxus-native-bench"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["gpu"]
+gpu = ["dioxus-native/vello-gpu"]
+cpu-softbuffer = ["dioxus-native/vello-cpu-softbuffer"]
+
+[dependencies]
+dioxus-native = { version = "0.8.0-alpha.4", default-features = false, features = [
+  "prelude",
+  "accessibility",
+  "net",
+  "html",
+  "svg",
+  "system-fonts",
+  "file-dialog",
+  "woff",
+  "text-transform-icu",
+  "apple-font-embolden",
+] }
+blitz-shell = "0.3.0-beta.6"
+blitz-dom = "0.3.0-beta.6"
+blitz-traits = "0.3.0-beta.6"
+blitz-paint = "0.3.0-beta.6"
+blitz-html = "0.3.0-beta.6"
+blitz-net = "0.3.0-beta.6"
+anyrender = "0.15.0"
+dioxus-history = "0.8.0-alpha.4"
+dioxus-document = "0.8.0-alpha.4"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+atomic_refcell = "0.1"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
