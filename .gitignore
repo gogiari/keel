@@ -6,5 +6,6 @@ node_modules/
 dist/
 validation/
 *.png
+!docs/images/*.png
 *.snap
 .DS_Store
