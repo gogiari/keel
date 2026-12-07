@@ -458,13 +458,14 @@ impl TextContext {
         for family in families {
             match family {
                 FontFamilyName::Named(name) => {
-                    if self.font_cx.collection.family_id(name.as_ref()).is_none() {
-                        missing_names.push(name.as_ref().to_string());
-                    } else {
+                    if self.font_cx.collection.family_id(name.as_ref()).is_some() {
                         // A higher-priority named family resolved in the curated set;
                         // lower-priority fallback names are only needed if a glyph misses
                         // (which `note_missing_glyph` handles on demand).
                         break;
+                    }
+                    if !fonts::is_foreign_os_system_font(name.as_ref()) {
+                        missing_names.push(name.as_ref().to_string());
                     }
                 }
                 FontFamilyName::Generic(_) => {
@@ -3317,6 +3318,64 @@ mod tests {
         assert!(
             !text_ctx.is_background_font_scan_running() && !text_ctx.has_system_fonts(),
             "trailing fallback names like Arial after -apple-system must not trigger a full OS font scan"
+        );
+    }
+
+    #[test]
+    fn foreign_os_system_fonts_skip_scan_without_suppressing_later_unknown_families() {
+        // 1. Cross-OS Korean + UI system stack must not trigger a full OS font scan on any OS.
+        let mut dom = Dom::new();
+        let mut style = StyleEngine::new(dom.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style.add_author_stylesheet(
+            r#"
+            .cross-os {
+                font-family: "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", sans-serif;
+                font-size: 16px;
+            }
+            "#,
+        );
+        let el = dom.create_element("div");
+        dom.set_attribute(el, "class", "cross-os");
+        let txt = dom.create_text("Cross-OS 한글 + Latin");
+        dom.append_child(el, txt);
+        dom.append_child(dom.body_id, el);
+
+        style.resolve(&mut dom);
+        let mut text_ctx = TextContext::new();
+        if text_ctx.has_system_fonts() {
+            return;
+        }
+        layout_document(&mut dom, &mut text_ctx, 800.0, 600.0);
+        assert!(
+            !text_ctx.is_background_font_scan_running() && !text_ctx.has_system_fonts(),
+            "foreign-OS-only system fonts ahead of sans-serif must not trigger a full OS font scan"
+        );
+
+        // 2. Skipping a foreign OS system font must NOT break early: a subsequent non-curated
+        //    family (e.g. Georgia) ahead of the generic fallback must still trigger a lazy scan.
+        let foreign_then_unknown = if cfg!(target_os = "macos") {
+            r#".probe { font-family: "Malgun Gothic", "Segoe UI", "Georgia", serif; font-size: 16px; }"#
+        } else if cfg!(target_os = "windows") {
+            r#".probe { font-family: "Apple SD Gothic Neo", "Menlo", "Georgia", serif; font-size: 16px; }"#
+        } else {
+            r#".probe { font-family: "Apple SD Gothic Neo", "Malgun Gothic", "Georgia", serif; font-size: 16px; }"#
+        };
+
+        let mut dom2 = Dom::new();
+        let mut style2 = StyleEngine::new(dom2.shared_lock.clone(), 800.0, 600.0, 1.0);
+        style2.add_author_stylesheet(foreign_then_unknown);
+        let probe = dom2.create_element("div");
+        dom2.set_attribute(probe, "class", "probe");
+        let probe_txt = dom2.create_text("Georgia after foreign OS font");
+        dom2.append_child(probe, probe_txt);
+        dom2.append_child(dom2.body_id, probe);
+
+        style2.resolve(&mut dom2);
+        let mut text_ctx2 = TextContext::new();
+        layout_document(&mut dom2, &mut text_ctx2, 800.0, 600.0);
+        assert!(
+            text_ctx2.is_background_font_scan_running() || text_ctx2.has_system_fonts(),
+            "non-curated family after skipped foreign OS fonts must still trigger background scan"
         );
     }
 

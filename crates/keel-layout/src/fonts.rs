@@ -844,3 +844,35 @@ pub fn font_families_from_computed(
     }
     out
 }
+
+/// Returns `true` when `family` is a proprietary system font exclusive to another OS
+/// (e.g. `"Apple SD Gothic Neo"` on Linux/Windows, or `"Malgun Gothic"` / `"Segoe UI"`
+/// on macOS/Linux) that will not be found by scanning the host OS's full font library.
+///
+/// Skipping these during lazy-scan detection preserves standard CSS fallback order
+/// during shaping while preventing cross-OS system font stacks like
+/// `"Apple SD Gothic Neo", "Malgun Gothic", sans-serif` from triggering a wasteful
+/// full OS font scan on non-matching platforms.
+pub(crate) fn is_foreign_os_system_font(family: &str) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    if family.eq_ignore_ascii_case("apple sd gothic neo")
+        || family.eq_ignore_ascii_case("menlo")
+        || family.eq_ignore_ascii_case(".sf ns")
+        || family.eq_ignore_ascii_case("sf pro")
+        || family.eq_ignore_ascii_case("sf pro text")
+        || family.eq_ignore_ascii_case("sf pro display")
+        || family.eq_ignore_ascii_case("sf mono")
+    {
+        return true;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if family.eq_ignore_ascii_case("malgun gothic")
+        || family.eq_ignore_ascii_case("segoe ui")
+        || family.eq_ignore_ascii_case("consolas")
+    {
+        return true;
+    }
+
+    false
+}
