@@ -55,6 +55,7 @@ export async function bundleApp(appArg = 'examples/react-tailwind', options = {}
     format: 'iife',
     platform: 'browser',
     target: ['es2022'],
+    jsx: 'automatic',
     outfile: path.join(outDir, 'bundle.js'),
     nodePaths: candidateNodePaths,
     define: {
